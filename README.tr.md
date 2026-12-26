@@ -1,10 +1,14 @@
 <a name="top"></a>
 
-<h1 align="center">Villain Wear</h1>
+<h1 align="center"><img src="demos/banner.jpg" alt="Villain Wear: oyunun her yerinde karakter oluşturun" width="100%"></h1>
 
 <h3 align="center">Oyunun her yerinde açabileceğiniz bir karakter oluşturma stüdyosu.<br>Canlı önizlemede kıyafet, saç, yüz, vücut, makyaj, dövme ve fursuit; Windows ve Linux'ta yerel olarak çalışır.</h3>
 
 <p align="center"><a href="README.md">English</a> | <b>Türkçe</b></p>
+
+<p align="center">
+  <a href="https://github.com/Villain-GH/Villain-Wear/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20%7C%20Linux-c8a96a?style=for-the-badge&labelColor=14161a" alt="Windows veya Linux için indirin" height="44"></a>
+</p>
 
 <p align="center">
   <a href="https://github.com/Villain-GH/Villain-Wear/releases/latest"><img src="https://img.shields.io/github/v/release/Villain-GH/Villain-Wear?style=for-the-badge&label=latest&color=b91c1c" alt="Son sürüm"></a>
@@ -18,9 +22,9 @@
 </p>
 
 <p align="center"><b>
-  <a href="#hızlı-kurulum">Kurulum</a> ·
   <a href="#neler-yapabilirsiniz">Özellikler</a> ·
   <a href="#çalışırken-görün">Demolar</a> ·
+  <a href="#hızlı-kurulum">Kurulum</a> ·
   <a href="#kontroller">Kontroller</a> ·
   <a href="#sorun-giderme">Sorun giderme</a> ·
   <a href="https://github.com/Villain-GH/Villain-Wear/issues">Hata bildirin</a> ·
@@ -30,16 +34,23 @@
 
 ---
 
-Canlı önizlemede kıyafet, saç, yüz, vücut, makyaj, dövme ve fursuit seçeneklerini değiştirin, ardından görünümü uygulamak için **Wear** (Giy) düğmesine basın.
+Her şeyi canlı önizlemede deneyin, ardından görünümü uygulamak için **Wear** (Giy) düğmesine basın.
 
 > Modun arayüzü İngilizcedir. Bu belgede düğme, sekme ve menü adları oyunda göründüğü gibi bırakılmıştır.
 
-**İndirme:** **[sürümler sayfası](https://github.com/Villain-GH/Villain-Wear/releases)**
+## Neler yapabilirsiniz
 
-| Sistem | Dosya |
+<p align="center"><img src="demos/features.jpg" alt="Öncesi ve sonrası: saç, makyaj, dövme, kıyafet, fursuit, göz ve ten" width="100%"></p>
+
+| | |
 |---|---|
-| Windows | `Villain-Wear-v<version>.zip` |
-| Linux | `Villain-Wear-v<version>-Linux.tar.gz` |
+| **Karakterler** | Lucia veya Jason'ı düzenleyin, başka bir karakterin görünümünü giyin ya da başka biri olarak oynayın. Rastgele görünümler, geri alma ve yineleme, kurulumlar arasında dışa ve içe aktarma. |
+| **Kıyafet** | Oyunun kıyafetleri kartlar hâlinde; vücudunuzda görünen her renk ve desenle birlikte. Her parçayı boyayın, oturuşunu ayarlayın, NPC kıyafetlerini giyin ve kendi kombinlerinizi kaydedin. |
+| **Yüz ve vücut** | Her karakter için hazır ayarlı vücut kaydırıcıları, sallanma (bounce) kaydırıcıları, 34 yüz kontrolü, ten renkleri ve özel göz renkleri. |
+| **Saç, makyaj ve tırnak** | Renk çarkıyla saç modelleri ve yüz kılları, 103 tam yüz makyaj görünümü, ruj, göz farı, kaş, kirpik ve tırnak. |
+| **Aksesuarlar ve dövmeler** | Şapka, maske, gözlük, takı, çanta, eldiven, grillz (diş takısı) ve vücut bölgesine göre dövmeler. |
+| **Fursuit'ler** | Tilki, Kedi, Kurt ve Alman Çoban Köpeği; Lucia ve Jason'a uyarlanmış, tam takım veya tek parça, kürk renk çarklarıyla. |
+| **Mahremiyet koruması** | Önizlemedeki karakter asla çıplak bırakılmaz. Bunu yalnızca isteğe bağlı NSFWear eklentisi kapatır. |
 
 ## Çalışırken görün
 
@@ -55,14 +66,14 @@ Canlı önizlemede kıyafet, saç, yüz, vücut, makyaj, dövme ve fursuit seçe
 | :---: | :---: |
 | ![Fursuit'ler](demos/demo-fursuits.gif) | ![Ten rengi](demos/demo-skin-tone.gif) |
 
-## Neler yapabilirsiniz
-- **Karakterler:** Lucia veya Jason'ı düzenleyin, başka bir karakterin görünümünü giyin ya da başka biri olarak oynayın. Rastgele görünümler, geri alma ve yineleme, kurulumlar arasında dışa ve içe aktarma.
-- **Kıyafet:** Oyunun kıyafetleri kartlar hâlinde; vücudunuzda görünen her renk ve desenle birlikte. Her parçayı boyayın, oturuşunu ayarlayın, NPC kıyafetlerini giyin ve kendi kombinlerinizi kaydedin.
-- **Yüz ve vücut:** Her karakter için hazır ayarlı vücut kaydırıcıları, 34 yüz kontrolü, ten renkleri ve özel göz renkleri.
-- **Saç, makyaj ve tırnak:** Renk çarkıyla saç modelleri ve yüz kılları, 103 tam yüz makyaj görünümü, ruj, göz farı, kaş, kirpik ve tırnak.
-- **Aksesuarlar ve dövmeler:** Şapka, maske, gözlük, takı, çanta, eldiven, grillz (diş takısı) ve vücut bölgesine göre dövmeler.
-- **Fursuit'ler:** Tilki, Kedi, Kurt ve Alman Çoban Köpeği; Lucia ve Jason'a uyarlanmış, tam takım veya tek parça, kürk renk çarklarıyla.
-- **Mahremiyet koruması (Modesty guard):** Önizlemedeki karakter asla çıplak bırakılmaz. Bunu yalnızca isteğe bağlı NSFWear eklentisi kapatır.
+## İndirme
+
+**[sürümler sayfası](https://github.com/Villain-GH/Villain-Wear/releases)**
+
+| Sistem | Dosya |
+|---|---|
+| Windows | `Villain-Wear-v<version>.zip` |
+| Linux | `Villain-Wear-v<version>-Linux.tar.gz` |
 
 ## Hızlı kurulum
 
@@ -115,11 +126,14 @@ Linux'ta `F5` tuşu, **Pause** (Duraklatma) menüsündeki mod ayarlarından değ
 **Animasyon çarkı (isteğe bağlı):** `villain-wear-render.txt` dosyasında `anim_wheel_mode = standalone` yapın, ardından `LB` basılı tutup `D-pad Yukarı` tuşuna basın.
 
 ## NSFWear eklentisi
-Ayrı bir mod olarak sunulan isteğe bağlı yetişkin içeriği: **[en son NSFWear sürümü](https://github.com/Villain-GH/NSFWear/releases/latest)**. Bu eklenti olmadan Villain Wear yetişkin içeriği barındırmaz (SFW).
+Ayrı bir mod olarak sunulan isteğe bağlı yetişkin içeriği: **[en son NSFWear sürümü](https://github.com/Villain-GH/NSFWear/releases/latest)**. Eklentinin içeriği, **Settings > NSFW content** (Ayarlar > NSFW içeriği) seçeneğinden açana kadar kapalıdır. Bu eklenti olmadan Villain Wear yetişkin içeriği barındırmaz (SFW).
 
 ## Sorun giderme
+> [!TIP]
+> Bozuk bir şey mi buldunuz? Günlük dosyanızla birlikte [bildirin](https://github.com/Villain-GH/Villain-Wear/issues): sorunu çözdüren budur.
+
 - **Windows DLL dosyasını engelliyor:** Çıkarmadan önce zip dosyasına sağ tıklayın, **Özellikler**'i seçip **Engellemeyi Kaldır** kutusunu işaretleyin. Dosyaları `SHA256SUMS.txt` ile doğrulayabilirsiniz. Defender yine de engelliyorsa `mods\` klasörünüzü dışlamalara ekleyin.
-- **Bir şey çalışmıyor:** Günlük dosyanızla birlikte [bildirin](https://github.com/Villain-GH/Villain-Wear/issues). Windows'ta `mods\` içindeki `diagnose.bat` dosyasını çalıştırıp `villain-wear-diag.txt` dosyasını ekleyin. Linux'ta `<mods>/.pengvin/logs/villain-wear.log` dosyasını ekleyin.
+- **Günlük dosyanız:** Windows'ta `mods\` içindeki `diagnose.bat` dosyasını çalıştırıp `villain-wear-diag.txt` dosyasını ekleyin. Linux'ta `<mods>/.pengvin/logs/villain-wear.log` dosyasını ekleyin.
 - **Fursuit'ler oturmuyor:** `villain-wear-meshpatch-fur` ve `villain-wear-furcopies` klasörlerinin mod dosyasının yanında olduğunu kontrol edin.
 
 ## Kaynak kodu
@@ -130,3 +144,5 @@ Rust kaynak kodunun tamamı bu depodadır ve her sürüme `villain-wear-<version
 ## Lisans ve emeği geçenler
 Geliştiren: Villain ([Villain-GH](https://github.com/Villain-GH)). GNU Genel Kamu Lisansı v3.0 veya sonrası (`GPL-3.0-or-later`).
 Emeği geçenler: `NOTICE.md`, `NOTICE-Z-ROX.md` ve `SOURCES.md`. Üçüncü taraf lisansları: `THIRD-PARTY-LICENSES.txt` ve `RUST-STD-COPYRIGHT.txt`.
+
+<p align="center"><a href="#top">Başa dön</a></p>
