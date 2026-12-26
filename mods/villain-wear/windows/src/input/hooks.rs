@@ -843,11 +843,14 @@ unsafe extern "system" fn h_ll_mouse(code: i32, wp: usize, lp: isize) -> isize {
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
 }
 
+static LL_STOP_WANTED: AtomicBool = AtomicBool::new(false);
+
 /// Places the low-level mouse hook on a thread of ours (once while running).
 fn ll_mouse_start() {
     if LL_CHOICE.load(Relaxed) == BY_RAW || LL_RUNNING.compare_exchange(false, true, AcqRel, Acquire).is_err() {
         return;
     }
+    LL_STOP_WANTED.store(false, Release);
     LL_SEEN.store(false, Relaxed);
     LL_MOVES.store(0, Relaxed);
     RAW_MOVES.store(0, Relaxed);
@@ -870,6 +873,13 @@ fn ll_mouse_start() {
         }
         // SAFETY: plain query.
         LL_TID.store(unsafe { GetCurrentThreadId() }, Release);
+        if LL_STOP_WANTED.swap(false, AcqRel) {
+            unsafe { UnhookWindowsHookEx(hook) };
+            LL_TID.store(0, Release);
+            LL_SEEN.store(false, Relaxed);
+            LL_RUNNING.store(false, Release);
+            return;
+        }
         crate::log("input: the pointer's mouse hook is placed (moves read before the held cursor)");
         // SAFETY: zeroed MSG is a valid out buffer.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -889,6 +899,7 @@ fn ll_mouse_start() {
 /// Takes the hook off (when our pointer is no longer drawn).
 fn ll_mouse_stop() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    LL_STOP_WANTED.store(true, Release);
     let tid = LL_TID.load(Acquire);
     if tid != 0 {
         // SAFETY: a message to our own hook thread's queue.

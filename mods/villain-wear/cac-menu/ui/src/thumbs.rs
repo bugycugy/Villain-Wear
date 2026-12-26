@@ -36,9 +36,16 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::canvas::Color;
+
+static NEXT_CARD_IMG_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_card_img_id() -> u64 {
+    NEXT_CARD_IMG_ID.fetch_add(1, Relaxed)
+}
 
 pub const MAGIC: &[u8; 8] = b"VWTHUMB1";
 /// Format 2: rectangular card cells and a pattern cell pool (`tools/thumbs/FORMAT.md`).
@@ -84,6 +91,8 @@ pub struct CardImg {
     pub w: u32,
     pub h: u32,
     pub rgba: Arc<[u8]>,
+    /// Globally unique monotonic ID assigned when the RGBA buffer is decoded/loaded (prevents ABA pointer reuse in UI caches).
+    pub id: u64,
 }
 
 impl CardImg {
@@ -98,7 +107,7 @@ impl CardImg {
 struct Cache(Mutex<CacheInner>);
 #[derive(Default)]
 struct CacheInner {
-    map: HashMap<u32, Arc<[u8]>>,
+    map: HashMap<u32, (Arc<[u8]>, u64)>,
     order: VecDeque<u32>,
     bad: HashSet<u32>,
     decodes: u64,
@@ -530,17 +539,20 @@ impl Atlas {
     fn card_cell(&self, c: u32) -> Option<CardImg> {
         let (w, h) = (self.card_w, self.card_h);
         if !self.format3 {
-            return Some(CardImg { w, h, rgba: self.cards.get(c as usize)?.clone() });
+            let rgba = self.cards.get(c as usize)?.clone();
+            // Formats 1/2 keep `self.cards` immutable for the Atlas's lifetime; mix self address + cell index.
+            let id = (self.cards.as_ptr() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(c) | (1u64 << 63);
+            return Some(CardImg { w, h, rgba, id });
         }
         let &(off, len) = self.table.get(c as usize)?;
         let mut cache = self.cache.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(px) = cache.map.get(&c) {
-            let px = px.clone();
+        if let Some((px, id)) = cache.map.get(&c) {
+            let (px, id) = (px.clone(), *id);
             if let Some(i) = cache.order.iter().position(|&x| x == c) {
                 cache.order.remove(i);
             }
             cache.order.push_back(c);
-            return Some(CardImg { w, h, rgba: px });
+            return Some(CardImg { w, h, rgba: px, id });
         }
         if cache.bad.contains(&c) {
             return None;
@@ -548,15 +560,16 @@ impl Atlas {
         match qoi_decode(&self.blobs[off..off + len], w, h) {
             Ok(px) => {
                 let px: Arc<[u8]> = Arc::from(px);
+                let id = next_card_img_id();
                 cache.decodes += 1;
-                cache.map.insert(c, px.clone());
+                cache.map.insert(c, (px.clone(), id));
                 cache.order.push_back(c);
                 while cache.order.len() > CARD_CACHE {
                     if let Some(old) = cache.order.pop_front() {
                         cache.map.remove(&old);
                     }
                 }
-                Some(CardImg { w, h, rgba: px })
+                Some(CardImg { w, h, rgba: px, id })
             }
             Err(e) => {
                 eprintln!("thumbs: card cell {c} does not decode ({e}): drawn without a picture");

@@ -9,12 +9,23 @@
 //! Until one exists this only proves the signal path (edges, debounce, interrupt/resume decisions) in the log.
 //! RVAs are the ones `probe.rs` reads (findings AB2, AB3); nothing is assumed beyond them.
 
+use std::sync::atomic::AtomicBool;
+
+/// Set by DllMain on process detach (or PengVIn shutdown). Polled across live modules to stop cleanly.
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "testkit")]
+mod imp {
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use cac_core::{decode_position, Facet, FacetValue, GateFeed, GateInfo, MemoryRecordStore, RawSignals, RecordStore, StudioConfig, StudioWorld, World, WorldError, WorldSubject};
 
+use crate::live_world::{LazyFileStore, LiveWorld, Notice, Reader, StudioAdapter};
 use crate::mem;
 use crate::wears_logic::{LogBudget, LogStep};
+use super::SHUTDOWN;
 
 const PLAYER_PED_PTR: usize = 0x0ab5_6e38;
 const VEHICLE_PTR: usize = 0x0ab7_60c8;
@@ -118,15 +129,6 @@ fn run(base: usize) {
 // This code sends NO `Open` input: the studio never opens by itself. The restore record (`villain-wear-world.rec`
 // beside the DLL) is built lazily and is only ever written by a session that opens, which cannot happen here.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-
-use crate::live_world::{LazyFileStore, LiveWorld, Notice, Reader, StudioAdapter};
-
-/// Set by DllMain on process detach. The sampler polls it; at a real process exit the thread is usually already gone,
-/// so this is best-effort (and nothing is staged anyway).
-pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
 /// The memory reader: `mem::bytes` (ReadProcessMemory; unreadable = false).
 struct MemReader;
 
@@ -217,3 +219,7 @@ fn run_adapter(base: usize) {
         }
     }
 }
+}
+
+#[cfg(feature = "testkit")]
+pub use imp::{start, start_adapter, studio_running, with_studio};

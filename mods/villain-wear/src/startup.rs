@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use crate::{log, wears_logic};
+use crate::log;
+#[cfg(feature = "testkit")]
+use crate::wears_logic;
 
 /// The last `on`/`off` (`1`/`0`, `true`/`false`, `yes`/`no`) any of `keys` is given; on when none is.
 pub(crate) fn swap_flag(cfg: &str, keys: &[&str]) -> bool {
@@ -33,8 +35,8 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     crate::mask_texture::configure(cfg);
     crate::eye_colour::configure(cfg);
     crate::body_split::init();
-    // NPC style kits as items (ExtendedShops' NPC list; item_tables.rs); npc_items = on|off, default off
-    if wears_logic::parse_flag(cfg, "npc_items") {
+    // NPC style kits as items (ExtendedShops' NPC list; item_tables.rs); npc_items = on|off, default on
+    if swap_flag(cfg, &["npc_items"]) {
         crate::item_tables::install(game);
     }
     crate::garment_studio_logic::configure(cfg);
@@ -46,6 +48,7 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     crate::section_cam::place_early(game);
     crate::face_sculpt::place_early(game);
     crate::lead_inventory::place_early(game);
+    crate::tattoo_stack::place_early(game);
     // the testkit's card capture (findings/CI), photo session and test suite; a player build has none
     crate::capture::configure(cfg);
     crate::capture::test_configure(cfg);
@@ -63,7 +66,7 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     crate::fur_hostility::configure(cfg);
     // while the menu is open, ambient people nearby are calmed and frozen, given back on close (owner run 38)
     crate::menu_calm::configure(cfg);
-    // the title's own dressing of the played character keeps the worn look (dress_gate.rs); dress_gate = on|off, default off
+    // the title's own dressing of the played character keeps the worn look (dress_gate.rs); dress_gate = on|off, default on
     crate::dress_gate::configure(cfg);
     // Protagonist Swap built in (pswap, owner 12-12): on unless an external one is loaded or the config says off
     let mut external = swap_dll_loaded;
@@ -100,11 +103,13 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     if wears_logic::parse_flag(cfg, "probe") {
         crate::probe::start(game);
     }
-    // gate feed: read-only signals to StudioWorld's loading decisions, logged; off unless asked for
+    // gate feed: read-only signals to StudioWorld's loading decisions, logged; off unless asked for (testkit only)
+    #[cfg(feature = "testkit")]
     if wears_logic::parse_flag(cfg, "gate_feed") {
         crate::gate_feed::start(game);
     }
-    // studio adapter: read-only World adapter pumping StudioWorld (writes disabled, never opens); off unless asked for
+    // studio adapter: read-only World adapter pumping StudioWorld (writes disabled, never opens); off unless asked for (testkit only)
+    #[cfg(feature = "testkit")]
     if wears_logic::parse_flag(cfg, "studio_adapter") {
         crate::gate_feed::start_adapter(game);
     }

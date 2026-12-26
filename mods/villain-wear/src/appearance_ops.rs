@@ -57,6 +57,10 @@ pub fn tick() {
             .iter()
             .filter(|&&k| crate::guard::guarded(|| crate::vise_link::invoke(al::REMOVE_OUTFIT_KIT_FROM_PED, &[me.0, me.1, u64::from(k)])).ok().flatten().is_some())
             .count();
+        if taken > 0 {
+            let lead = usize::from(crate::controls::active_lead_gender() == cac_core::Gender::Male);
+            let _ = crate::dress_gate::release(lead, &kits);
+        }
         crate::log(&format!("appearance ops: remove kit asked={} taken={taken}", kits.len()));
         say(&al::kit_notice(kits.len(), taken), taken > 0);
     }

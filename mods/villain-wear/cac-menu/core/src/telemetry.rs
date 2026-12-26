@@ -6,7 +6,7 @@
 //! Built after the first runtime run showed the every-frame hook entered from five different thread ids
 //! within 100 ms: this tells sequential migration from overlapping execution.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, SeqCst}};
 
 /// Distinct threads tracked; further ones are only counted in `unlisted`.
 pub const MAX_THREADS: usize = 16;
@@ -152,22 +152,24 @@ impl FrameStats {
     /// instant each see the other, so both report an overlap.
     pub fn enter(&self, tid: u32) -> Entry {
         debug_assert!(tid != 0);
-        let seq = self.entered.fetch_add(1, SeqCst) + 1;
+        let seq = self.entered.fetch_add(1, Relaxed) + 1;
         let now = self.in_flight.fetch_add(1, SeqCst) + 1;
-        self.high_water.fetch_max(now, SeqCst);
-        let previous = self.last_tid.swap(tid, SeqCst);
+        if self.high_water.load(Relaxed) < now {
+            self.high_water.fetch_max(now, Relaxed);
+        }
+        let previous = self.last_tid.swap(tid, Relaxed);
         let migrated_from = (previous != 0 && previous != tid).then_some(previous);
         if migrated_from.is_some() {
-            self.migrations.fetch_add(1, SeqCst);
+            self.migrations.fetch_add(1, Relaxed);
         }
         let mut first_on_thread = false;
         let mut slot = None;
         for (i, s) in self.slots.iter().enumerate() {
-            let cur = s.tid.load(SeqCst);
+            let cur = s.tid.load(Acquire);
             let mine = if cur == tid {
                 true
             } else if cur == 0 {
-                match s.tid.compare_exchange(0, tid, SeqCst, SeqCst) {
+                match s.tid.compare_exchange(0, tid, AcqRel, Acquire) {
                     Ok(_) => {
                         first_on_thread = true;
                         true
@@ -178,11 +180,11 @@ impl FrameStats {
                 false
             };
             if mine {
-                s.count.fetch_add(1, SeqCst);
+                s.count.fetch_add(1, Relaxed);
                 if first_on_thread {
-                    s.first_seq.store(seq, SeqCst);
+                    s.first_seq.store(seq, Relaxed);
                 }
-                s.last_seq.store(seq, SeqCst);
+                s.last_seq.store(seq, Relaxed);
                 slot = Some(i);
                 break;
             }
@@ -190,25 +192,28 @@ impl FrameStats {
         let (overlapped_with, recursive) = match slot {
             Some(i) => {
                 let own_before = self.slots[i].inflight.fetch_add(1, SeqCst);
-                let other = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .find(|(j, s)| *j != i && s.inflight.load(SeqCst) > 0)
-                    .map(|(_, s)| s.tid.load(SeqCst));
+                let other = if now == 1 && own_before == 0 && self.in_flight.load(SeqCst) == 1 {
+                    None
+                } else {
+                    self.slots
+                        .iter()
+                        .enumerate()
+                        .find(|(j, s)| *j != i && s.inflight.load(SeqCst) > 0)
+                        .map(|(_, s)| s.tid.load(Acquire))
+                };
                 (other, own_before > 0)
             }
             None => {
-                self.unlisted.fetch_add(1, SeqCst);
+                self.unlisted.fetch_add(1, Relaxed);
                 // Beyond the table: only the total tells (some other entry was in flight).
                 (if now > 1 { Some(0) } else { None }, false)
             }
         };
         if overlapped_with.is_some() {
-            self.overlapped.fetch_add(1, SeqCst);
+            self.overlapped.fetch_add(1, Relaxed);
         }
         if recursive {
-            self.recursive.fetch_add(1, SeqCst);
+            self.recursive.fetch_add(1, Relaxed);
         }
         Entry { seq, first_on_thread, migrated_from, overlapped_with, recursive, slot }
     }
@@ -225,7 +230,7 @@ impl FrameStats {
     /// any monotonic nanosecond count). Only an entry that overlaps nobody records a gap.
     pub fn enter_at(&self, tid: u32, now_ns: u64) -> Entry {
         let e = self.enter(tid);
-        let last = self.last_exit_ns.load(SeqCst);
+        let last = self.last_exit_ns.load(Relaxed);
         if e.overlapped_with.is_none() && !e.recursive && last > 0 {
             self.gap.record_ns(now_ns.saturating_sub(last));
         }
@@ -235,13 +240,13 @@ impl FrameStats {
     /// `exit` plus the time the entry took.
     pub fn exit_at(&self, slot: Option<usize>, started_ns: u64, now_ns: u64) {
         self.busy.record_ns(now_ns.saturating_sub(started_ns));
-        self.last_exit_ns.fetch_max(now_ns.max(1), SeqCst);
+        self.last_exit_ns.fetch_max(now_ns.max(1), Relaxed);
         self.exit(slot);
     }
 
     /// Counts an entry that returned at once because another was doing the work.
     pub fn note_lost(&self) {
-        self.lost.fetch_add(1, SeqCst);
+        self.lost.fetch_add(1, Relaxed);
     }
 
     pub fn snapshot(&self) -> Snapshot {

@@ -166,8 +166,8 @@ fn install() {
         (hl::RVA_SPHERE, &hl::PROLOGUE_SPHERE, "hair sphere hook"),
     ];
     for (rva, prologue, what) in sites {
-        match crate::hook::hook_entry_rbx(base + rva, prologue, entered, what) {
-            Ok(p) => patches.push(p),
+        match crate::hook::hook_entry_rbx_chainable(base + rva, prologue, entered, what) {
+            Ok((p, _)) => patches.push(p),
             Err(e) => {
                 note(&format!("off, {e} (not the title build this knows)"));
                 STATE.store(2, Release);

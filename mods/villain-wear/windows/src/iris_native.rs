@@ -50,7 +50,6 @@ impl Eye {
 #[derive(Clone, Debug, Default)]
 struct Lease {
     model: u64,
-    stock_map: u64,
     eye: Eye,
     key: u64,
     entry: usize,
@@ -374,31 +373,33 @@ fn step_actor(st: &mut NativeState, base: usize, ped: usize, want: Option<(u64, 
             return;
         }
         let ts = read_tex_state(base, lease.key);
-        if ts.entry == lease.entry && ts.full_resident() {
-            if live.all_entry(lease.stock_entry) && is_independent(base, &live) {
-                let mut ok = true;
-                for m in &live.m {
-                    if !assign_material(base, m, lease.stock_entry, lease.entry) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    lease.set = true;
-                    crate::log(&format!(
-                        "iris_native: {} applied #{:02x}{:02x}{:02x} key={:016x}",
-                        if is_copy { "copy" } else { "player" },
-                        rgb[0],
-                        rgb[1],
-                        rgb[2],
-                        lease.key
-                    ));
-                } else {
-                    reset_lease(base, lease);
+        let mut applied_now = false;
+        if ts.entry == lease.entry && ts.full_resident() && live.all_entry(lease.stock_entry) && is_independent(base, &live) {
+            let mut ok = true;
+            for m in &live.m {
+                if !assign_material(base, m, lease.stock_entry, lease.entry) {
+                    ok = false;
+                    break;
                 }
             }
-        } else if lease.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-            crate::log("iris_native: texture residency timeout; keeping original eyes");
+            if ok {
+                lease.set = true;
+                applied_now = true;
+                crate::log(&format!(
+                    "iris_native: {} applied #{:02x}{:02x}{:02x} key={:016x}",
+                    if is_copy { "copy" } else { "player" },
+                    rgb[0],
+                    rgb[1],
+                    rgb[2],
+                    lease.key
+                ));
+            } else {
+                reset_lease(base, lease);
+                return;
+            }
+        }
+        if !applied_now && lease.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
+            crate::log("iris_native: texture residency/independence timeout; keeping original eyes");
             let failed_key = lease.key;
             reset_lease(base, lease);
             st.failed_keys.insert(failed_key);
@@ -488,7 +489,6 @@ fn step_actor(st: &mut NativeState, base: usize, ped: usize, want: Option<(u64, 
     let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
     *lease = Lease {
         model,
-        stock_map,
         eye,
         key,
         entry,

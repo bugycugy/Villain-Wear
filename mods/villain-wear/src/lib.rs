@@ -11,12 +11,14 @@ mod hotkeys;
 mod platform;
 mod perf_log;
 mod data_files;
+#[cfg(feature = "testkit")]
+pub(crate) use data_files::add_heights;
 pub(crate) use data_files::{
-    add_heights, append_beside, catalog, catalog_category, cfg_text, has_hat_hair, headwear_hair_var, log, no_default_var,
+    append_beside, catalog, catalog_category, cfg_text, has_hat_hair, headwear_hair_var, log, no_default_var,
     protag_swap_body_theirs, protag_swap_dress, read_beside, read_data_or_builtin, write_beside_atomic, CATALOG,
     PEOPLE_PIECES, PROTAG_SWAP_LOADED, STORY_CAST,
 };
-use data_files::{load_catalog, load_slots, STYLES_FILE};
+use data_files::{load_catalog, STYLES_FILE};
 mod title_pause;
 mod ident;
 mod install_state;
@@ -33,13 +35,16 @@ mod probe_logic;
 mod parlor_logic;
 mod parlor;
 mod gate_feed;
+#[cfg(feature = "testkit")]
 mod live_world;
+#[cfg(feature = "testkit")]
 mod studio_link;
 mod wears;
 mod pswap;
 mod wears_logic;
 mod dress_gate;
 mod dress_gate_logic;
+mod tail_hook_logic;
 mod config_audit_logic;
 mod garment_studio_logic;
 mod mem;
@@ -55,6 +60,7 @@ mod player_wear;
 mod player_wear_logic;
 mod model_swap;
 mod lead_inventory;
+mod tattoo_stack;
 mod kept_look_logic;
 mod target;
 mod target_logic;
@@ -98,7 +104,6 @@ mod focus_session;
 mod script_host;
 mod startup;
 mod vise_link;
-mod runtime;
 mod dropped;
 mod fur_copies;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -377,10 +382,10 @@ pub(crate) fn finish_startup_after_addons() {
         addon_host::init_registered_addons(data_dir);
     }
     overlay::prefetch_data();
-    let rt = runtime::start(load_catalog(), load_slots());
+    let catalog = std::sync::Arc::new(load_catalog());
     perf_log::mark_catalog();
-    let _ = CATALOG.set(rt.catalog.clone());
-    overlay::start(rt.catalog.clone());
+    let _ = CATALOG.set(catalog.clone());
+    overlay::start(catalog);
     let cfg = read_render_cfg();
     let (probe_cfg, _) = probe_logic::ProbeConfig::parse(&cfg);
     anim_play::configure(&cfg, probe_cfg.preview_copy);
@@ -522,7 +527,11 @@ impl NativeMod for VillainWearMod {
         pswap::unload();
         section_cam::unload();
         item_alias::unload();
+        item_tables::unload();
+        fur_copies::unload();
+        skin_tone::unload();
         lead_inventory::unload();
+        tattoo_stack::unload();
         world_freeze::unload();
         preview_copy::unload();
         truekeys_compat::unload();
@@ -594,6 +603,11 @@ mod builtin_swap_tests {
         let old = include_str!("../data/release-render-0.2.1.txt");
         assert_eq!(crate::wears_logic::parse_value(old, "face_sculpt").as_deref(), Some("off"));
         std::fs::write(&file, old).unwrap();
+        super::data_files::seed_render_config(&dir, super::DEFAULT_RENDER_CONFIG);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), super::DEFAULT_RENDER_CONFIG);
+        let beta = include_str!("../data/release-render-0.2.4-beta.4.txt");
+        assert_eq!(crate::wears_logic::parse_value(beta, "jiggle").as_deref(), Some("off"));
+        std::fs::write(&file, beta).unwrap();
         super::data_files::seed_render_config(&dir, super::DEFAULT_RENDER_CONFIG);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), super::DEFAULT_RENDER_CONFIG);
         let changed = format!("{old}studio_key = f6\n");
@@ -771,12 +785,16 @@ mod unload_parity_tests {
         let linux = include_str!("lib.rs");
         let shutdown = &linux[linux.find("fn shutdown(&self)").expect("linux shutdown")..];
         let shutdown = &shutdown[..shutdown.find("\n    }\n").expect("end of shutdown")];
-        let have = unloads(shutdown);
-        for m in unloads(detach) {
+        let win_list = unloads(detach);
+        let linux_list = unloads(shutdown);
+        for m in &win_list {
             if WINDOWS_ONLY.contains(&m.as_str()) {
                 continue;
             }
-            assert!(have.contains(&m), "Linux shutdown does not call {m}::unload() (Windows detach does)");
+            assert!(linux_list.contains(m), "Linux shutdown does not call {m}::unload() (Windows detach does)");
+        }
+        for m in &linux_list {
+            assert!(win_list.contains(m), "Windows detach does not call {m}::unload() (Linux shutdown does)");
         }
     }
 }

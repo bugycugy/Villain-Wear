@@ -111,19 +111,6 @@ fn ask(r: Req) {
     }
 }
 
-static OPENER_GATE: aw::AtomicChordGate = aw::AtomicChordGate::new();
-
-/// True when the standalone animation wheel is enabled and its configured gamepad opener chord is currently active
-/// (with its first button held before the rest).
-pub fn opener_pad_down(buttons: u16) -> bool {
-    if !ON.load(Acquire) {
-        return false;
-    }
-    CFG.get().is_some_and(|c| {
-        c.mode == Mode::Standalone && c.pad.is_some_and(|chord| OPENER_GATE.step_active(chord, buttons))
-    })
-}
-
 /// True when the animation wheel is enabled and its configured keyboard opener key is currently held.
 pub fn opener_key_down(down: &[u8]) -> bool {
     if !ON.load(Acquire) {

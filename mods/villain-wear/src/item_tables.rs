@@ -1,5 +1,5 @@
-//! NPC kits as items, game side (pure part and method: item_tables_logic.rs). `npc_items = on` in
-//! villain-wear-render.txt turns it on; off by default until checked in game.
+//! NPC kits as items, game side (pure part and method: item_tables_logic.rs). On unless
+//! `npc_items = off` in villain-wear-render.txt.
 //!
 //! When: on the game's own thread, inside its item definitions lookup (an entry hook on 0xB1ED80), once per
 //! session. Either the definitions count has held for `STEADY_MS`, or the game asks for an NPC kit before that (a
@@ -18,9 +18,16 @@ use std::sync::{Mutex, OnceLock};
 use crate::hook::{self, Regs};
 use crate::item_tables_logic::{self as l, Pair, Table};
 
+enum InstalledHook {
+    Link(u64),
+    Patch(hook::Patch),
+}
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The definitions were extended (or cannot be): the hook returns at once.
 static DONE: AtomicBool = AtomicBool::new(false);
+static LOOKUP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static HOOK: Mutex<Option<InstalledHook>> = Mutex::new(None);
 static NPC_KEYS: OnceLock<std::collections::HashSet<u32>> = OnceLock::new();
 static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
 /// Last steadiness check (ms): the lookup runs very often, the table is read at most every `CHECK_MS`.
@@ -70,17 +77,50 @@ pub fn install(base: usize) {
         }
     }
     BASE.store(base, Relaxed);
-    let patch = match hook::hook_entry(base + l::RVA_DEF_LOOKUP, &l::DEF_LOOKUP_PROLOGUE, lookup_entered, "npc items: item lookup") {
-        Ok(p) => p,
-        Err(e) => return crate::log(&format!("npc items: hook not placed: {e}")),
+    let entry = base + l::RVA_DEF_LOOKUP;
+    let how = match hook::join_chain_before(entry, &l::DEF_LOOKUP_PROLOGUE, lookup_entered, &LOOKUP_ORIGINAL) {
+        Ok(link) => {
+            if let Ok(mut g) = HOOK.lock() {
+                *g = Some(InstalledHook::Link(link));
+            }
+            "in the host's detour chain"
+        }
+        Err(_) => {
+            let (patch, chained) = match hook::hook_entry_chainable(entry, &l::DEF_LOOKUP_PROLOGUE, lookup_entered, "npc items: item lookup") {
+                Ok(v) => v,
+                Err(e) => return crate::log(&format!("npc items: hook not placed: {e}")),
+            };
+            match hook::write_live(std::slice::from_ref(&patch)) {
+                Ok(_) => {
+                    if let Ok(mut g) = HOOK.lock() {
+                        *g = Some(InstalledHook::Patch(patch));
+                    }
+                    if chained { "chained onto existing detour" } else { "direct" }
+                }
+                Err(e) => return crate::log(&format!("npc items: hook not placed: {}", e.reason)),
+            }
+        }
     };
-    match hook::write_live(&[patch]) {
-        Ok(_) => crate::log("npc items: item lookup hook placed, the tables are extended once the game has them"),
-        Err(e) => return crate::log(&format!("npc items: hook not placed: {}", e.reason)),
-    }
+    crate::log(&format!("npc items: item lookup hook placed ({how}), the tables are extended once the game has them"));
     match crate::item_alias::install(base) {
         Ok((n, skipped)) => crate::log(&format!("npc items: {n} item natives answer an NPC kit as its template ({skipped} left alone)")),
         Err(e) => crate::log(&format!("npc items: item natives not hooked: {e}")),
+    }
+}
+
+/// Unhooks the item-definitions lookup hook on unload.
+pub fn unload() {
+    DONE.store(true, Release);
+    if let Ok(mut g) = HOOK.try_lock() {
+        match g.take() {
+            Some(InstalledHook::Link(h)) => {
+                let _ = hook::leave_chain(h);
+            }
+            Some(InstalledHook::Patch(p)) => {
+                let _ = hook::write_live(&[hook::undo(&p)]);
+            }
+            None => {}
+        }
     }
 }
 

@@ -28,9 +28,13 @@ pub enum Head {
 }
 
 pub fn classify_head(found: &[u8], original: &[u8]) -> Head {
+    let is_ff25_rip0 = found.len() >= 14 && found[..6] == [0xFF, 0x25, 0, 0, 0, 0];
+    let is_ff25_disp = found.len() >= 6 && found[0] == 0xFF && found[1] == 0x25 && found[2..6] != [0, 0, 0, 0];
+    let is_rel32 = found.len() >= 5 && found[0] == 0xE9;
+    let is_mov_rax_jmp = found.len() >= 12 && found[0] == 0x48 && found[1] == 0xB8 && found[10] == 0xFF && found[11] == 0xE0;
     if found.len() == original.len() && found == original {
         Head::Original
-    } else if (found.len() >= 14 && found[..6] == [0xFF, 0x25, 0, 0, 0, 0]) || (found.len() >= 5 && found[0] == 0xE9) {
+    } else if is_ff25_rip0 || is_ff25_disp || is_rel32 || is_mov_rax_jmp {
         Head::Detour
     } else {
         Head::Other
@@ -152,6 +156,12 @@ mod tests {
         let mut rel = ORIG;
         rel[0] = 0xE9;
         assert_eq!(classify_head(&rel, &ORIG), Head::Detour);
+        let mut rip_disp = ORIG;
+        rip_disp[..6].copy_from_slice(&[0xFF, 0x25, 0x10, 0, 0, 0]);
+        assert_eq!(classify_head(&rip_disp, &ORIG), Head::Detour);
+        let mut mov_jmp = ORIG;
+        mov_jmp[..12].copy_from_slice(&[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 0, 0, 0xFF, 0xE0]);
+        assert_eq!(classify_head(&mov_jmp, &ORIG), Head::Detour);
         let mut other = ORIG;
         other[0] = 0xCC;
         assert_eq!(classify_head(&other, &ORIG), Head::Other);

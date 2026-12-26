@@ -235,6 +235,7 @@ struct Scene {
     player_worn: Option<Vec<u32>>,
     player_pos: Option<[i32; 3]>,
     twins: Vec<Twin>,
+    flags_buf: Vec<u8>,
     cam: Vec<u8>,
     cam_ms: u64,
     studio_count: Option<u32>,
@@ -284,7 +285,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
     crate::body_presets::ENABLED.store(cac_body_pure::presets::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
     // `minimap_zoom = off|on|<meters>` (default 250): keeps the minimap zoomed out via HUD::SET_RADAR_ZOOM_TO_DISTANCE
     crate::minimap_zoom::configure(cfg_text);
-    // `jiggle = on|off` (default off): breast / butt bounce on the same pose hook (Modmee jiggle.inc, KLVS and Z-ROX)
+    // `jiggle = on|off` (default on): breast / butt bounce on the same pose hook (Modmee jiggle.inc, KLVS and Z-ROX)
     crate::face_sculpt::JIGGLE_ON.store(cac_body_pure::jiggle::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
     // `anims_file`, `anim_unfreeze`: configured in `finish_startup_after_addons` once add-ons settle
     // so `unlock_extra_anims` reflects any external extension mod.
@@ -296,13 +297,21 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
         return; // nothing: no file, no thread, `active` stays false
     }
     let _ = START.get_or_init(Instant::now);
-    let started = crate::beside(LOG_FILE).is_some() && start_writer();
-    crate::log(&format!(
-        "probes: probe_e0 {}, probe_hat {}; lines in {LOG_FILE} ({})",
-        if cfg.e0 { "ON (read-only)" } else { "off" },
-        if cfg.hat { "ON (one hat on the player, restored)" } else { "off" },
-        if started { "writer running" } else { "WRITER NOT STARTED, nothing will be logged" }
-    ));
+    let want_probe_log = cfg!(feature = "testkit")
+        || exp_cfg
+        || cfg.capture
+        || cfg.force_save
+        || tools_log
+        || crate::wears_logic::parse_flag(cfg_text, "probe_log");
+    let started = want_probe_log && crate::beside(LOG_FILE).is_some() && start_writer();
+    if want_probe_log {
+        crate::log(&format!(
+            "probes: probe_e0 {}, probe_hat {}; lines in {LOG_FILE} ({})",
+            if cfg.e0 { "ON (read-only)" } else { "off" },
+            if cfg.hat { "ON (one hat on the player, restored)" } else { "off" },
+            if started { "writer running" } else { "WRITER NOT STARTED, nothing will be logged" }
+        ));
+    }
     emit(
         "config",
         &[
@@ -439,6 +448,9 @@ const HITCH_MS: u128 = 70;
 
 /// Frame hook thread: logs a frame that took longer than `HITCH_MS` since the one before.
 fn hitch_frame() {
+    if !log_running() && !crate::capture::test_on() {
+        return;
+    }
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let now = std::time::Instant::now();
     let Ok(mut last) = LAST.try_lock() else { return };
@@ -526,6 +538,7 @@ fn scene_frame(p: &mut Probe) -> bool {
     let ms = now_ms();
     let base = p.base;
     let cap_on = p.cfg.capture;
+    let diag_on = log_running() || cap_on || crate::capture::test_on();
     let Some(sc) = p.scene.as_mut() else { return false };
     if ms < sc.next_ms {
         return false;
@@ -559,7 +572,9 @@ fn scene_frame(p: &mut Probe) -> bool {
     let pworn = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| items_of(&w));
     let ppos_dm = ppos.map(dm);
     if pworn != sc.player_worn {
-        emit("scene_player_worn", &[("ped", hex64(pr.ped as u64)), ("model", opt_hex(pr.model_key)), ("worn", worn_text(&pworn)), ("before", worn_text(&sc.player_worn))]);
+        if diag_on {
+            emit("scene_player_worn", &[("ped", hex64(pr.ped as u64)), ("model", opt_hex(pr.model_key)), ("worn", worn_text(&pworn)), ("before", worn_text(&sc.player_worn))]);
+        }
         sc.player_worn = pworn;
         want_cap = Some("player_worn");
     }
@@ -578,16 +593,21 @@ fn scene_frame(p: &mut Probe) -> bool {
         let header = mem::u64(base + PED_POOL_PTR).and_then(plausible).filter(|pool| mem::bytes(*pool, &mut raw));
         if !sc.header_logged {
             sc.header_logged = true;
-            emit("scene_pool_header", &[("pool", opt_hex(header.map(|x| x as u64))), ("raw", hex_bytes(&raw))]);
+            if diag_on {
+                emit("scene_pool_header", &[("pool", opt_hex(header.map(|x| x as u64))), ("raw", hex_bytes(&raw))]);
+            }
         }
         match (header, pool_header(&raw)) {
             (None, _) => sc.pool_refused = Some("pool_ptr_unreadable"),
             (_, None) => sc.pool_refused = Some("header_implausible"),
             (Some(_), Some(h)) => {
-                let mut flags = vec![0u8; h.count as usize * 4];
-                if mem::bytes(h.flags, &mut flags) {
+                let need = h.count as usize * 4;
+                if sc.flags_buf.len() != need {
+                    sc.flags_buf.resize(need, 0);
+                }
+                if mem::bytes(h.flags, &mut sc.flags_buf) {
                     for i in 0..h.count as usize {
-                        let fl = u32::from_le_bytes(flags[i * 4..i * 4 + 4].try_into().unwrap());
+                        let fl = u32::from_le_bytes(sc.flags_buf[i * 4..i * 4 + 4].try_into().unwrap());
                         if !slot_live(fl, h.mask) {
                             continue;
                         }
@@ -629,39 +649,41 @@ fn scene_frame(p: &mut Probe) -> bool {
             emit("scene_pool_refused", &[("reason", r.into())]);
         }
     }
-    let changed_set = twins.iter().map(|t| t.ped).collect::<Vec<_>>() != sc.twins.iter().map(|t| t.ped).collect::<Vec<_>>();
-    for t in &twins {
-        let old = sc.twins.iter().find(|o| o.ped == t.ped);
-        let worn_changed = old.is_none_or(|o| o.worn != t.worn);
-        let moved = old.is_none_or(|o| match (o.pos, t.pos) {
-            (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= 5),
-            (a, b) => a != b,
-        });
-        if worn_changed || moved || old.is_none_or(|o| o.draw != t.draw) {
-            let dist = match (t.pos, ppos_dm) {
-                (Some(a), Some(b)) => format!("{:.2}", distance(a.map(|x| x as f32 / 10.0), b.map(|x| x as f32 / 10.0))),
-                _ => "-".into(),
-            };
-            emit(
-                "scene_twin",
-                &[("ped", hex64(t.ped as u64)), ("new", yn(old.is_none())), ("born_copy", yn(t.born_copy)), ("dz_m", t.dz_m.map_or("-".into(), |z| format!("{z:.2}"))), ("pos", pos_text(t.pos)), ("player_pos", pos_text(ppos_dm)), ("dist_m", dist), ("draw", yn(t.draw)), ("worn_changed", yn(worn_changed && old.is_some())), ("worn", worn_text(&t.worn))],
-            );
-            if worn_changed && old.is_some() {
-                want_cap = want_cap.or(Some("twin_worn"));
+    let changed_set = twins.len() != sc.twins.len() || twins.iter().zip(&sc.twins).any(|(a, b)| a.ped != b.ped);
+    if diag_on {
+        for t in &twins {
+            let old = sc.twins.iter().find(|o| o.ped == t.ped);
+            let worn_changed = old.is_none_or(|o| o.worn != t.worn);
+            let moved = old.is_none_or(|o| match (o.pos, t.pos) {
+                (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= 5),
+                (a, b) => a != b,
+            });
+            if worn_changed || moved || old.is_none_or(|o| o.draw != t.draw) {
+                let dist = match (t.pos, ppos_dm) {
+                    (Some(a), Some(b)) => format!("{:.2}", distance(a.map(|x| x as f32 / 10.0), b.map(|x| x as f32 / 10.0))),
+                    _ => "-".into(),
+                };
+                emit(
+                    "scene_twin",
+                    &[("ped", hex64(t.ped as u64)), ("new", yn(old.is_none())), ("born_copy", yn(t.born_copy)), ("dz_m", t.dz_m.map_or("-".into(), |z| format!("{z:.2}"))), ("pos", pos_text(t.pos)), ("player_pos", pos_text(ppos_dm)), ("dist_m", dist), ("draw", yn(t.draw)), ("worn_changed", yn(worn_changed && old.is_some())), ("worn", worn_text(&t.worn))],
+                );
+                if worn_changed && old.is_some() {
+                    want_cap = want_cap.or(Some("twin_worn"));
+                }
             }
         }
-    }
-    for o in sc.twins.iter().filter(|o| !twins.iter().any(|t| t.ped == o.ped)) {
-        emit("scene_twin_gone", &[("ped", hex64(o.ped as u64))]);
-    }
-    if changed_set {
-        emit("scene_twins", &[("count", twins.len().to_string()), ("player", hex64(pr.ped as u64)), ("player_pos", pos_text(ppos_dm))]);
-        want_cap = want_cap.or(Some("twin_set"));
+        for o in sc.twins.iter().filter(|o| !twins.iter().any(|t| t.ped == o.ped)) {
+            emit("scene_twin_gone", &[("ped", hex64(o.ped as u64))]);
+        }
+        if changed_set {
+            emit("scene_twins", &[("count", twins.len().to_string()), ("player", hex64(pr.ped as u64)), ("player_pos", pos_text(ppos_dm))]);
+            want_cap = want_cap.or(Some("twin_set"));
+        }
     }
     sc.twins = twins;
 
-    // the final camera block, raw
-    if ms >= sc.cam_ms {
+    // the final camera block, raw (diagnostic probe log / capture only)
+    if diag_on && ms >= sc.cam_ms {
         let mut cam = vec![0u8; CAM_BYTES];
         if mem::bytes(base + CAM_FINAL, &mut cam) && cam != sc.cam {
             sc.cam_ms = ms + CAM_EVERY_MS;
@@ -670,30 +692,32 @@ fn scene_frame(p: &mut Probe) -> bool {
         }
     }
 
-    // studio-shot globals and the first page of records
-    let count = mem::u32(base + STUDIO_COUNT);
-    let out = mem::u32(base + STUDIO_OUTPUT_COUNTER);
-    let mut recs = Vec::new();
-    if let Some(page) = mem::u64(base + STUDIO_PAGES).and_then(plausible) {
-        let mut buf = vec![0u8; STUDIO_RECORD * STUDIO_PER_PAGE];
-        if mem::bytes(page, &mut buf) {
-            recs = buf.chunks_exact(STUDIO_RECORD).map(studio_fields).collect();
+    // studio-shot globals and the first page of records (diagnostic probe log / capture only)
+    if diag_on {
+        let count = mem::u32(base + STUDIO_COUNT);
+        let out = mem::u32(base + STUDIO_OUTPUT_COUNTER);
+        let mut recs = Vec::new();
+        if let Some(page) = mem::u64(base + STUDIO_PAGES).and_then(plausible) {
+            let mut buf = vec![0u8; STUDIO_RECORD * STUDIO_PER_PAGE];
+            if mem::bytes(page, &mut buf) {
+                recs = buf.chunks_exact(STUDIO_RECORD).map(studio_fields).collect();
+            }
         }
-    }
-    if count != sc.studio_count || out != sc.studio_out || recs != sc.studio_recs {
-        let rtext = recs.iter().enumerate().filter(|(_, r)| **r != [0; 4]).map(|(i, r)| format!("{i}:{:08x}/{:x}/{:08x}/{:08x}", r[0], r[1], r[2], r[3])).collect::<Vec<_>>().join(";");
-        emit("scene_studio", &[("count", count.map_or("-".into(), |c| c.to_string())), ("output_counter", out.map_or("-".into(), |c| c.to_string())), ("records", if rtext.is_empty() { "none".into() } else { rtext })]);
-        if out != sc.studio_out && sc.studio_out.is_some() {
-            want_cap = Some("studio_output");
+        if count != sc.studio_count || out != sc.studio_out || recs != sc.studio_recs {
+            let rtext = recs.iter().enumerate().filter(|(_, r)| **r != [0; 4]).map(|(i, r)| format!("{i}:{:08x}/{:x}/{:08x}/{:08x}", r[0], r[1], r[2], r[3])).collect::<Vec<_>>().join(";");
+            emit("scene_studio", &[("count", count.map_or("-".into(), |c| c.to_string())), ("output_counter", out.map_or("-".into(), |c| c.to_string())), ("records", if rtext.is_empty() { "none".into() } else { rtext })]);
+            if out != sc.studio_out && sc.studio_out.is_some() {
+                want_cap = Some("studio_output");
+            }
+            sc.studio_count = count;
+            sc.studio_out = out;
+            sc.studio_recs = recs;
         }
-        sc.studio_count = count;
-        sc.studio_out = out;
-        sc.studio_recs = recs;
-    }
 
-    if ms >= sc.beat_ms {
-        sc.beat_ms = ms + SCENE_BEAT_MS;
-        emit("scene_beat", &[("ticks", sc.ticks.to_string()), ("twins", sc.twins.len().to_string()), ("player_pos", pos_text(sc.player_pos)), ("pool", sc.pool_refused.unwrap_or("ok").into())]);
+        if ms >= sc.beat_ms {
+            sc.beat_ms = ms + SCENE_BEAT_MS;
+            emit("scene_beat", &[("ticks", sc.ticks.to_string()), ("twins", sc.twins.len().to_string()), ("player_pos", pos_text(sc.player_pos)), ("pool", sc.pool_refused.unwrap_or("ok").into())]);
+        }
     }
     let cap = want_cap.filter(|_| cap_on && ms >= sc.cap_ms);
     if cap.is_some() {

@@ -93,9 +93,14 @@ impl Text {
         Ok(Text { regular: Font::parse(regular)?, semibold: Font::parse(semibold)?, cache: FastMap::default(), sizes: RefCell::new(FastMap::default()), cut: RefCell::new((0, CoreFastMap::default())) })
     }
 
-    /// The bundled Open Sans (Regular and Semibold), for the DLL.
+    /// The bundled Open Sans (Regular and Semibold), zlib-compressed in the binary and inflated once on startup.
     pub fn embedded() -> Result<Text, String> {
-        Text::new(include_bytes!("../assets/OpenSans-Regular.ttf").to_vec(), include_bytes!("../assets/OpenSans-Semibold.ttf").to_vec())
+        let inflate = |name: &str, data: &[u8]| {
+            miniz_oxide::inflate::decompress_to_vec_zlib(data).map_err(|e| format!("{name}: inflate failed ({e:?})"))
+        };
+        let reg = inflate("OpenSans-Regular.ttf", include_bytes!("../assets/OpenSans-Regular.ttf.zlib"))?;
+        let semi = inflate("OpenSans-Semibold.ttf", include_bytes!("../assets/OpenSans-Semibold.ttf.zlib"))?;
+        Text::new(reg, semi)
     }
 
     /// Loads Open Sans from the system font folder (the prototype's source; the DLL embeds its own copy).

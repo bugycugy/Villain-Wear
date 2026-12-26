@@ -532,7 +532,7 @@ fn dress(ped: usize, k: &Key) -> i32 {
 
 // ------------------------------------------------------------------------------------------ outfit collections
 
-fn coll_release(c: u32) {
+pub(crate) fn coll_release(c: u32) {
     if pl::coll_valid(c) {
         let _ = invoke(nat::RELEASE_OUTFIT_COLLECTION, &[u64::from(c)]);
     }
@@ -567,13 +567,13 @@ fn clear_held_outfit(lead: Lead) {
     emit("appearance_clear_held", &[("lead", lead.name().into()), ("outfit", pl::hex32(cur)), ("ok", ok.to_string())]);
 }
 
-enum CollStart {
+pub(crate) enum CollStart {
     Wait { coll: u32, key: (u64, u64) },
     Done(bool),
 }
 
 /// One collection of `pairs` for the player `h`: requested (the game's own request) or force-applied.
-fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String> {
+pub(crate) fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String> {
     let c = invoke(nat::REQUEST_OUTFIT_COLLECTION, &[]).ok_or("REQUEST_OUTFIT_COLLECTION refused by VISE")?[0] as u32;
     if !pl::coll_valid(c) {
         return Err("no free outfit collection".into());
@@ -618,7 +618,7 @@ fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String> {
 }
 
 /// Some(applied) once the requested collection loaded and was applied (or given up); None while it loads.
-fn coll_poll(h: H, coll: u32, key: (u64, u64), since: u64, now: u64) -> Option<Result<(), String>> {
+pub(crate) fn coll_poll(h: H, coll: u32, key: (u64, u64), since: u64, now: u64) -> Option<Result<(), String>> {
     match invoke(nat::HAS_OUTFIT_REQUEST_LOADED, &[key.0, key.1]) {
         None => {
             coll_release(coll);
@@ -943,32 +943,6 @@ fn wear_begin(cfg: &Config, l: &mut Live, lead: Lead, me: &Me, h: H, first: bool
         l.watch[i].watching = true;
         l.watch[i].expect = expect.clone();
         emit("appearance_on", &[("lead", lead.name().into()), ("look", text.clone()), ("how", "kept".into()), ("why", why.into())]);
-        return None;
-    }
-    if over_only {
-        let items: Vec<u32> = over.iter().map(|p| p.0).collect();
-        if over.is_empty() || al::showing(&items, &worn_items) && items.iter().filter(|x| worn_items.contains(x)).count() * 10 >= items.len() * 9 {
-            // nothing saved, or the saved outfit is on (nine in ten of its pieces)
-            l.watch[i].watching = !over.is_empty();
-            l.watch[i].expect = items;
-            return None;
-        }
-    }
-    if over_only && !over.is_empty() {
-        // the owner dressed over the look: those clothes and the look's body go back together
-        match coll_begin(h, &over) {
-            Ok(CollStart::Wait { coll, key }) => {
-                return Some(Job { lead, kind: Kind::Wear { first }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Coll { coll, key, since: now }, tries: 0, how: "over", why: why.into() });
-            }
-            Ok(CollStart::Done(true)) => {
-                return Some(Job { lead, kind: Kind::Wear { first }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Settle(Settle::new(now)), tries: 0, how: "over", why: why.into() });
-            }
-            Ok(CollStart::Done(false)) | Err(_) => {
-                emit("appearance_over", &[("lead", lead.name().into()), ("used", "false".into()), ("why", "the clothes worn over the look did not go on; the look alone".into())]);
-            }
-        }
-    }
-    if over_only {
         return None;
     }
     // what the lead wears now except their face (body, hair, nails, tattoos, clothes; not a piece the look brought):

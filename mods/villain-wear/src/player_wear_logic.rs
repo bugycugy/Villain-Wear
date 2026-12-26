@@ -184,7 +184,10 @@ pub fn plan_with(items: &[Owned], look: &[u32], in_catalog: &dyn Fn(u32) -> bool
             Some(i) => p.on.push(i),
         }
     }
-    if !undress && (!p.not_owned.is_empty() || !p.not_catalog.is_empty()) {
+    // Only hold back wardrobe unequips when the look contains live-only CLOTHING (unowned wardrobe items or unlisted
+    // clothing items); non-clothing anatomy/head/hair items in `not_catalog` must not block unequipping old clothes.
+    let has_unlisted_clothing = p.not_catalog.iter().any(|&id| unlisted(id));
+    if !undress && (!p.not_owned.is_empty() || has_unlisted_clothing) {
         p.kept_on = std::mem::take(&mut p.off);
     }
     Ok(p)
@@ -738,12 +741,17 @@ mod tests {
     #[test]
     fn clothing_the_catalog_does_not_list_comes_off_with_its_outfit() {
         // 0x5000 a head, 0x5001 the lamp of the last outfit
-        let w = vec![o(0x5000, true), o(0x5001, true), o(1, true)];
+        let w = vec![o(0x5000, true), o(0x5001, true), o(1, true), o(2, true), o(3, false)];
         let lamp = |i: u32| i == 0x5001;
-        assert_eq!(plan_with(&w, &[1], &cat, &lamp, false).unwrap().off, vec![1]);
-        assert_eq!(plan_with(&w, &[], &cat, &lamp, true).unwrap().off, vec![1, 2]);
+        assert_eq!(plan_with(&w, &[1, 2], &cat, &lamp, false).unwrap().off, vec![1]);
+        assert_eq!(plan_with(&w, &[], &cat, &lamp, true).unwrap().off, vec![1, 2, 3]);
+        // Non-clothing anatomy (0x5000) in `look` must NOT block unequipping old owned clothes (2).
+        let p = plan_with(&w, &[0x5000, 1, 3], &cat, &lamp, false).unwrap();
+        assert_eq!(p.off, vec![1, 3], "old shirt (2) and lamp still unequip alongside head 0x5000: {p:?}");
+        assert!(p.kept_on.is_empty());
+        // Unlisted live-only clothing (0x5001) in `look` DOES keep old wardrobe clothes in `kept_on` to avoid nudity.
         let p = plan_with(&w, &[1, 0x5001], &cat, &lamp, false).unwrap();
-        assert!(p.off.is_empty() && p.kept_on.is_empty(), "{p:?}");
+        assert!(p.off.is_empty() && p.kept_on == vec![3], "{p:?}");
     }
 
     #[test]

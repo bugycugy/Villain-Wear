@@ -183,21 +183,22 @@ fn write_frame(m: &mut [f32]) {
     if fc > 0.5 {
         m[22] = fc;
     }
-    // Parlor-calibrated DOF (ev=scene_cam): 0.5 near planes, 0.1 m near-focus floor, 200 m far range,
-    // f/3000 pinhole infinite DOF, and m[31] = 10.0 so face/eyes close-ups stay razor sharp.
+    // Portrait blur uses Modmee's live DOF ramp (1.5 m near, 90 m far, spring 100) so the background actually blurs;
+    // when off, keep the parlor-calibrated pinhole (f/3000, 0.1 m near, 200 m far, spring 10) for razor-sharp shots.
+    let portrait = PORTRAIT.load(Relaxed);
     for v in &mut m[16..20] {
         *v = 0.5;
     }
     m[23] = 1.0;
-    m[24] = 0.1;
+    m[24] = if portrait { 1.5 } else { 0.1 };
     m[25] = 1.0;
-    m[26] = 200.0;
+    m[26] = if portrait { 90.0 } else { 200.0 };
     m[27] = 1.0;
-    let (fnum, focus) = lens_focus(PORTRAIT.load(Relaxed), d, sd);
+    let (fnum, focus) = lens_focus(portrait, d, sd);
     m[28] = fnum;
     m[29] = focus;
     m[30] = 1.0;
-    m[31] = 10.0;
+    m[31] = if portrait { 100.0 } else { 10.0 };
     m[32] = 300.0;
     for v in &mut m[33..=40] {
         *v = 0.0;
@@ -410,14 +411,6 @@ pub fn view_of(category: &str) -> View {
     }
 }
 
-/// Item-aware framing: routes toenail/pedicure items inside `"Nails"` to `View::Feet` (`SKEL_L_Foot`/`SKEL_R_Foot`).
-pub fn view_of_item(category: &str, item_name: &str) -> View {
-    if crate::nails_logic::wants_feet_camera(category, item_name) {
-        return View::Feet;
-    }
-    view_of(category)
-}
-
 /// The menu's framing of a category (or of the pseudo categories the overlay passes for a hovered item: `"Tied Hair"`,
 /// `"Toenails"`): `view_of`, except the views only the menu knows (tied-back hair from behind, a toenail close-up,
 /// a tattoo zone's own camera). Card capture keeps `view_of`.
@@ -476,20 +469,20 @@ static PORTRAIT: AtomicBool = AtomicBool::new(false);
 /// character itself went soft, owner 12-20); the f-number rises with the square of the shortfall so the section keeps
 /// the same depth of sharpness. Capped at 32, the top of Modmee's clamp, past which it is a pinhole for any view.
 const PORTRAIT_REF_DIST: f32 = 1.9;
-const PORTRAIT_FNUM_MAX: f32 = 32.0;
+/// Close-up f-number cap: stops down gently enough to keep the face crisp without hitting pinhole f/16..f/32.
+const PORTRAIT_FNUM_MAX: f32 = 6.5;
 
 /// The depth-of-field words of the picture, m[28] (f-number) and m[29] (focus distance), for a camera `d` metres from the
 /// target with the frame shifted `sd` sideways. Off: the pinhole and the radial distance of the parlor calibration. On:
-/// the focus sits on the section along the view axis (the frame's shift is parallel to the view, so the target's depth
-/// is `d`, not the slant `sqrt(d^2 + sd^2)` that put the focus plane behind it), 10 cm short of the target as before
-/// (the skin is in front of the bone the camera aims at), and the f-number follows `d`.
+/// the focus sits on the section along the view axis, 10 cm short of the target, and the f-number scales gently with
+/// `sqrt(ref / d)` up to `PORTRAIT_FNUM_MAX` so close-ups stay sharp without killing background blur.
 fn lens_focus(portrait: bool, d: f32, sd: f32) -> (f32, f32) {
     let short = (d - 0.10).max(0.05);
     if !portrait {
         return (3000.0, (short * short + sd * sd).sqrt());
     }
-    let k = PORTRAIT_REF_DIST / d.max(0.05);
-    ((PORTRAIT_FNUM * k * k).clamp(PORTRAIT_FNUM, PORTRAIT_FNUM_MAX), short)
+    let k = (PORTRAIT_REF_DIST / d.max(0.05)).sqrt();
+    ((PORTRAIT_FNUM * k).clamp(PORTRAIT_FNUM, PORTRAIT_FNUM_MAX), short)
 }
 /// Head look-at toward the camera stays off: TASK_LOOK_AT_ENTITY (0x794E332BFAC1C285) has 8 argument cells in the
 /// handler table and nothing in the title, Modmee, Kerosene or the native dumps names its parameters.
@@ -519,7 +512,7 @@ pub static AIM_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static LAST_FACING: AtomicU32 = AtomicU32::new(0);
 static LAST_AIM_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Packs a parlor-calibrated azimuth (radians, 0 = front, + = ped left) and optional distance (metres) for `AIM_OVERRIDE`.
+#[cfg(test)]
 pub fn pack_aim_override(az_rad: f32, dist_m: Option<f32>) -> u64 {
     pack_aim_override_ext(az_rad, dist_m, 0.0, false)
 }
@@ -858,14 +851,23 @@ pub static GAME_CAMERA: AtomicBool = AtomicBool::new(false);
 
 /// On the script thread (VISE tick): frames the preview copy (else the player) for the wanted section.
 pub fn tick(base: usize, target: Option<(u64, u64)>) {
-    let want = view_from(wanted_view()).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
-    let portrait = cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::STUDIO_PORTRAIT);
+    let raw_view = wanted_view();
+    let want = view_from(raw_view).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
+    if want.is_none() && (target.is_none() || raw_view == 255) {
+        if ON.swap(false, Relaxed) {
+            LAST_VIEW.store(255, Relaxed);
+            TURNTABLE_LOCKED.store(false, Relaxed);
+        }
+        return;
+    }
+    let settings = cac_core::menu_settings::snapshot().0;
+    let portrait = settings.on(cac_core::menu_settings::STUDIO_PORTRAIT);
     if PORTRAIT.swap(portrait, Relaxed) != portrait && portrait && !LOOK_AT_VERIFIED {
         crate::log("studio_portrait: blur on; head look-at off (TASK_LOOK_AT_ENTITY arguments are not verifiable)");
     }
     // the lamps belong to the studio being open, not to the camera: drawn also with the camera off, refused or held
     if let Some(h) = target {
-        if wanted_view() != 255 && !GAME_CAMERA.load(Relaxed) && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::STUDIO_LIGHTS) {
+        if raw_view != 255 && !GAME_CAMERA.load(Relaxed) && settings.on(cac_core::menu_settings::STUDIO_LIGHTS) {
             draw_lamps(h);
         }
     }
@@ -1019,10 +1021,10 @@ mod tests {
         let mut m = [0.0f32; 41];
         super::PORTRAIT.store(false, Relaxed);
         super::write_frame(&mut m);
-        assert_eq!(m[28], 3000.0);
+        assert_eq!((m[24], m[26], m[28], m[31]), (0.1, 200.0, 3000.0, 10.0));
         super::PORTRAIT.store(true, Relaxed);
         super::write_frame(&mut m);
-        assert_eq!(m[28], super::PORTRAIT_FNUM);
+        assert_eq!((m[24], m[26], m[28], m[31]), (1.5, 90.0, super::PORTRAIT_FNUM, 100.0));
         super::PORTRAIT.store(false, Relaxed);
         assert!(!super::LOOK_AT_VERIFIED);
     }
@@ -1049,7 +1051,7 @@ mod tests {
         let (n_whole, _) = super::lens_focus(true, 3.7, 1.0);
         assert_eq!(n_up, super::PORTRAIT_FNUM);
         assert_eq!(n_whole, super::PORTRAIT_FNUM);
-        assert!(n_face > 10.0 * n_up && n_face <= super::PORTRAIT_FNUM_MAX, "close-up stops down: {n_face}");
+        assert!(n_face > n_up && n_face <= super::PORTRAIT_FNUM_MAX, "close-up stops down gently without pinhole: {n_face}");
         // focus on the section along the axis, 10 cm short of the target, whatever the sideways shift
         assert!((f_face - 0.4).abs() < 1e-6 && (f_up - 1.8).abs() < 1e-6);
         let mut last = f32::MAX;

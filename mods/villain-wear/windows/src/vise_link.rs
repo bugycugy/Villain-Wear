@@ -8,7 +8,6 @@
 //! (owner 12-12 run 9205). `invoke(hash, args)` calls the verified 1.0.2.1 native handlers from
 //! `profiles/natives.1.0.2.1.json` directly.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
@@ -39,16 +38,16 @@ struct NativeCallCtx {
 }
 
 struct NativeMap {
-    by_hash: HashMap<u64, usize>,
-    by_name: HashMap<String, u64>,
+    by_hash: Vec<(u64, u32)>,
+    by_name: Vec<(Box<str>, u64)>,
 }
 
 fn parse_natives_json(text: &str) -> NativeMap {
-    let mut by_hash = HashMap::with_capacity(6000);
-    let mut by_name = HashMap::with_capacity(6000);
+    let mut by_hash: Vec<(u64, u32)> = Vec::with_capacity(6900);
+    let mut by_name: Vec<(Box<str>, u64)> = Vec::with_capacity(6900);
     let mut cur_hash: Option<u64> = None;
-    let mut cur_name: Option<String> = None;
-    let mut cur_rva: Option<usize> = None;
+    let mut cur_name: Option<Box<str>> = None;
+    let mut cur_rva: Option<u32> = None;
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -62,21 +61,69 @@ fn parse_natives_json(text: &str) -> NativeMap {
             }
         } else if let Some(rest) = line.strip_prefix("\"name\"") {
             if let Some(name) = rest.split('"').nth(1) {
-                cur_name = Some(name.to_owned());
+                cur_name = Some(name.into());
             }
         } else if let Some(rest) = line.strip_prefix("\"rva\"") {
             if let Some(hex) = rest.split('"').nth(1).and_then(|s| s.strip_prefix("0x")) {
-                cur_rva = usize::from_str_radix(hex, 16).ok();
+                cur_rva = u32::from_str_radix(hex, 16).ok();
             }
         } else if line.starts_with('}') {
             if let (Some(h), Some(rva)) = (cur_hash.take(), cur_rva.take()) {
-                by_hash.insert(h, rva);
+                by_hash.push((h, rva));
                 if let Some(name) = cur_name.take() {
-                    by_name.insert(name, h);
+                    by_name.push((name, h));
                 }
             }
         }
     }
+    by_hash.sort_unstable_by_key(|&(h, _)| h);
+    by_hash.dedup_by_key(|(h, _)| *h);
+    by_name.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    by_name.dedup_by(|a, b| a.0 == b.0);
+    NativeMap { by_hash, by_name }
+}
+
+fn parse_natives_bin_zlib(compressed: &[u8]) -> NativeMap {
+    const RAW_MAX: usize = 4 << 20;
+    let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate_up_to(compressed, RAW_MAX) else {
+        return NativeMap { by_hash: Vec::new(), by_name: Vec::new() };
+    };
+    if raw.len() < 4 {
+        return NativeMap { by_hash: Vec::new(), by_name: Vec::new() };
+    }
+    let cnt = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let header_end = 4usize.saturating_add(cnt.saturating_mul(12));
+    if header_end > raw.len() {
+        return NativeMap { by_hash: Vec::new(), by_name: Vec::new() };
+    }
+    let mut by_hash = Vec::with_capacity(cnt);
+    let mut by_name = Vec::with_capacity(cnt);
+    let rva_base = 4 + cnt * 8;
+    for i in 0..cnt {
+        let hp = 4 + i * 8;
+        let rp = rva_base + i * 4;
+        let h = u64::from_le_bytes(raw[hp..hp + 8].try_into().unwrap());
+        let rva = u32::from_le_bytes(raw[rp..rp + 4].try_into().unwrap());
+        by_hash.push((h, rva));
+    }
+    let mut pos = header_end;
+    for &(h, _) in &by_hash {
+        if pos + 2 > raw.len() {
+            break;
+        }
+        let nl = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        pos += 2;
+        if pos + nl > raw.len() {
+            break;
+        }
+        if nl > 0 {
+            if let Ok(name) = std::str::from_utf8(&raw[pos..pos + nl]) {
+                by_name.push((Box::<str>::from(name), h));
+            }
+        }
+        pos += nl;
+    }
+    by_name.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     NativeMap { by_hash, by_name }
 }
 
@@ -203,18 +250,35 @@ fn vise_now(started: std::time::Instant, active_since: &mut Option<u64>) -> Vise
             }
             return vise_from_state(st.state, active_since.map_or(0, |t| now.saturating_sub(t)));
         }
-        let xi = GetModuleHandleW(wide("xinput1_4.dll").as_ptr());
-        if xi.is_null() {
-            return Vise::Absent;
-        }
-        let mut path = [0u16; 520];
-        let n = (GetModuleFileNameW(xi, path.as_mut_ptr(), path.len() as u32) as usize).min(path.len());
         let mut sys = [0u16; 260];
         let m = (GetSystemDirectoryW(sys.as_mut_ptr(), sys.len() as u32) as usize).min(sys.len());
-        let path = std::path::PathBuf::from(String::from_utf16_lossy(&path[..n]));
         let sys = String::from_utf16_lossy(&sys[..m]).to_ascii_lowercase();
-        let own = m != 0 && path.to_string_lossy().to_ascii_lowercase().starts_with(&sys);
-        if n == 0 || own || !path.with_file_name("vise_core.dll").is_file() { Vise::Absent } else { Vise::Starting }
+        let mut path = [0u16; 520];
+        for proxy in ["xinput1_4.dll", "dinput8.dll", "version.dll", "dxgi.dll", "wininet.dll", "bink2w64.dll"] {
+            let h = GetModuleHandleW(wide(proxy).as_ptr());
+            if h.is_null() {
+                continue;
+            }
+            let n = (GetModuleFileNameW(h, path.as_mut_ptr(), path.len() as u32) as usize).min(path.len());
+            if n == 0 {
+                continue;
+            }
+            let p = std::path::PathBuf::from(String::from_utf16_lossy(&path[..n]));
+            let own = m != 0 && p.to_string_lossy().to_ascii_lowercase().starts_with(&sys);
+            if !own && p.with_file_name("vise_core.dll").is_file() {
+                return Vise::Starting;
+            }
+        }
+        // ViceHook / ScriptHookV style loaders may hook SCRIPT_INTERPRET shortly after image map: give them
+        // `ACTIVE_GRACE_MS` to place their detour before we hook the entry ourselves.
+        for loader in ["ViceHook.dll", "ScriptHookV.dll"] {
+            if !GetModuleHandleW(wide(loader).as_ptr()).is_null() {
+                let now = started.elapsed().as_millis() as u64;
+                let first = *active_since.get_or_insert(now);
+                return Vise::Active(now.saturating_sub(first));
+            }
+        }
+        Vise::Absent
     }
 }
 
@@ -229,7 +293,7 @@ pub fn install_native_host(game: usize) {
         .map(|text| parse_natives_json(&text))
     {
         Some(map) => (map, "profiles/natives.1.0.2.1.json"),
-        None => (parse_natives_json(include_str!("../../data/natives.1.0.2.1.json")), "embedded 1.0.2.1 native table"),
+        None => (parse_natives_bin_zlib(include_bytes!("../../data/natives.1.0.2.1.bin.zlib")), "embedded 1.0.2.1 native table"),
     };
     let count = map.by_hash.len();
     let _ = NATIVES.set(map);
@@ -323,7 +387,8 @@ pub fn invoke(hash: u64, args: &[u64]) -> Option<[u64; MAX_RETURNS]> {
     }
     let base = crate::script_host::base();
     let map = NATIVES.get()?;
-    let &rva = map.by_hash.get(&hash)?;
+    let idx = map.by_hash.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+    let rva = map.by_hash[idx].1 as usize;
     if base == 0 || rva == 0 {
         return None;
     }
@@ -356,7 +421,9 @@ pub fn invoke(hash: u64, args: &[u64]) -> Option<[u64; MAX_RETURNS]> {
 }
 
 pub fn resolve(name: &str) -> Option<u64> {
-    NATIVES.get()?.by_name.get(name).copied()
+    let by_name = &NATIVES.get()?.by_name;
+    let idx = by_name.binary_search_by(|(n, _)| n.as_ref().cmp(name)).ok()?;
+    Some(by_name[idx].1)
 }
 
 /// Logs the first few natives refused for running outside the features' script turn, so the caller can be found.

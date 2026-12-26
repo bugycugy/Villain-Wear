@@ -1,5 +1,5 @@
 //! Garment Studio, the pure part shared by the Linux .so and the Windows DLL: the `garment_studio` config key
-//! (default off) and the background job that fits and builds a garment from `villain-wear-garments/` without ever
+//! (default on) and the background job that fits and builds a garment from `villain-wear-garments/` without ever
 //! touching the game thread. Everything heavy is `cac_garment` (host-tested, game-free); this file is the thread,
 //! the state the UI polls, and the plan from a picked file. A finished kit is registered with the title by
 //! `fur_copies` (`kit_models`: the kit's `copies.tsv` rows are in the fur-copies format) the next time the title starts.
@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `garment_studio = on`: Default OFF; implies nothing else.
+/// On unless `garment_studio = off`; implies nothing else.
 pub fn enabled(cfg: &str) -> bool {
-    crate::wears_logic::parse_flag(cfg, "garment_studio")
+    crate::startup::swap_flag(cfg, &["garment_studio"])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,12 +299,12 @@ fn persist_ids(root: &Path, items: &[crate::add_items_logic::GarmentItem]) {
     }
 }
 
-/// `garment_studio = on` (set at start-up by `configure`).
+/// Not `garment_studio = off` (set at start-up by `configure`).
 pub fn enabled_now() -> bool {
     cac_core::garment_studio::lock().enabled
 }
 
-/// Start-up (`startup.rs`): the page is on the rail only with `garment_studio = on`.
+/// Start-up (`startup.rs`): the page is on the rail unless `garment_studio = off`.
 pub fn configure(cfg: &str) {
     cac_core::garment_studio::lock().enabled = enabled(cfg);
 }
@@ -317,12 +317,17 @@ const LIST_EVERY: u32 = 120;
 /// Script thread (`script_host`): nothing at all while the key is off. The job itself runs on its own thread; this
 /// only hands the page's request over, mirrors the state and keeps the file list of the page fresh.
 pub fn tick() {
+    let Ok(mut g) = STUDIO.try_lock() else { return };
+    let busy = g.as_ref().is_some_and(Studio::busy);
+    // Avoid blocking locks and synchronous disk `read_dir`/`fs::read` on the game script thread while playing.
+    if !busy && !crate::preview_copy::WANT.load(Ordering::Relaxed) {
+        return;
+    }
     let mut shared = cac_core::garment_studio::lock();
     if !shared.enabled {
         return;
     }
     let Some(root) = crate::beside(store::DIR).and_then(|d| d.parent().map(Path::to_path_buf)) else { return };
-    let Ok(mut g) = STUDIO.lock() else { return };
     let studio = g.get_or_insert_with(|| Studio::new(&root));
     if TICKS.fetch_add(1, Ordering::Relaxed) % LIST_EVERY == 0 && !studio.busy() {
         shared.sources = store::list_sources(&root).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();
@@ -336,9 +341,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_by_default_and_on_when_asked() {
-        assert!(!enabled(""));
-        assert!(!enabled("# garment_studio = on"));
+    fn on_by_default_and_off_when_asked() {
+        assert!(enabled(""));
+        assert!(enabled("# garment_studio = off"));
         assert!(!enabled("garment_studio = off"));
         assert!(enabled("garment_studio = on"));
     }
@@ -422,7 +427,7 @@ mod tests {
     fn configure_follows_the_key() {
         configure("garment_studio = on");
         assert!(cac_core::garment_studio::enabled());
-        configure("");
+        configure("garment_studio = off");
         assert!(!cac_core::garment_studio::enabled());
     }
 

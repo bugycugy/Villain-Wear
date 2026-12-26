@@ -47,10 +47,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+#[cfg(any(test, feature = "testkit"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(any(test, feature = "testkit"))]
 use std::time::Instant;
 
-use crate::thumbs::{CardImg, ImageKind, Picture};
+use crate::thumbs::{next_card_img_id, CardImg, ImageKind, Picture};
 
 /// SHA-256 shared with the offline capture tools (std only).
 #[path = "sha256.rs"]
@@ -703,8 +706,8 @@ fn read_index(dir: &Path, pack_len: u64) -> Result<(HashMap<Key, Row>, Loaded), 
 
 #[derive(Default)]
 struct Lru {
-    /// Decoded pixels and the stamp of the key's newest entry in `order`.
-    map: HashMap<Key, (Arc<[u8]>, u64)>,
+    /// Decoded pixels, the stamp of the key's newest entry in `order`, and the monotonic `CardImg::id`.
+    map: HashMap<Key, (Arc<[u8]>, u64, u64)>,
     /// Use order, oldest first. A touch pushes a new (key, stamp) and leaves the old entry to go stale (a stale entry
     /// is one whose stamp is not the map's); eviction skips those and `touch` sweeps them when they pile up.
     order: VecDeque<(Key, u64)>,
@@ -772,7 +775,7 @@ fn load_sibling_cutout(dir: &Path) -> (Option<PathBuf>, HashMap<Key, Row>) {
 /// What the decoded-picture cache says about a key.
 enum Hit {
     Bad,
-    Px(Arc<[u8]>),
+    Px(Arc<[u8]>, u64),
     Miss,
 }
 
@@ -875,15 +878,15 @@ impl CaptureCache {
             let mut crow = None;
             if let Ok(rows) = self.cutout_rows.read() {
                 if let Some(r) = rows.get(&k).filter(|r| Self::qc_shown(k.0, &r.qc) && raw_captured.is_none_or(|ts| r.captured >= ts)) {
-                    if let Hit::Px(px) = self.lru_hit(k, false) {
-                        return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
+                    if let Hit::Px(px, id) = self.lru_hit(k, false) {
+                        return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px, id }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
                     }
                     crow = Some(r.clone());
                 }
             }
             if let Some(r) = crow {
-                if let Some(px) = self.pixels_from(cdir, &r, false) {
-                    return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
+                if let Some((px, id)) = self.pixels_from(cdir, &r, false) {
+                    return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px, id }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
                 }
             }
         }
@@ -896,13 +899,13 @@ impl CaptureCache {
             // a decoded picture is usually there already: no copy of the row then
             match self.lru_hit(k, true) {
                 Hit::Bad => return None,
-                Hit::Px(px) => return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }),
+                Hit::Px(px, id) => return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px, id }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }),
                 Hit::Miss => {}
             }
             r.clone()
         };
-        let px = self.pixels_from(&self.dir, &r, true)?;
-        Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None })
+        let (px, id) = self.pixels_from(&self.dir, &r, true)?;
+        Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px, id }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None })
     }
 
     /// The cached pixels of `k` (touched as most recently used), or that it is known bad, or neither.
@@ -911,20 +914,20 @@ impl CaptureCache {
         if mark_bad && l.bad.contains(&k) {
             return Hit::Bad;
         }
-        match l.map.get(&k).map(|e| e.0.clone()) {
-            Some(px) => {
+        match l.map.get(&k).map(|e| (e.0.clone(), e.2)) {
+            Some((px, id)) => {
                 l.touch(k);
-                Hit::Px(px)
+                Hit::Px(px, id)
             }
             None => Hit::Miss,
         }
     }
 
-    fn pixels_from(&self, dir: &Path, r: &Row, mark_bad: bool) -> Option<Arc<[u8]>> {
+    fn pixels_from(&self, dir: &Path, r: &Row, mark_bad: bool) -> Option<(Arc<[u8]>, u64)> {
         let k = r.key();
         match self.lru_hit(k, mark_bad) {
             Hit::Bad => return None,
-            Hit::Px(px) => return Some(px),
+            Hit::Px(px, id) => return Some((px, id)),
             Hit::Miss => {}
         }
         let decoded = (|| {
@@ -943,13 +946,14 @@ impl CaptureCache {
         match decoded {
             Some(px) => {
                 let px: Arc<[u8]> = Arc::from(px);
+                let id = next_card_img_id();
                 l.bytes += px.len();
-                if let Some(e) = l.map.insert(k, (px.clone(), 0)) {
+                if let Some(e) = l.map.insert(k, (px.clone(), 0, id)) {
                     l.bytes -= e.0.len();
                 }
                 l.touch(k);
                 l.evict();
-                Some(px)
+                Some((px, id))
             }
             None => {
                 if mark_bad {
@@ -1033,7 +1037,8 @@ fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 
 // ------------------------------------------------------------------------------------------------------ demand
 
-/// What the browser showed recently, for the capture queue's order.
+/// What the browser showed recently, for the capture queue's order (testkit / tests only).
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Demand {
     /// The shown variation of every card drawn in the last redraw, in drawing order.
@@ -1042,6 +1047,7 @@ pub struct Demand {
     pub strip: Vec<u32>,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Default)]
 struct DemandState {
     /// (item, ms) per card drawn; the last redraw = notes within `BATCH_MS` of the newest.
@@ -1049,19 +1055,24 @@ struct DemandState {
     strip: VecDeque<u32>,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 const DEMAND_CAP: usize = 128;
+#[cfg(any(test, feature = "testkit"))]
 const BATCH_MS: u64 = 250;
 
+#[cfg(any(test, feature = "testkit"))]
 fn demand() -> &'static Mutex<DemandState> {
     static D: OnceLock<Mutex<DemandState>> = OnceLock::new();
     D.get_or_init(|| Mutex::new(DemandState::default()))
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn ms() -> u64 {
     static T0: OnceLock<Instant> = OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn note_strip_locked(d: &mut DemandState, item: u32) {
     d.strip.retain(|&x| x != item);
     d.strip.push_front(item);
@@ -1069,12 +1080,14 @@ fn note_strip_locked(d: &mut DemandState, item: u32) {
 }
 
 /// The owner hovered `item` (its capture goes ahead of the background fill).
+#[cfg(any(test, feature = "testkit"))]
 pub fn note_hovered(item: u32) {
     if let Ok(mut d) = demand().try_lock() {
         note_strip_locked(&mut d, item);
     }
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn note_drawn(items: &[u32], shown: usize, strip: bool) {
     let Some(&it) = items.get(shown) else { return };
     let now = ms();
@@ -1098,6 +1111,7 @@ fn note_drawn(items: &[u32], shown: usize, strip: bool) {
 }
 
 /// The demand as of now: `visible` = the cards of the newest redraw (an idle screen keeps its last cards).
+#[cfg(any(test, feature = "testkit"))]
 pub fn demand_snapshot() -> Demand {
     let Ok(d) = demand().lock() else { return Demand::default() };
     let newest = d.visible.iter().map(|&(_, t)| t).max().unwrap_or(0);
@@ -1186,16 +1200,27 @@ pub fn has_capture(items: &[u32]) -> Option<bool> {
 
 pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
     let c = installed()?;
+    #[cfg(any(test, feature = "testkit"))]
     note_drawn(items, shown, strip);
+    #[cfg(not(any(test, feature = "testkit")))]
+    let _ = strip;
     let at = |i: u32| {
         let b = key_body(i);
         (b != 0).then(|| c.picture_for((i, 0, b))).flatten()
     };
     // 12-11 owner: capture takes one picture per card (its lead, items[0]); a sibling colour has none of its own,
     // so the card shows the lead's picture (the colour is on the swatch), then any picture on the card.
-    at(*items.get(shown)?)
-        .or_else(|| at(*items.first()?))
-        .or_else(|| items.iter().find_map(|&i| at(i)))
+    let shown_item = *items.get(shown)?;
+    let first_item = *items.first()?;
+    if let Some(p) = at(shown_item) {
+        return Some(p);
+    }
+    if first_item != shown_item {
+        if let Some(p) = at(first_item) {
+            return Some(p);
+        }
+    }
+    items.iter().copied().filter(|&i| i != shown_item && i != first_item).find_map(at)
 }
 
 #[cfg(test)]
@@ -1266,7 +1291,7 @@ mod tests {
         for i in 0..100u32 {
             let k: Key = (i, 0, 0);
             l.bytes += px.len();
-            l.map.insert(k, (px.clone(), 0));
+            l.map.insert(k, (px.clone(), 0, u64::from(i) + 1));
             l.touch(k);
             l.evict();
             assert!(l.bytes <= LRU_BYTES);

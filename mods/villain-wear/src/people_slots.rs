@@ -18,14 +18,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
-use cac_core::catalog::Gender;
+use crate::probe_logic::worn_slot_category;
 
-use crate::probe_logic::{hex32, worn_slot_category};
-
-/// Lookups per frame.
-pub const PER_TICK: usize = 256;
-/// Unmapped slot hashes named in the summary.
-const TOP_UNMAPPED: usize = 12;
 /// Items whose worn slot is remembered at most (any item seen worn).
 pub const LEARN_CAP: usize = 16384;
 /// Frames between two looks at the people around.
@@ -36,91 +30,6 @@ pub const SCAN_PEDS: usize = 32;
 pub const POOL_MAX: usize = 512;
 /// Least time between two writes of learned rows.
 pub const WRITE_EVERY_MS: u64 = 30_000;
-
-/// What one lookup gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Probe {
-    /// The tables are not built yet: try again later, nothing counted.
-    NotBuilt,
-    /// No record of this item for this type.
-    Absent,
-    /// The record's slot hash.
-    Slot(u32),
-}
-
-/// One pass over the pieces of one body type.
-#[derive(Debug, Default)]
-pub struct Sweep {
-    ids: Vec<u32>,
-    next: usize,
-    pub absent: usize,
-    /// item -> slot hash.
-    pub found: BTreeMap<u32, u32>,
-}
-
-/// The pass's counts, for the log.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Summary {
-    pub pieces: usize,
-    pub found: usize,
-    pub absent: usize,
-    pub mapped: usize,
-    pub unmapped: usize,
-    /// The most common unmapped slots: `hex:count`, most first.
-    pub top_unmapped: Vec<(u32, usize)>,
-}
-
-/// Whether a piece of `g` is worn by body type `mtype` (0 = the male marker, else female; probe_logic PlayerRead).
-pub fn fits_type(g: Gender, mtype: u8) -> bool {
-    match g {
-        Gender::Any => true,
-        Gender::Male => mtype == 0,
-        Gender::Female => mtype != 0,
-    }
-}
-
-impl Sweep {
-    pub fn new(pieces: &[(u32, Gender)], mtype: u8) -> Sweep {
-        Sweep { ids: pieces.iter().filter(|(_, g)| fits_type(*g, mtype)).map(|(id, _)| *id).collect(), ..Sweep::default() }
-    }
-
-    pub fn done(&self) -> bool {
-        self.next >= self.ids.len()
-    }
-
-    /// Up to `budget` lookups; stops (without advancing) at the first `NotBuilt`. True once every piece is done.
-    pub fn step(&mut self, budget: usize, mut probe: impl FnMut(u32) -> Probe) -> bool {
-        for _ in 0..budget {
-            let Some(&id) = self.ids.get(self.next) else { break };
-            match probe(id) {
-                Probe::NotBuilt => return false,
-                Probe::Absent => self.absent += 1,
-                Probe::Slot(s) => {
-                    self.found.insert(id, s);
-                }
-            }
-            self.next += 1;
-        }
-        self.done()
-    }
-
-    /// item -> category for the pieces whose slot `worn_slot_category` knows.
-    pub fn mapped(&self) -> BTreeMap<u32, &'static str> {
-        self.found.iter().filter_map(|(id, s)| worn_slot_category(*s).map(|c| (*id, c))).collect()
-    }
-
-    pub fn summary(&self) -> Summary {
-        let mut un: BTreeMap<u32, usize> = BTreeMap::new();
-        for s in self.found.values().filter(|s| worn_slot_category(**s).is_none()) {
-            *un.entry(*s).or_default() += 1;
-        }
-        let unmapped = un.values().sum();
-        let mut top: Vec<(u32, usize)> = un.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        top.truncate(TOP_UNMAPPED);
-        Summary { pieces: self.ids.len(), found: self.found.len(), absent: self.absent, mapped: self.found.len() - unmapped, unmapped, top_unmapped: top }
-    }
-}
 
 /// Worn slots learned from worn lists: (item, slot) pairs the game already holds.
 #[derive(Debug, Default)]
@@ -188,11 +97,6 @@ impl Learned {
     pub fn take_pending(&mut self) -> BTreeMap<u32, &'static str> {
         std::mem::take(&mut self.pending)
     }
-
-    /// A piece the MetaPed sweep placed: no longer wanted here.
-    pub fn placed(&mut self, item: u32) {
-        self.wanted.remove(&item);
-    }
 }
 
 /// The next `n` of `len` items from `cursor`, wrapping (the pool walked in turns): (start, count, next cursor).
@@ -230,22 +134,7 @@ pub fn merge_rows(existing: &str, add: &BTreeMap<u32, &str>) -> String {
     out
 }
 
-pub fn top_text(top: &[(u32, usize)]) -> String {
-    if top.is_empty() {
-        return "-".into();
-    }
-    top.iter().map(|(s, n)| format!("{}:{n}", hex32(*s))).collect::<Vec<_>>().join(",")
-}
-
 // ------------------------------------------------------------------------------------------------ live
-
-struct State {
-    /// Body types whose pass is done this session.
-    done: [bool; 2],
-    sweep: Option<(u8, Sweep)>,
-}
-
-static STATE: Mutex<State> = Mutex::new(State { done: [false; 2], sweep: None });
 
 struct LearnState {
     learned: Option<Learned>,
@@ -353,74 +242,9 @@ pub fn learn_tick(base: usize) -> Option<Vec<(&'static str, String)>> {
     ])
 }
 
-/// Once per frame from the takeover (probe_live), with the player's body type. Returns the summary line's fields
-/// when a pass ends (the caller logs it).
-pub fn tick(base: usize, mtype: u8) -> Option<Vec<(&'static str, String)>> {
-    use crate::live::ProcMem;
-    use crate::probe_logic::{metaped_lookup, Lookup, Mem, DEF_CAT, DEF_ITEM};
-    let mut st = STATE.try_lock().ok()?;
-    let ty = usize::from(mtype != 0);
-    if st.done[ty] {
-        return None;
-    }
-    if st.sweep.as_ref().is_none_or(|(m, _)| *m != mtype) {
-        let pieces = crate::PEOPLE_PIECES.get().map(|p| p.unsorted.as_slice()).unwrap_or(&[]);
-        st.sweep = Some((mtype, Sweep::new(pieces, mtype)));
-    }
-    let (_, sw) = st.sweep.as_mut()?;
-    let finished = sw.step(PER_TICK, |item| match metaped_lookup(&ProcMem, base, mtype, item) {
-        Ok(Lookup::NotBuilt) => Probe::NotBuilt,
-        Ok(Lookup::Found(rec)) if ProcMem.u32(rec + DEF_ITEM) == Some(item) => {
-            ProcMem.u32(rec + DEF_CAT).filter(|c| *c != 0).map_or(Probe::Absent, Probe::Slot)
-        }
-        // a table that cannot be read counts as not built: the pass waits rather than calling everything absent
-        Err(_) => Probe::NotBuilt,
-        Ok(_) => Probe::Absent,
-    });
-    if !finished {
-        return None;
-    }
-    let (_, sw) = st.sweep.take()?;
-    st.done[ty] = true;
-    let mapped = sw.mapped();
-    let sum = sw.summary();
-    let _ = with_learned(|l| mapped.keys().for_each(|i| l.placed(*i)));
-    let wrote = write_rows(&mapped);
-    Some(vec![
-        ("mtype", mtype.to_string()),
-        ("pieces", sum.pieces.to_string()),
-        ("found", sum.found.to_string()),
-        ("absent", sum.absent.to_string()),
-        ("mapped", sum.mapped.to_string()),
-        ("unmapped", sum.unmapped.to_string()),
-        ("top_unmapped", top_text(&sum.top_unmapped)),
-        ("wrote", wrote.to_string()),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sweep_waits_for_tables_then_maps_by_slot() {
-        let pieces = [(1, Gender::Male), (2, Gender::Female), (3, Gender::Any), (4, Gender::Male), (5, Gender::Male)];
-        let mut sw = Sweep::new(&pieces, 0);
-        assert!(!sw.step(10, |_| Probe::NotBuilt));
-        assert_eq!(sw.found.len() + sw.absent, 0);
-        let probe = |id: u32| match id {
-            1 => Probe::Slot(0x777e_c6ef),
-            3 => Probe::Slot(0x0bad_0001),
-            4 => Probe::Slot(0x0bad_0001),
-            _ => Probe::Absent,
-        };
-        assert!(!sw.step(2, probe));
-        assert!(sw.step(10, probe));
-        let s = sw.summary();
-        assert_eq!((s.pieces, s.found, s.absent, s.mapped, s.unmapped), (4, 3, 1, 1, 2));
-        assert_eq!(s.top_unmapped, vec![(0x0bad_0001, 2)]);
-        assert_eq!(sw.mapped().into_iter().collect::<Vec<_>>(), vec![(1, "Shoes")]);
-    }
 
     #[test]
     fn learned_places_wanted_pieces_by_worn_slot_once() {
@@ -436,8 +260,6 @@ mod tests {
         assert_eq!(l.take_pending().into_iter().collect::<Vec<_>>(), vec![(0x10, "Shoes")]);
         assert!(!l.has_pending());
         assert_eq!((l.rows, l.left(), l.known()), (1, 2, 3));
-        l.placed(0x12);
-        assert_eq!(l.left(), 1);
     }
 
     #[test]
@@ -467,6 +289,5 @@ mod tests {
         add.insert(0x2u32, "Bags");
         let out = merge_rows("# c\n00000002\tHats & Caps\n00000003\tWatches\nzz\tx\n", &add);
         assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), vec!["00000002\tBags", "00000003\tWatches", "00000010\tShoes"]);
-        assert_eq!(top_text(&[(0xab, 3)]), "0x000000ab:3");
     }
 }

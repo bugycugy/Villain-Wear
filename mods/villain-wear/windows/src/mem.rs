@@ -1,7 +1,7 @@
 //! Fault-safe memory reads, writes, and Win32 virtual memory queries for Villain Wear.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -14,50 +14,52 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadI
 
 /// Readable-region cache (Kerosene 0.14.0 `metaped.cpp` `Regions` pattern) so hot script-thread
 /// walkers read directly behind our VEH fault guard instead of issuing kernel `ReadProcessMemory`+`VirtualQuery`
-/// syscalls per field when walking >48 heap allocations.
+/// syscalls per field when walking >48 heap allocations. Kept sorted for O(log N) lookup under shared `RwLock`.
 const REGION_CAP: usize = 256;
 struct RegionCache {
     entries: [(usize, usize); REGION_CAP],
     len: usize,
-    next: usize,
+    evict: usize,
 }
 
 impl RegionCache {
     const fn new() -> Self {
-        Self { entries: [(0, 0); REGION_CAP], len: 0, next: 0 }
+        Self { entries: [(0, 0); REGION_CAP], len: 0, evict: 0 }
     }
 
     fn contains(&self, lo: usize, hi: usize) -> bool {
-        for &(a, b) in &self.entries[..self.len] {
-            if lo >= a && hi <= b {
-                return true;
-            }
-        }
-        false
+        let slice = &self.entries[..self.len];
+        let idx = slice.partition_point(|&(a, _)| a <= lo);
+        idx > 0 && slice[idx - 1].1 >= hi
     }
 
     fn insert(&mut self, lo: usize, hi: usize) {
-        for &(a, b) in &self.entries[..self.len] {
-            if a == lo && b == hi {
-                return;
-            }
+        if self.contains(lo, hi) {
+            return;
         }
-        if self.len < REGION_CAP {
-            self.entries[self.len] = (lo, hi);
-            self.len += 1;
-        } else {
-            self.entries[self.next] = (lo, hi);
-            self.next = (self.next + 1) % REGION_CAP;
+        if self.len == REGION_CAP {
+            let drop_at = self.evict % self.len;
+            self.evict = self.evict.wrapping_add(1);
+            self.entries.copy_within(drop_at + 1..self.len, drop_at);
+            self.len -= 1;
         }
+        let pos = self.entries[..self.len].partition_point(|&(a, _)| a < lo);
+        if pos < self.len && self.entries[pos].0 == lo {
+            self.entries[pos].1 = self.entries[pos].1.max(hi);
+            return;
+        }
+        self.entries.copy_within(pos..self.len, pos + 1);
+        self.entries[pos] = (lo, hi);
+        self.len += 1;
     }
 
     fn clear(&mut self) {
         self.len = 0;
-        self.next = 0;
+        self.evict = 0;
     }
 }
 
-static READ_REGIONS: Mutex<RegionCache> = Mutex::new(RegionCache::new());
+static READ_REGIONS: RwLock<RegionCache> = RwLock::new(RegionCache::new());
 
 pub fn bytes(address: usize, out: &mut [u8]) -> bool {
     if address < 0x1_0000 || address >= 0x7FFF_FFFF_0000 {
@@ -69,7 +71,7 @@ pub fn bytes(address: usize, out: &mut [u8]) -> bool {
     let Some(end) = address.checked_add(out.len()) else {
         return false;
     };
-    let in_cache = READ_REGIONS.try_lock().is_ok_and(|g| g.contains(address, end));
+    let in_cache = READ_REGIONS.try_read().is_ok_and(|g| g.contains(address, end));
     if in_cache {
         let ok = crate::guard::guarded(|| unsafe {
             std::ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), out.len());
@@ -78,7 +80,7 @@ pub fn bytes(address: usize, out: &mut [u8]) -> bool {
         if ok {
             return true;
         }
-        if let Ok(mut g) = READ_REGIONS.lock() {
+        if let Ok(mut g) = READ_REGIONS.write() {
             g.clear();
         }
     }
@@ -95,7 +97,7 @@ pub fn bytes(address: usize, out: &mut [u8]) -> bool {
     if ok != 0 && read == out.len() {
         if let Some((lo, hi, true, _)) = vma_of(address) {
             if end <= hi {
-                if let Ok(mut g) = READ_REGIONS.try_lock() {
+                if let Ok(mut g) = READ_REGIONS.try_write() {
                     g.insert(lo, hi);
                 }
             }

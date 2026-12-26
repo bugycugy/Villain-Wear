@@ -338,7 +338,15 @@ pub fn configure_skip(cfg: &str) {
     SKIP.store(skip, Relaxed);
 }
 
+/// Monotonic script-tick sequence number used to memoize per-tick native queries like `body_shape::blocked`.
+static TICK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn tick_seq() -> u64 {
+    TICK_SEQ.load(Relaxed)
+}
+
 pub(crate) fn tick() {
+    TICK_SEQ.fetch_add(1, Relaxed);
     let base = BASE.load(Acquire);
     if base != 0 && !save_loading(base) {
         let cs = crate::vise_link::invoke(NAT_IS_CUTSCENE_PLAYING, &[]).is_some_and(|r| r[0] & 1 != 0);
@@ -354,13 +362,23 @@ pub(crate) fn tick() {
         CUTSCENE_ACTIVE.store(false, Relaxed);
     }
     let skip = SKIP.load(Relaxed);
-    for (i, (_, feature)) in FEATURES.iter().enumerate() {
-        if skip & (1u64 << i) == 0 {
-            let t = std::time::Instant::now();
-            let _ = std::panic::catch_unwind(*feature);
-            let ms = t.elapsed().as_millis() as u32;
-            if ms >= 20 && SLOW_SAID.fetch_add(1, Relaxed) < 40 {
-                crate::log(&format!("vise_link: {} held the script thread {ms} ms", FEATURES[i].0));
+    if SLOW_SAID.load(Relaxed) < 40 {
+        let mut prev = std::time::Instant::now();
+        for (i, &(name, feature)) in FEATURES.iter().enumerate() {
+            if skip & (1u64 << i) == 0 {
+                let _ = std::panic::catch_unwind(feature);
+                let now = std::time::Instant::now();
+                let ms = now.saturating_duration_since(prev).as_millis() as u32;
+                prev = now;
+                if ms >= 20 && SLOW_SAID.fetch_add(1, Relaxed) < 40 {
+                    crate::log(&format!("vise_link: {name} held the script thread {ms} ms"));
+                }
+            }
+        }
+    } else {
+        for (i, &(_, feature)) in FEATURES.iter().enumerate() {
+            if skip & (1u64 << i) == 0 {
+                let _ = std::panic::catch_unwind(feature);
             }
         }
     }

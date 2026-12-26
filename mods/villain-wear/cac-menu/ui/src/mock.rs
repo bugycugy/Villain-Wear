@@ -154,12 +154,17 @@ pub const BASE_PIECES: [u32; 3] = [0xB0D1_0001, 0xB0D1_0002, 0xB0D1_0003];
 impl MockBackend {
     /// `start` are catalog items the character wears at the start, in addition to the base pieces.
     pub fn new(catalog: Arc<Catalog>, start: &[u32], body: Gender) -> MockBackend {
+        Self::new_with_controls(catalog, start, body, Box::new(MockControls::new()))
+    }
+
+    /// Like [`MockBackend::new`], supplying `controls` directly so release builds never construct or link `MockControls`.
+    pub fn new_with_controls(catalog: Arc<Catalog>, start: &[u32], body: Gender, controls: Box<dyn ControlsApi>) -> MockBackend {
         let mut pieces: Vec<Piece> = BASE_PIECES.iter().map(|&i| Piece::new(i)).collect();
         pieces.extend(start.iter().map(|&i| Piece::new(i)));
         let mut look = Appearance::new();
         look.outfit = Outfit::from_pieces(pieces.iter().copied());
         MockBackend {
-            controls: Box::new(MockControls::new()),
+            controls,
             studio: Studio::new(catalog.clone(), look),
             game: MockGame::new(pieces, body),
             catalog,

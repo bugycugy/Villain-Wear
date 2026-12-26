@@ -150,14 +150,97 @@ pub fn same_or_detoured(live: &[u8], want: &[u8]) -> bool {
     detour_pad(live, want).is_some_and(|pad| pad <= 12)
 }
 
-/// Whether `live` is `want`, or the routine's entry starts with another loader's `jmp rel32` / `jmp [rip+0]` detour
-/// (any padding, whatever follows). Only for routines we CALL and never patch: a detour at the entry still runs the
-/// routine, as the scene lock rule above argues (Bandaid, VISE and ExtendedShops detour entries this way).
+/// Whether `live` is `want`, or the routine's entry starts with another loader's detour (`jmp rel32`, `jmp [rip+0]`,
+/// 6-byte `jmp [rip+disp32]`, or 12-byte `movabs rax; jmp rax`). Only for routines we CALL and never patch: a detour
+/// at the entry still runs the routine (Bandaid, VISE, ViceHook, VISF, MinHook, SafetyHook, ExtendedShops).
 pub fn call_site_ok(live: &[u8], want: &[u8]) -> bool {
-    live == want
-        || (live.len() == want.len()
-            && live.len() >= 14
-            && (live[0] == 0xE9 || live[..6] == [0xFF, 0x25, 0, 0, 0, 0]))
+    if live == want {
+        return true;
+    }
+    if live.len() != want.len() || live.len() < 5 {
+        return false;
+    }
+    live[0] == 0xE9
+        || (live.len() >= 14 && live[..6] == [0xFF, 0x25, 0, 0, 0, 0])
+        || (live.len() >= 6 && live[0] == 0xFF && live[1] == 0x25 && live[2..6] != [0, 0, 0, 0])
+        || (live.len() >= 12 && live[0] == 0x48 && live[1] == 0xB8 && live[10] == 0xFF && live[11] == 0xE0)
+}
+
+#[derive(Clone, Copy)]
+enum ForeignDetourKind {
+    AbsRip0,
+    RipRelIndirect,
+    Rel32,
+    MovRaxJmp,
+}
+
+struct ForeignDetour {
+    kind: ForeignDetourKind,
+    target: usize,
+    patch_len: usize,
+}
+
+fn decode_foreign_detour(entry: usize, found: &[u8], what: &'static str) -> Result<Option<ForeignDetour>, String> {
+    if found.len() >= 14 && found[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        let prev = u64::from_le_bytes(found[6..14].try_into().unwrap()) as usize;
+        if prev < 0x1_0000 || is_our_code(prev) {
+            return Err(format!("{what}: existing jmp [rip] target {prev:#x} at {entry:#x} is invalid or ours"));
+        }
+        return Ok(Some(ForeignDetour { kind: ForeignDetourKind::AbsRip0, target: prev, patch_len: 14 }));
+    }
+    if found.len() >= 6 && found[0] == 0xFF && found[1] == 0x25 && found[2..6] != [0, 0, 0, 0] {
+        let disp = i32::from_le_bytes([found[2], found[3], found[4], found[5]]);
+        let slot = entry.wrapping_add(6).wrapping_add_signed(disp as isize);
+        let prev = crate::mem::u64(slot).unwrap_or(0) as usize;
+        if prev < 0x1_0000 || is_our_code(prev) {
+            return Err(format!("{what}: existing jmp [rip+disp32] target {prev:#x} via {slot:#x} at {entry:#x} is invalid or ours"));
+        }
+        return Ok(Some(ForeignDetour { kind: ForeignDetourKind::RipRelIndirect, target: prev, patch_len: 6 }));
+    }
+    if found.len() >= 5 && found[0] == 0xE9 {
+        let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
+        let prev = (entry as i64 + 5 + i64::from(rel)) as usize;
+        if prev < 0x1_0000 || is_our_code(prev) {
+            return Err(format!("{what}: existing jmp rel32 target {prev:#x} at {entry:#x} is invalid or ours"));
+        }
+        return Ok(Some(ForeignDetour { kind: ForeignDetourKind::Rel32, target: prev, patch_len: 5 }));
+    }
+    if found.len() >= 12 && found[0] == 0x48 && found[1] == 0xB8 && found[10] == 0xFF && found[11] == 0xE0 {
+        let prev = u64::from_le_bytes(found[2..10].try_into().unwrap()) as usize;
+        if prev < 0x1_0000 || is_our_code(prev) {
+            return Err(format!("{what}: existing movabs+jmp target {prev:#x} at {entry:#x} is invalid or ours"));
+        }
+        return Ok(Some(ForeignDetour { kind: ForeignDetourKind::MovRaxJmp, target: prev, patch_len: 12 }));
+    }
+    Ok(None)
+}
+
+fn build_chain_patch(entry: usize, found: &[u8], det: &ForeignDetour, thunk: usize, what: &'static str) -> Result<Patch, String> {
+    let new = match det.kind {
+        ForeignDetourKind::AbsRip0 => {
+            let mut b = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
+            b.extend((thunk as u64).to_le_bytes());
+            b
+        }
+        ForeignDetourKind::RipRelIndirect => {
+            let mut b = vec![0xE9];
+            b.extend(rel32(entry + 5, thunk)?);
+            b.push(0x90);
+            b
+        }
+        ForeignDetourKind::Rel32 => {
+            let mut b = vec![0xE9];
+            b.extend(rel32(entry + 5, thunk)?);
+            b
+        }
+        ForeignDetourKind::MovRaxJmp => {
+            let mut b = vec![0x48, 0xB8];
+            b.extend((thunk as u64).to_le_bytes());
+            b.extend([0xFF, 0xE0]);
+            b
+        }
+    };
+    Ok(Patch { at: entry, expected: found[..det.patch_len].to_vec(), new, what })
 }
 
 /// `Some(0)` when `live == want`; `Some(pad)` when `live` is `jmp rel32`, then `nop`/`int3` padding
@@ -195,6 +278,7 @@ pub(crate) fn place(near_to: usize, code: &[u8]) -> Result<usize, String> {
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
         return Err("VirtualProtect(thunk) failed".into());
     }
+    unsafe { FlushInstructionCache(GetCurrentProcess(), page as _, code.len()) };
     if let Ok(mut v) = OUR_CODE.lock() {
         v.push((page as usize, 4096));
     }
@@ -335,34 +419,99 @@ fn chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str, 
         jump.resize(prologue.len(), 0x90);
         return Ok((Patch { at: entry, expected: prologue.to_vec(), new: jump, what }, false));
     }
-    if found.len() >= 14 && found[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
-        let prev = u64::from_le_bytes([
-            found[6], found[7], found[8], found[9], found[10], found[11], found[12], found[13],
-        ]) as usize;
-        if prev < 0x1_0000 || is_our_code(prev) {
-            return Err(format!("{what}: existing jmp [rip] target {prev:#x} at {entry:#x} is invalid or ours"));
-        }
-        let thunk = place(entry, &entry_thunk(before, &[], prev, refuse))?;
-        let mut new = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
-        new.extend((thunk as u64).to_le_bytes());
-        return Ok((Patch { at: entry, expected: found[..14].to_vec(), new, what }, true));
-    }
-    if found.len() >= 5 && found[0] == 0xE9 {
-        let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
-        let prev = (entry as i64 + 5 + i64::from(rel)) as usize;
-        if prev < 0x1_0000 || is_our_code(prev) {
-            return Err(format!("{what}: existing jmp rel32 target {prev:#x} at {entry:#x} is invalid or ours"));
-        }
-        let thunk = place(entry, &entry_thunk(before, &[], prev, refuse))?;
-        let mut new = vec![0xE9];
-        new.extend(rel32(entry + 5, thunk)?);
-        return Ok((Patch { at: entry, expected: found[..5].to_vec(), new, what }, true));
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let thunk = place(entry, &entry_thunk(before, &[], det.target, refuse))?;
+        return Ok((build_chain_patch(entry, &found, &det, thunk, what)?, true));
     }
     Err(format!("{what}: bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?} (or jmp detour)"))
 }
 
+/// Like [`hook_entry_rbx`], also chaining in front of any supported foreign detour at `entry`.
+pub fn hook_entry_rbx_chainable(entry: usize, prologue: &[u8], before: BeforeRbx, what: &'static str) -> Result<(Patch, bool), String> {
+    if prologue.len() < 5 {
+        return Err(format!("{what}: prologue < 5 bytes"));
+    }
+    let mut found = vec![0u8; prologue.len()];
+    if !crate::mem::bytes(entry, &mut found) {
+        return Err(format!("{what}: unreadable at {entry:#x}"));
+    }
+    if found == prologue {
+        let code = with_rbx_arg(before_thunk(before as usize, prologue, entry + prologue.len()))?;
+        let thunk = place(entry, &code)?;
+        let mut new = vec![0xE9];
+        new.extend(rel32(entry + 5, thunk)?);
+        new.resize(prologue.len(), 0x90);
+        return Ok((Patch { at: entry, expected: found, new, what }, false));
+    }
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let code = with_rbx_arg(before_thunk(before as usize, &[], det.target))?;
+        let thunk = place(entry, &code)?;
+        return Ok((build_chain_patch(entry, &found, &det, thunk, what)?, true));
+    }
+    Err(format!("{what}: bytes at {entry:#x} differ"))
+}
+
+/// Like [`hook_entry_skippable`], also chaining in front of any supported foreign detour at `entry`.
+pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str) -> Result<(Patch, bool), String> {
+    let mut found = vec![0u8; prologue.len()];
+    if !crate::mem::bytes(entry, &mut found) {
+        return Err(format!("{what}: unreadable at {entry:#x}"));
+    }
+    if found == prologue {
+        let mut code = before_thunk(before as usize, prologue, entry + prologue.len());
+        let at = code.len() - 14 - prologue.len();
+        code.splice(at..at, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
+        let thunk = place(entry, &code)?;
+        let mut jump = vec![0xE9];
+        jump.extend(rel32(entry + 5, thunk)?);
+        jump.resize(prologue.len(), 0x90);
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new: jump, what }, false));
+    }
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let mut code = before_thunk(before as usize, &[], det.target);
+        let at = code.len() - 14;
+        code.splice(at..at, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
+        let thunk = place(entry, &code)?;
+        return Ok((build_chain_patch(entry, &found, &det, thunk, what)?, true));
+    }
+    Err(format!("{what}: bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?} (or jmp detour)"))
+}
+
+/// Like [`before_thunk`] for mid-function sites where `rsp` may be either 0 or 8 mod 16: dynamically aligns `rsp`
+/// to 16 bytes before calling `before`, preserving `rbp` and pointing `rcx` at the saved `Regs`.
+fn mid_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    c.extend([0x55, 0x48, 0x89, 0xE5]); // push rbp; mov rbp, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80 (0x20 shadow + 6*0x10 xmm)
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x4D, 0x08]); // lea rcx, [rbp+8]: the saved Regs
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x89, 0xEC, 0x5D]); // mov rsp, rbp; pop rbp
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
 pub fn hook_mid(at: usize, bytes: &[u8], before: Before, what: &'static str) -> Result<Patch, String> {
-    hook_entry(at, bytes, before, what)
+    let mut found = vec![0u8; bytes.len()];
+    if !crate::mem::bytes(at, &mut found) || found != bytes {
+        return Err(format!("{what}: bytes at {at:#x} are {found:02x?}, expected {bytes:02x?}"));
+    }
+    let thunk = place(at, &mid_thunk(before as usize, bytes, at + bytes.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(at + 5, thunk)?);
+    jump.resize(bytes.len(), 0x90);
+    Ok(Patch { at, expected: bytes.to_vec(), new: jump, what })
 }
 
 /// Called AFTER the hooked routine returned, with its first argument (rcx at entry).
@@ -466,28 +615,9 @@ pub fn hook_entry_after_chainable(entry: usize, prologue: &[u8], after: After, w
         jump.resize(prologue.len(), 0x90);
         return Ok((Patch { at: entry, expected: prologue.to_vec(), new: jump, what }, false));
     }
-    if found.len() >= 14 && found[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
-        let prev = u64::from_le_bytes([
-            found[6], found[7], found[8], found[9], found[10], found[11], found[12], found[13],
-        ]) as usize;
-        if prev < 0x1_0000 || is_our_code(prev) {
-            return Err(format!("{what}: existing jmp [rip] target {prev:#x} at {entry:#x} is invalid or ours"));
-        }
-        let page = place_after(&[], prev)?;
-        let mut new = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
-        new.extend((page as u64).to_le_bytes());
-        return Ok((Patch { at: entry, expected: found[..14].to_vec(), new, what }, true));
-    }
-    if found.len() >= 5 && found[0] == 0xE9 {
-        let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
-        let prev = (entry as i64 + 5 + i64::from(rel)) as usize;
-        if prev < 0x1_0000 || is_our_code(prev) {
-            return Err(format!("{what}: existing jmp rel32 target {prev:#x} at {entry:#x} is invalid or ours"));
-        }
-        let page = place_after(&[], prev)?;
-        let mut new = vec![0xE9];
-        new.extend(rel32(entry + 5, page)?);
-        return Ok((Patch { at: entry, expected: found[..5].to_vec(), new, what }, true));
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let page = place_after(&[], det.target)?;
+        return Ok((build_chain_patch(entry, &found, &det, page, what)?, true));
     }
     Err(format!(
         "{what}: bytes at {entry:#x} are {:02x?}, expected {:02x?} (or jmp detour)",
@@ -496,8 +626,32 @@ pub fn hook_entry_after_chainable(entry: usize, prologue: &[u8], after: After, w
     ))
 }
 
+/// Like [`hook_entry_after`], at the routine's epilogue (`tail_hook_logic`): its first bytes stay the title's.
+pub fn hook_tail(base: usize, tail: &crate::tail_hook_logic::Tail, after: After, what: &'static str) -> Result<Patch, String> {
+    use crate::tail_hook_logic as l;
+    let at = base + tail.rva;
+    let (mut keep, mut found) = ([0u8; l::KEEP.len()], vec![0u8; tail.bytes.len()]);
+    if !crate::mem::bytes(base + tail.keep_rva, &mut keep) || keep != l::KEEP || !crate::mem::bytes(at, &mut found) || found != tail.bytes {
+        return Err(format!("{what}: the end of the routine at {at:#x} is {found:02x?}, not the title's"));
+    }
+    let page = place(at, &l::page(tail, after as usize, at + l::PATCH))?;
+    let rf = (page + l::TABLE) as *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY;
+    // SAFETY: a function table entry inside our own executable page, RVAs relative to the page.
+    if !unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlAddFunctionTable(rf, 1, page as u64) } {
+        crate::probe_live::emit_ext("hook_unwind_not_registered", &[("what", what.to_string())]);
+    }
+    let mut new = vec![0xE9];
+    new.extend(rel32(at + 5, page)?);
+    new.resize(l::PATCH, 0x90);
+    Ok(Patch { at, expected: found[..l::PATCH].to_vec(), new, what })
+}
+
 /// No loader on Windows offers a shared detour chain: the caller hooks the entry itself.
 pub fn join_chain(_entry: usize, _prologue: &[u8], _detour: usize, _original: &std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
+pub fn join_chain_before(_entry: usize, _prologue: &[u8], _before: Before, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
     Err("no detour chain on Windows".to_owned())
 }
 

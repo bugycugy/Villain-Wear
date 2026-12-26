@@ -96,26 +96,8 @@ pub static ADDON_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub static MASK_HIDE_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The look shown is posted again whole: two combined items (`takeover_core`), or Mandy's bikini became known for the
-/// Tattoos tab (`pack_hold`). Not set by colour changes (`MASKS_RECOLOURED`).
+/// Tattoos tab (`pack_hold`).
 pub static MAT_OVERRIDE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Mask items whose map-19 part colours `mat_override` just wrote: only those masks go on the preview copy again
-/// (`Post::Material`), never the whole outfit (owner 12-12 and 12-20: one item at a time; run 12-20: every mask colour
-/// re-dressed all 32 pieces).
-static MASKS_RECOLOURED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-
-/// `item`'s mask colours were written (`mat_override`).
-pub fn note_mask_recoloured(item: u32) {
-    let mut v = MASKS_RECOLOURED.lock().unwrap_or_else(|e| e.into_inner());
-    if !v.contains(&item) {
-        v.push(item);
-    }
-}
-
-/// The masks recoloured since the last take.
-pub fn take_masks_recoloured() -> Vec<u32> {
-    std::mem::take(&mut *MASKS_RECOLOURED.lock().unwrap_or_else(|e| e.into_inner()))
-}
 
 pub fn addon_tab_on() -> bool {
     ADDON_TAB.load(std::sync::atomic::Ordering::Relaxed)

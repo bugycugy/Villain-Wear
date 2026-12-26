@@ -153,7 +153,9 @@ pub struct GrillzConfig {
 
 impl Default for GrillzConfig {
     fn default() -> Self {
-        Self { fix_templates: true, custom_tint: None }
+        // Off by default: mutating shared base template kits 0x3B367C8F / 0x9CB0EAB2 in kit store 0 overrides
+        // shop grillz designs (kaol 12-26 confirmed `grillz_fix = off` restored gold canines).
+        Self { fix_templates: false, custom_tint: None }
     }
 }
 
@@ -183,7 +185,7 @@ pub fn parse_config(cfg_text: &str) -> (GrillzConfig, Vec<String>) {
             "grillz_fix" => match val.to_ascii_lowercase().as_str() {
                 "" | "on" | "true" | "1" => cfg.fix_templates = true,
                 "off" | "false" | "0" => cfg.fix_templates = false,
-                other => warns.push(format!("grillz_fix = {other}: not on|off; on")),
+                other => warns.push(format!("grillz_fix = {other}: not on|off; off")),
             },
             "grillz_tint" => match val.to_ascii_lowercase().as_str() {
                 "" | "off" | "none" => cfg.custom_tint = None,
@@ -254,6 +256,7 @@ mod tests {
         let (cfg, warns) = parse_config("grillz_fix = on\ngrillz_tint = #D4AF37\n");
         assert!(warns.is_empty());
         assert!(cfg.fix_templates);
+        assert!(!parse_config("").0.fix_templates, "grillz_fix defaults off");
         assert_eq!(cfg.custom_tint, Some([0xD4, 0xAF, 0x37]));
         let packed = pack_tint_rgb([0xD4, 0xAF, 0x37]);
         assert_eq!(unpack_tint_rgb(packed), [0xD4, 0xAF, 0x37]);

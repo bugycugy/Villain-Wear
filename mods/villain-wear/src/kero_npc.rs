@@ -164,8 +164,31 @@ fn begin_copy(me: H, now: u64) -> Result<(), String> {
         (Kind::Me, items_of(&crate::player_wear::capture(me)?))
     };
     let lead = if target_kind == Kind::Partner { lead } else { played };
-    let own = crate::outfits_logic::own_pieces(crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed));
-    let (items, vars) = kl::copy_look(&pairs, lead, &own, &own_worn, &is_body_piece);
+    let target_model = if target_kind == Kind::Partner {
+        match lead {
+            Gender::Male => cac_core::JASON_KEY,
+            Gender::Female => cac_core::LUCIA_KEY,
+            Gender::Any => crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    } else {
+        crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let own = crate::outfits_logic::own_pieces(target_model);
+    // Drop male facial hair when copying an NPC onto a female lead so Lucia never inherits a beard.
+    let copy_pairs: Vec<(u32, u32)> = if lead == Gender::Female {
+        pairs
+            .iter()
+            .copied()
+            .filter(|&(item, _)| {
+                !crate::catalog()
+                    .and_then(|c| c.get(item))
+                    .is_some_and(|it| it.category == "Facial Hair" && it.gender == Gender::Male)
+            })
+            .collect()
+    } else {
+        pairs.clone()
+    };
+    let (items, vars) = kl::copy_look(&copy_pairs, lead, &own, &own_worn, &is_body_piece);
     target::emit("kero_npc_copy", &[("model", crate::probe_logic::hex64(model)), ("pieces", items.len().to_string()), ("lead", format!("{lead:?}"))]);
     if let Ok(mut l) = LAST.lock() {
         *l = Some(Copied { model, name, pairs, female });
