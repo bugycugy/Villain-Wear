@@ -821,6 +821,7 @@ pub fn configure_keep(cfg_text: &str) {
 /// ped pool, each ped's model data (+0x20) giving its model key (+0x60) and size factor (+0x1CC, Modmee plugin.cpp
 /// `frame_of`, KLVS and Z-ROX, GPL-3.0-or-later). Every read fails instead of faulting (`crate::mem`); only factors the
 /// game can hold (0.8 .. 1.25) are returned, one per model. Any thread.
+#[cfg(feature = "testkit")]
 pub(crate) fn pool_frames() -> Vec<(u64, f32)> {
     let base = base();
     let mut out: Vec<(u64, f32)> = Vec::new();

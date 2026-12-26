@@ -116,12 +116,15 @@ impl DirtySet {
             self.rects[self.len as usize] = r;
             self.len += 1;
         } else {
-            // overflow: merge the pair (including `r`) that wastes the least area
-            let mut all: Vec<Rect> = self.rects[..self.len as usize].to_vec();
-            all.push(r);
+            // overflow: merge the pair (including `r`) that wastes the least area (stack-allocated, zero heap alloc)
+            let mut all = [Rect::new(0, 0, 0, 0); MAX_RECTS + 1];
+            let n = self.len as usize;
+            all[..n].copy_from_slice(&self.rects[..n]);
+            all[n] = r;
+            let count = n + 1;
             let (mut bi, mut bj, mut best) = (0, 1, u64::MAX);
-            for a in 0..all.len() {
-                for b in a + 1..all.len() {
+            for a in 0..count {
+                for b in a + 1..count {
                     let u = all[a].union(&all[b]);
                     let waste = u.area().saturating_sub(all[a].area() + all[b].area());
                     if waste < best {
@@ -129,14 +132,13 @@ impl DirtySet {
                     }
                 }
             }
-            let merged = all[bi].union(&all[bj]);
-            all.remove(bj);
-            all[bi] = merged;
-            self.len = 0;
-            for x in all {
-                self.rects[self.len as usize] = x;
-                self.len += 1;
+            all[bi] = all[bi].union(&all[bj]);
+            for k in bj..count - 1 {
+                all[k] = all[k + 1];
             }
+            let out_len = count - 1;
+            self.rects[..out_len].copy_from_slice(&all[..out_len]);
+            self.len = out_len as u8;
         }
         let covered: u64 = self.rects().iter().map(|r| r.area()).sum();
         if self.w as u64 * self.h as u64 > 0 && covered * 10 >= self.w as u64 * self.h as u64 * 6 {
@@ -235,17 +237,22 @@ impl TileDiff {
         assert_eq!(Some(px.len()), (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)));
         let t = self.tile;
         let (cols, rows) = (w.div_ceil(t), h.div_ceil(t));
-        let resized = (w, h) != (self.w, self.h) || self.hashes.len() != (cols * rows) as usize;
-        let mut new = Vec::with_capacity((cols * rows) as usize);
+        let total = (cols * rows) as usize;
+        let resized = (w, h) != (self.w, self.h) || self.hashes.len() != total;
+        if resized {
+            self.hashes.resize(total, 0);
+        }
         let mut set = DirtySet::empty(w, h);
         for ty in 0..rows {
             let mut run: Option<Rect> = None;
+            let row_base = (ty * cols) as usize;
             for tx in 0..cols {
                 let (x0, y0) = (tx * t, ty * t);
                 let (tw, th) = (t.min(w - x0), t.min(h - y0));
                 let hv = hash_tile(px, w, x0, y0, tw, th);
-                new.push(hv);
-                let changed = resized || self.hashes[(ty * cols + tx) as usize] != hv;
+                let idx = row_base + tx as usize;
+                let changed = resized || self.hashes[idx] != hv;
+                self.hashes[idx] = hv;
                 if changed {
                     let r = Rect::new(x0, y0, tw, th);
                     run = Some(run.map_or(r, |q| q.union(&r)));
@@ -257,7 +264,6 @@ impl TileDiff {
                 set.add(q);
             }
         }
-        self.hashes = new;
         self.w = w;
         self.h = h;
         if resized || force_full {

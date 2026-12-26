@@ -996,7 +996,8 @@ pub fn on_save_load() {
         st.zone_made.clear();
         st.zone_baked.clear();
         st.zone_err_noted.clear();
-        st.active_key = [hc::JASON_MODEL, hc::LUCIA_MODEL];
+        // Force next tick to reload lead hair colours from disk so a previous session's NPC swap never leaks onto a lead.
+        st.active_key = [0, 0];
         st.fights = 0;
         st.rest_until = 0;
         st.sig = 0;
@@ -1076,6 +1077,9 @@ pub fn tick() {
     if !st.loaded {
         load_files(st);
     }
+    if st.ready && now < st.next_try && st.dirty_at.is_none() && hc::lock().rev == st.saved_rev {
+        return;
+    }
     save_files(st, now);
     // the colour tables are watched for stillness during the load too (reads only), so the colour can go on as soon
     // as the screen opens
@@ -1119,14 +1123,14 @@ pub fn tick() {
                 return;
             }
         }
-        if now < st.next_try {
-            let cur_rev = hc::lock().rev;
-            if cur_rev == st.saved_rev {
-                return;
-            }
-        }
-        st.next_try = now + 100;
     }
+    if now < st.next_try {
+        let cur_rev = hc::lock().rev;
+        if cur_rev == st.saved_rev {
+            return;
+        }
+    }
+    st.next_try = now + 100;
     let copy = crate::preview_copy::COPY_PED.load(Acquire);
     let parlor = crate::preview_copy::PARLOR_PED.load(Acquire);
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);

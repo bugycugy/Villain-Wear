@@ -4,7 +4,7 @@
 //! Duplicate NPC style hashes from `iMex6K/ExtendedShops` v1.1.2 (`identical_styles.hpp`, GPL-3.0).
 //! Random Look, PII redaction, and ZIP builder are clean-room Rust.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 const IDENTICAL_STYLES_RAW: &str = include_str!("../data/identical_styles.txt");
@@ -21,11 +21,6 @@ fn duplicate_set() -> &'static HashSet<u32> {
     })
 }
 
-/// Returns `true` if `item_id` is a known identical duplicate NPC style.
-pub fn is_duplicate_style(item_id: u32) -> bool {
-    duplicate_set().contains(&item_id)
-}
-
 /// Every known duplicate style id except 0 and the protected add-on items: what the menu hides so identical styles
 /// show one card (the cached list is built once).
 pub fn duplicate_style_ids() -> Vec<u32> {
@@ -36,45 +31,6 @@ pub fn duplicate_style_ids() -> Vec<u32> {
         v
     })
     .clone()
-}
-
-/// Filters out identical duplicate NPC styles while preserving order.
-pub fn filter_duplicate_styles(items: &[u32]) -> Vec<u32> {
-    let dups = duplicate_set();
-    items.iter().copied().filter(|id| !dups.contains(id)).collect()
-}
-
-/// Fast deterministic Xorshift64 PRNG for Random Look generation.
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = if *state == 0 { 0x9E37_79B9_7F4A_7C15 } else { *state };
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
-
-/// Generates a randomized outfit picking at most one item per requested category from `candidates`
-/// (`(item_id, category)`), skipping identical duplicate NPC styles.
-pub fn randomize_look(candidates: &[(u32, &str)], categories: &[&str], seed: u64) -> Vec<u32> {
-    let dups = duplicate_set();
-    let mut by_cat: HashMap<&str, Vec<u32>> = HashMap::new();
-    for &(id, cat) in candidates {
-        if id != 0 && !dups.contains(&id) {
-            by_cat.entry(cat).or_default().push(id);
-        }
-    }
-    let mut rng = seed;
-    let mut out = Vec::with_capacity(categories.len());
-    for &cat in categories {
-        if let Some(pool) = by_cat.get(cat) {
-            if !pool.is_empty() {
-                let idx = (xorshift64(&mut rng) as usize) % pool.len();
-                out.push(pool[idx]);
-            }
-        }
-    }
-    out
 }
 
 /// Redacts Windows/Linux user paths (`C:\Users\<user>`, `/home/<user>`), username, and computer name
@@ -218,41 +174,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_style_table_loaded_and_filters() {
-        assert!(!duplicate_set().is_empty());
-        let first_dup = *duplicate_set().iter().next().unwrap();
-        assert!(is_duplicate_style(first_dup));
-        let filtered = filter_duplicate_styles(&[0x1234_5678, first_dup, 0x9ABC_DEF0]);
-        assert!(!filtered.contains(&first_dup));
-        assert!(filtered.contains(&0x1234_5678));
-    }
-
-    #[test]
     fn duplicate_style_ids_skip_zero_and_stay_in_the_table() {
         let ids = duplicate_style_ids();
         assert!(!ids.is_empty());
         assert!(!ids.contains(&0));
-        assert!(ids.iter().all(|&i| is_duplicate_style(i)));
+        assert!(ids.iter().all(|i| duplicate_set().contains(i)));
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn random_look_picks_one_per_category_deterministically() {
-        let items = [
-            (0x1001, "Hairstyles"),
-            (0x1002, "Hairstyles"),
-            (0x2001, "T-Shirts & Tops"),
-            (0x3001, "Pants"),
-            (0x3002, "Pants"),
-        ];
-        let cats = ["Hairstyles", "T-Shirts & Tops", "Pants"];
-        let a = randomize_look(&items, &cats, 42);
-        let b = randomize_look(&items, &cats, 42);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 3);
-        assert!(a[0] == 0x1001 || a[0] == 0x1002);
-        assert_eq!(a[1], 0x2001);
-        assert!(a[2] == 0x3001 || a[2] == 0x3002);
     }
 
     #[test]

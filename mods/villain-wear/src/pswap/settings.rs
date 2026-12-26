@@ -81,10 +81,6 @@ static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 /// Windows virtual-key code like 0x77). F5 unless the file says otherwise.
 static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x74);
 
-pub fn menu_key() -> u16 {
-    MENU_KEY.load(Relaxed)
-}
-
 /// Named keys besides F1-F12, A-Z, 0-9 and Numpad0-9.
 const KEY_NAMES: [(u16, &str); 13] = [
     (0x2D, "Insert"), (0x2E, "Delete"), (0x24, "Home"), (0x23, "End"), (0x21, "PageUp"), (0x22, "PageDown"),
@@ -99,10 +95,6 @@ pub fn key_name(k: u16) -> String {
         0x60..=0x69 => format!("Numpad{}", k - 0x60),
         _ => KEY_NAMES.iter().find(|n| n.0 == k).map_or_else(|| format!("{k:#04x}"), |n| n.1.to_string()),
     }
-}
-
-pub fn menu_key_name() -> String {
-    key_name(menu_key())
 }
 
 /// Whether a key may open the menu: not the keys the menu itself uses (arrows, Enter, Escape),

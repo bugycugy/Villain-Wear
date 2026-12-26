@@ -21,8 +21,9 @@ use crate::preview_copy::{base, now_ms, rd};
 const TICK_MS: u64 = 500;
 /// Encoded custom tint: bit 31 = enabled, low 24 bits = packed RGB.
 static CUSTOM_TINT: AtomicU32 = AtomicU32::new(0);
-static FIX_TEMPLATES: AtomicBool = AtomicBool::new(true);
+static FIX_TEMPLATES: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
+static TEMPLATES_DONE: AtomicBool = AtomicBool::new(false);
 static NEXT_MS: AtomicU64 = AtomicU64::new(0);
 
 struct SavedPatch {
@@ -51,24 +52,13 @@ fn cached_recs() -> &'static Mutex<Option<CachedRecs>> {
     CACHED_RECS.get_or_init(|| Mutex::new(None))
 }
 
-fn restore_saved(addr: usize) -> bool {
-    let orig = patches()
-        .lock()
-        .ok()
-        .and_then(|list| list.iter().find(|p| p.addr == addr).map(|p| p.orig.clone()));
-    if let Some(orig) = orig {
-        crate::mem::write_bytes(addr, &orig)
-    } else {
-        false
-    }
-}
-
 pub fn configure(cfg_text: &str) {
     let (cfg, warns) = gl::parse_config(cfg_text);
     for w in warns {
         crate::log(&format!("grillz: {w}"));
     }
     FIX_TEMPLATES.store(cfg.fix_templates, Relaxed);
+    TEMPLATES_DONE.store(false, Relaxed);
     set_custom_tint(cfg.custom_tint);
     cac_body_pure::grillz_color::set_enabled(true, cfg.custom_tint);
     crate::log(&format!(
@@ -129,7 +119,10 @@ pub fn unload() {
     }
     if let Ok(mut list) = patches().try_lock() {
         for p in list.drain(..) {
-            let _ = crate::mem::write_bytes(p.addr, &p.orig);
+            // Never write back stale choice-list pointers at part+0x60 if the game relocated/freed them.
+            if p.orig.len() != 16 {
+                let _ = crate::mem::write_bytes(p.addr, &p.orig);
+            }
         }
     }
 }
@@ -174,6 +167,8 @@ fn resolve_recs(b: usize) -> Option<[(Option<usize>, Option<usize>); 2]> {
             if let Ok(mut list) = patches().lock() {
                 list.clear();
             }
+            TEMPLATES_DONE.store(false, Relaxed);
+            DIRTY.store(true, Release);
         }
     }
     let (records, swiss) = read_store0(b)?;
@@ -202,11 +197,12 @@ pub fn tick() {
     let fix = FIX_TEMPLATES.load(Relaxed);
     let tint = custom_tint();
     let ui_changed = LAST_UI_TINT_CHANGE.load(Acquire);
+    let dirty = DIRTY.load(Acquire);
     if !fix && tint.is_none() && !ui_changed {
         return;
     }
     let now = now_ms();
-    if !DIRTY.load(Acquire) && now < NEXT_MS.load(Relaxed) {
+    if !dirty && !ui_changed && now < NEXT_MS.load(Relaxed) {
         return;
     }
     NEXT_MS.store(now + TICK_MS, Relaxed);
@@ -216,6 +212,10 @@ pub fn tick() {
         return;
     }
     let Some(recs) = resolve_recs(b) else { return };
+    // Avoid per-500ms heap allocations once templates/tints are applied and store shape has not moved.
+    if !DIRTY.load(Acquire) && !ui_changed && TEMPLATES_DONE.load(Relaxed) {
+        return;
+    }
 
     let mut fixed_count = 0usize;
     for (idx, spec) in GRILL_SPECS.iter().enumerate() {
@@ -272,25 +272,17 @@ pub fn tick() {
             let _ = write_and_save(tmpl_rec + REC_EXTRA_ZERO_OFF, &0u32.to_le_bytes());
         }
 
-        // Apply valid tint field (+0x1C) and 3-byte tint (+0x20) when unset or custom-tinted,
-        // or restore defaults when the user clicks Reset.
+        // Apply valid tint field (+0x1C) and 3-byte tint (+0x20) on the template record only (never mutate the
+        // shared donor shop parents 0x5E8B3D38 / 0x11E6C54D in place, which breaks all shop grill designs).
         if let Some(rgb) = tint {
             let _ = write_and_save(tmpl_rec + REC_TINT_FIELD_OFF, &gl::GRILL_TINT_FIELD.to_le_bytes());
             let _ = write_and_save(tmpl_rec + REC_TINT_OFF, &gl::pack_tint_rgb(rgb).to_le_bytes());
             fixed_count += 1;
-            if let Some(donor_rec) = donor_opt {
-                let _ = write_and_save(donor_rec + REC_TINT_FIELD_OFF, &gl::GRILL_TINT_FIELD.to_le_bytes());
-                let _ = write_and_save(donor_rec + REC_TINT_OFF, &gl::pack_tint_rgb(rgb).to_le_bytes());
-            }
         } else if ui_changed {
             let _ = write_and_save(tmpl_rec + REC_TINT_FIELD_OFF, &gl::GRILL_TINT_FIELD.to_le_bytes());
             let _ = write_and_save(tmpl_rec + REC_TINT_OFF, &spec.default_tint.to_le_bytes());
-            if let Some(donor_rec) = donor_opt {
-                let _ = restore_saved(donor_rec + REC_TINT_FIELD_OFF);
-                let _ = restore_saved(donor_rec + REC_TINT_OFF);
-            }
             fixed_count += 1;
-        } else {
+        } else if fix {
             let cur_tint = crate::mem::u32(tmpl_rec + REC_TINT_OFF).unwrap_or(0x00FF_FFFF);
             if let Some((tf, tw)) = gl::resolve_record_tint(cur_tint, spec.default_tint, None) {
                 let _ = write_and_save(tmpl_rec + REC_TINT_FIELD_OFF, &tf.to_le_bytes());
@@ -300,6 +292,7 @@ pub fn tick() {
         }
     }
 
+    TEMPLATES_DONE.store(true, Relaxed);
     let was_ui = LAST_UI_TINT_CHANGE.swap(false, AcqRel);
     if was_ui {
         gl::bump_tint_revision();

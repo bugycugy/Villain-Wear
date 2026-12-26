@@ -281,6 +281,16 @@ static SAID_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// (`COLOUR_AFTER_MS` after a new answer, then once more; at most once per `COLOUR_GAP_MS`).
 static COLOUR_SEEN: AtomicU64 = AtomicU64::new(0);
 static COLOUR_DUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static COLOUR_DUE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicU32 = AtomicU32::new(0);
+
+struct BusyGuard;
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, AcqRel);
+    }
+}
 static COLOUR_ARMED_AT: AtomicU64 = AtomicU64::new(0);
 
 fn log(s: &str) {
@@ -350,18 +360,21 @@ pub fn configure(game: usize, cfg: &str) {
         return;
     }
     let patches = [
-        hook::hook_entry_skippable(game + REG_LOOKUP, &REG_LOOKUP_PROLOGUE, registry_lookup, "fur copies: registry lookup"),
-        hook::hook_entry_skippable(game + MODEL_DATA, &MODEL_DATA_PROLOGUE, model_data, "fur copies: model data"),
+        hook::hook_entry_skippable_chainable(game + REG_LOOKUP, &REG_LOOKUP_PROLOGUE, registry_lookup, "fur copies: registry lookup"),
+        hook::hook_entry_skippable_chainable(game + MODEL_DATA, &MODEL_DATA_PROLOGUE, model_data, "fur copies: model data"),
     ];
     let mut ok = Vec::new();
     for p in patches {
         match p {
-            Ok(p) => ok.push(p),
+            Ok((p, _)) => ok.push(p),
             Err(e) => return log(&format!("hook not placed ({e}): off")),
         }
     }
     if let Err(e) = hook::write_live(&ok) {
         return log(&format!("hooks not written ({}): off", e.reason));
+    }
+    if let Ok(mut g) = HOOK_PATCHES.lock() {
+        *g = ok;
     }
     let (dir, mut models) = fur.unwrap_or_default();
     let strands = if dir.as_os_str().is_empty() { Vec::new() } else { read_strands(&dir) };
@@ -569,16 +582,24 @@ fn say_bodies() {
 
 /// New copies on a look: the mask colours rescan once the copy has streamed in (its material is its own slot).
 fn colour_copies() {
-    let now = crate::preview_copy::now_ms();
     let answered = ANSWERED.load(Relaxed);
+    let seen = COLOUR_SEEN.load(Relaxed);
+    if answered == seen && !COLOUR_DUE_NONEMPTY.load(Acquire) {
+        return;
+    }
+    let now = crate::preview_copy::now_ms();
     let Ok(mut due) = COLOUR_DUE.lock() else { return };
     if answered != COLOUR_SEEN.swap(answered, Relaxed) && now.saturating_sub(COLOUR_ARMED_AT.load(Relaxed)) >= COLOUR_GAP_MS {
         COLOUR_ARMED_AT.store(now, Relaxed);
         *due = COLOUR_AFTER_MS.iter().map(|d| now + d).collect();
+        COLOUR_DUE_NONEMPTY.store(!due.is_empty(), Release);
     }
     if due.first().is_some_and(|&t| now >= t) {
         due.remove(0);
+        COLOUR_DUE_NONEMPTY.store(!due.is_empty(), Release);
         crate::mat_override::copies_loaded();
+    } else if due.is_empty() {
+        COLOUR_DUE_NONEMPTY.store(false, Release);
     }
 }
 
@@ -646,13 +667,6 @@ fn strand_parts_checked(base: usize, model: u64) -> (bool, Vec<u64>) {
     let n = ((hdr >> 3) + (hdr & 7)).min(64) as usize;
     let parts: Vec<u64> = (0..n).filter_map(|k| crate::mem::u64(list + 4 + k * 8)).filter(|h| *h != 0).collect();
     (true, parts)
-}
-
-/// A model's fur strand parts (model data 0x694620 +0x10 -> u32 header, `(hdr >> 3) + (hdr & 7)` u64 part hashes):
-/// None when the model has no model data or no strand list. Read-only (the title's own lookup, guarded).
-pub fn strand_parts(base: usize, model: u64) -> Option<Vec<u64>> {
-    let (_, parts) = strand_parts_checked(base, model);
-    (!parts.is_empty()).then_some(parts)
 }
 
 /// Strand slot probe (owner 12-19, strand copies): every part hash of the copied models and its LOD hashes through
@@ -1101,6 +1115,14 @@ fn live() -> Option<&'static Live> {
 unsafe extern "win64" fn registry_lookup(regs: *mut Regs) {
     let r = unsafe { &mut *regs };
     r.rax = 0;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    BUSY.fetch_add(1, AcqRel);
+    let _busy = BusyGuard;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
     let Some(l) = live() else { return };
     if let Some(i) = l.copy_to_orig.iter().position(|(c, _)| *c == r.r8) {
         let Some(v) = value_of_copy(l, r.r8) else { return };
@@ -1135,8 +1157,31 @@ pub const TITLE_FEMALE: [(u64, u64); 1] = [
 
 /// (original model murmur, female model murmur) of every live copy plus `TITLE_FEMALE`: what the female fur items
 /// swap. Empty until the copies are registered (or when `fur_copies = off`).
+static HOOK_PATCHES: Mutex<Vec<hook::Patch>> = Mutex::new(Vec::new());
+
+/// Unhooks `REG_LOOKUP` and `MODEL_DATA` on unload and waits for in-flight hook callbacks to drain.
+pub fn unload() {
+    UNLOADING.store(true, Release);
+    if let Ok(mut g) = HOOK_PATCHES.try_lock() {
+        if !g.is_empty() {
+            let undo: Vec<hook::Patch> = g.iter().map(hook::undo).collect();
+            if hook::write_live(&undo).is_ok() {
+                g.clear();
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while BUSY.load(Acquire) > 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+}
+
 pub fn drawable_pairs() -> Vec<(u64, u64)> {
     live().map(|l| l.copy_to_orig.iter().filter(|(c, _)| !l.kits.contains(c)).map(|&(c, o)| (o, c)).chain(TITLE_FEMALE).collect()).unwrap_or_default()
+}
+
+pub fn has_drawable_pairs() -> bool {
+    !TITLE_FEMALE.is_empty() || live().is_some_and(|l| l.copy_to_orig.iter().any(|(c, _)| !l.kits.contains(c)))
 }
 
 /// (donor drawable murmur, the kit's drawable murmur) of every live garment kit (`garment_studio = on`): what a wardrobe
@@ -1161,6 +1206,14 @@ pub fn has_copy(original: &str) -> bool {
 unsafe extern "win64" fn model_data(regs: *mut Regs) {
     let r = unsafe { &mut *regs };
     r.rax = 0;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    BUSY.fetch_add(1, AcqRel);
+    let _busy = BusyGuard;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
     if r.rcx != 0 {
         for (k, v) in &STRAND_VALUES {
             if k.load(Acquire) == r.rcx {

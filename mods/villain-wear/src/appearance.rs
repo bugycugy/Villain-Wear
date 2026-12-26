@@ -945,32 +945,6 @@ fn wear_begin(cfg: &Config, l: &mut Live, lead: Lead, me: &Me, h: H, first: bool
         emit("appearance_on", &[("lead", lead.name().into()), ("look", text.clone()), ("how", "kept".into()), ("why", why.into())]);
         return None;
     }
-    if over_only {
-        let items: Vec<u32> = over.iter().map(|p| p.0).collect();
-        if over.is_empty() || al::showing(&items, &worn_items) && items.iter().filter(|x| worn_items.contains(x)).count() * 10 >= items.len() * 9 {
-            // nothing saved, or the saved outfit is on (nine in ten of its pieces)
-            l.watch[i].watching = !over.is_empty();
-            l.watch[i].expect = items;
-            return None;
-        }
-    }
-    if over_only && !over.is_empty() {
-        // the owner dressed over the look: those clothes and the look's body go back together
-        match coll_begin(h, &over) {
-            Ok(CollStart::Wait { coll, key }) => {
-                return Some(Job { lead, kind: Kind::Wear { first }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Coll { coll, key, since: now }, tries: 0, how: "over", why: why.into() });
-            }
-            Ok(CollStart::Done(true)) => {
-                return Some(Job { lead, kind: Kind::Wear { first }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Settle(Settle::new(now)), tries: 0, how: "over", why: why.into() });
-            }
-            Ok(CollStart::Done(false)) | Err(_) => {
-                emit("appearance_over", &[("lead", lead.name().into()), ("used", "false".into()), ("why", "the clothes worn over the look did not go on; the look alone".into())]);
-            }
-        }
-    }
-    if over_only {
-        return None;
-    }
     // what the lead wears now except their face (body, hair, nails, tattoos, clothes; not a piece the look brought):
     // kept to go back with the look's face
 

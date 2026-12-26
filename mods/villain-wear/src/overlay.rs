@@ -39,6 +39,7 @@ use cac_ui::app::{App, Key};
 use cac_ui::keymap::{self, CamKeyTracker};
 use cac_ui::mock::MockBackend;
 use cac_ui::presenter::{Presenter, RawFrame};
+#[cfg(feature = "testkit")]
 use cac_ui::studio_host::{HostReport, HostWorld, StudioHost};
 use cac_ui::text::Text;
 
@@ -71,6 +72,7 @@ pub(crate) fn configure_level(text: &str) -> bool {
     level == Level::Canvas
 }
 
+#[cfg(feature = "testkit")]
 fn read_studio_ui() -> bool {
     crate::wears_logic::parse_studio_ui(&read_render_cfg())
 }
@@ -247,6 +249,7 @@ fn load_thumbs() -> Option<Arc<cac_ui::thumbs::Atlas>> {
     }
 }
 
+#[cfg(feature = "testkit")]
 fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -258,8 +261,14 @@ pub fn start(catalog: Arc<Catalog>) {
     if STARTED.set(()).is_err() {
         return;
     }
-    let studio_ui = read_studio_ui();
-    log(&format!("overlay: studio_ui (studio bridge in the UI thread, no Open, no write): {} (set `studio_ui = on` in villain-wear-render.txt; default off; needs mode = canvas)", if studio_ui { "ON" } else { "off" }));
+    #[cfg(feature = "testkit")]
+    let studio_ui = {
+        let on = read_studio_ui();
+        log(&format!("overlay: studio_ui (studio bridge in the UI thread, no Open, no write): {} (set `studio_ui = on` in villain-wear-render.txt; default off; needs mode = canvas)", if on { "ON" } else { "off" }));
+        on
+    };
+    #[cfg(not(feature = "testkit"))]
+    let studio_ui = false;
     let level = LEVEL.get().copied().unwrap_or(Level::Off);
     log(&format!("overlay: mode {level:?} (set `mode = observe|rect|canvas` in villain-wear-render.txt; default off)"));
     if level == Level::Off {
@@ -430,6 +439,7 @@ const FRAME_MS: u64 = 8;
 /// Canvas pixels per raw mouse count (the studio cursor reads WM_INPUT deltas, which skip Windows acceleration).
 const POINTER_SPEED: f32 = 2.5;
 
+#[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
 fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus>, studio_ui: bool) {
     let text = match Text::embedded() {
         Ok(t) => t,
@@ -446,7 +456,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     let cat_of = catalog.clone(); // the hovered tattoo's own area frames the camera (below)
     let outfit_cat = catalog.clone(); // the Outfits chip names each outfit's top pieces
     let impex_cat = catalog.clone(); // shared character files: pieces known, names written
-    let backend = MockBackend::new(catalog, &[], Gender::Female).with_controls(Box::new(crate::controls::DllControls));
+    let backend = MockBackend::new_with_controls(catalog, &[], Gender::Female, Box::new(crate::controls::DllControls));
     let backend = PickBackend { inner: backend, hovered: None, style: None, hovered_style: 0, committed_seq: 0 };
     let mut app = App::new(Box::new(backend), text, Gender::Female);
     app.set_thumbs(load_thumbs());
@@ -470,6 +480,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             log(&format!("overlay: {w}"));
         }
     }
+    #[cfg(feature = "testkit")]
     let mut host = studio_ui.then(StudioHost::new);
     // the Character screen's list is a read-only local file: always loaded (owner 2026-12-10: no models listed with
     // studio_ui off)
@@ -538,9 +549,17 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     let mut outfits_version = u32::MAX;
     let mut last_host_pairs: Option<Option<Vec<cac_core::Piece>>> = None;
     let mut last_copy_slots: Vec<(u32, u32)> = Vec::new();
+    let mut last_copy_up = false;
+    let mut last_base_rev = 0u64;
+    let mut last_copy_slots_rev = 0u64;
+    let mut last_save_look_rev = 0u64;
+    let mut last_save_target_zero: Option<bool> = None;
     let mut last_whose: Option<&'static str> = None;
     let mut last_outfits_ver = u32::MAX;
+    #[cfg(feature = "testkit")]
     let mut last_heights = 0u64;
+    let mut last_visible_drawn = u64::MAX;
+    let mut last_visible_open = false;
     let mut last_twins_rev = u64::MAX;
     let mut last_fur_no_female_rev = u64::MAX;
     let mut last_cross_body_hair: Option<bool> = None;
@@ -654,8 +673,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 presenter.app_mut().set_fur(fur.iter().copied().chain(fur_outfits).collect());
             }
         }
-        // heights of the people around, INFORMATION ONLY (owner 12-11: height is never a gate): a read-only ped pool walk
-        // offloaded to a background thread so the 16k pool walk never stalls the 120 Hz UI thread.
+        // heights of the people around, INFORMATION ONLY (testkit research data collection only; unread in player builds).
+        #[cfg(feature = "testkit")]
         if now.saturating_sub(last_heights) >= if was_open { 5_000 } else { 60_000 } {
             static HEIGHTS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             last_heights = now;
@@ -707,9 +726,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             let lead = |m: bool| if m { Gender::Male } else { Gender::Female };
             let (edited, npc_body) = match st.kind {
                 Some(crate::target::Kind::Nearest | crate::target::Kind::Create(_) | crate::target::Kind::Stand(_)) => {
-                    let name = models_cat.get(st.npc_model).map_or(String::new(), |m| m.model.clone());
+                    let name = models_cat.get(st.npc_model).map_or("", |m| m.model.as_str());
                     let listed = PEOPLE.get().and_then(|l| l.get(st.npc_model)).and_then(|p| p.female);
-                    let body = body_of_target(st.npc_model, &name, listed);
+                    let body = body_of_target(st.npc_model, name, listed);
                     (if body.is_some() { EditedTarget::Npc(st.npc_model) } else { EditedTarget::Npc(0) }, Some(body))
                 }
                 // Me while another model is played: the played model's body, not the lead's (a man swapped in by Random
@@ -722,9 +741,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             // Lucia listed her clothes)
             let played_body = match edited {
                 EditedTarget::Played(m) if crate::model_swap::playing_other() && m != 0 => {
-                    let name = models_cat.get(m).map_or(String::new(), |x| x.model.clone());
+                    let name = models_cat.get(m).map_or("", |x| x.model.as_str());
                     let listed = PEOPLE.get().and_then(|l| l.get(m)).and_then(|p| p.female);
-                    body_of_target(m, &name, listed)
+                    body_of_target(m, name, listed)
                 }
                 _ => None,
             };
@@ -737,10 +756,10 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 }
             }
             let addon_name = match edited {
-                EditedTarget::Npc(m) | EditedTarget::Played(m) => models_cat.get(m).map_or(String::new(), |x| x.model.clone()),
-                EditedTarget::Lead(_) => String::new(),
+                EditedTarget::Npc(m) | EditedTarget::Played(m) => models_cat.get(m).map_or("", |x| x.model.as_str()),
+                EditedTarget::Lead(_) => "",
             };
-            presenter.app_mut().set_addon_name(&addon_name);
+            presenter.app_mut().set_addon_name(addon_name);
             presenter.app_mut().set_addon_body(npc_body.flatten());
             // a lead's copy (Me, or the other lead under the partner diagnostic) is edited in its own body, not the played one's
             let lead_body = match edited {
@@ -932,14 +951,19 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             crate::mask_texture::tick();
         }
         crate::probe_logic::PARLOR_TAB.store(presenter.is_open() && presenter.app().tab == cac_ui::app::Tab::Tattoos, std::sync::atomic::Ordering::Relaxed);
-        // the cards on screen: their packs prefetched a few at a time (pack_hold), sent when the set changes
+        // the cards on screen: their packs prefetched a few at a time (pack_hold), sent only after a redraw or open-state change
         {
-            static VISIBLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-            let now: Vec<u32> = if presenter.is_open() { presenter.app().visible_items() } else { Vec::new() };
-            if let Ok(mut v) = VISIBLE.lock() {
-                if *v != now {
-                    crate::pack_hold::note_visible(now.iter().copied());
-                    *v = now;
+            let is_open_now = presenter.is_open();
+            if is_open_now != last_visible_open || (is_open_now && presenter.drawn != last_visible_drawn) {
+                last_visible_open = is_open_now;
+                last_visible_drawn = presenter.drawn;
+                static VISIBLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+                let now: Vec<u32> = if is_open_now { presenter.app().visible_items() } else { Vec::new() };
+                if let Ok(mut v) = VISIBLE.lock() {
+                    if *v != now {
+                        crate::pack_hold::note_visible(now.iter().copied());
+                        *v = now;
+                    }
                 }
             }
         }
@@ -1221,6 +1245,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         let compare_held = (!search_focused && crate::hotkeys::is_compare_down()) || (r3_down && !wheel_selected);
         let raw = RawFrame { pointer, keys, compare_held, pad: pad_used, cam_keys: cam_keys.keys(), cam_stick, cam_trigger };
         let owner_input = crate::capture::owner_input(&raw);
+        #[cfg(feature = "testkit")]
         if let Some(h) = host.as_mut() {
             // the studio bridge: read-only (the adapter's World answers every write with Unsupported), never an Open
             let app = presenter.app_mut();
@@ -1255,19 +1280,48 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             presenter.app_mut().set_cross_body_hair(cbh);
             last_cross_body_hair = Some(cbh);
         }
-        // kept items show as worn: the takeover's base look + variants (`published_pairs`), while the preview copy is up
+        // kept items show as worn: revision-gated so the 125 Hz UI loop skips redundant locks, clones and ped reads
         let copy_up = crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Relaxed) != 0;
-        let host_pairs = if copy_up { crate::player_wear::published_pairs() } else { None };
-        let pairs_changed = last_host_pairs.as_ref() != Some(&host_pairs);
-        let copy_slots = if copy_up { crate::player_wear::copy_worn_slots() } else { Vec::new() };
+        let base_rev = crate::player_wear::base_rev();
+        let copy_slots_rev = crate::probe_logic::copy_slots_rev();
+        let pairs_dirty = copy_up != last_copy_up || (copy_up && base_rev != last_base_rev);
+        let slots_dirty = copy_up != last_copy_up || (copy_up && copy_slots_rev != last_copy_slots_rev);
+        let mut pairs_changed = false;
+        if pairs_dirty {
+            last_base_rev = base_rev;
+            let new_pairs = if copy_up { crate::player_wear::published_pairs() } else { None };
+            if last_host_pairs.as_ref() != Some(&new_pairs) {
+                last_host_pairs = Some(new_pairs);
+                pairs_changed = true;
+            }
+        }
+        let mut slots_changed = false;
+        if slots_dirty {
+            last_copy_slots_rev = copy_slots_rev;
+            let new_slots = if copy_up {
+                let s = crate::probe_logic::copy_slots_snapshot();
+                if s.is_empty() { crate::player_wear::copy_worn_slots() } else { s }
+            } else {
+                Vec::new()
+            };
+            if last_copy_slots != new_slots {
+                last_copy_slots = new_slots;
+                slots_changed = true;
+            }
+        }
+        last_copy_up = copy_up;
         let whose = crate::outfits_logic::swap().map(|s| s.name);
-        let slots_changed = last_copy_slots != copy_slots || last_whose != whose;
+        if last_whose != whose {
+            slots_changed = true;
+            last_whose = whose;
+        }
+        let host_pairs_ref: Option<&[cac_core::Piece]> = last_host_pairs.as_ref().and_then(|o| o.as_deref());
         if pairs_changed || slots_changed {
-            let mut merged_slots: Vec<(u32, u32)> = copy_slots
+            let mut merged_slots: Vec<(u32, u32)> = last_copy_slots
                 .iter()
                 .map(|&(i, s)| (crate::add_items_logic::base_card_of(i), s))
                 .collect();
-            if let Some(pairs) = &host_pairs {
+            if let Some(pairs) = host_pairs_ref {
                 for p in pairs {
                     let card = crate::add_items_logic::base_card_of(p.item);
                     if !merged_slots.iter().any(|(i, _)| *i == card) {
@@ -1278,8 +1332,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 }
             }
             let app = presenter.app_mut();
-            let mut drawn: Vec<u32> = Vec::with_capacity(copy_slots.len() * 2);
-            for &(i, _) in &copy_slots {
+            let mut drawn: Vec<u32> = Vec::with_capacity(last_copy_slots.len() * 2);
+            for &(i, _) in &last_copy_slots {
                 drawn.push(i);
                 let card = crate::add_items_logic::base_card_of(i);
                 if card != i {
@@ -1297,7 +1351,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                         suite_worn.push(card);
                     }
                 }
-                if let Some(pairs) = &host_pairs {
+                if let Some(pairs) = host_pairs_ref {
                     for p in pairs {
                         suite_worn.push(p.item);
                         let card = crate::add_items_logic::base_card_of(p.item);
@@ -1311,22 +1365,18 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             let labels = crate::probe_logic::worn_piece_labels(&merged_slots, whose, &|i| app.names_item(i));
             app.set_worn_labels(labels);
             if pairs_changed {
-                let mapped_pairs = host_pairs.as_ref().map(|ps| {
+                let mapped_pairs = host_pairs_ref.map(|ps| {
                     ps.iter()
                         .map(|p| cac_core::Piece { item: crate::add_items_logic::base_card_of(p.item), pack: p.pack })
                         .collect()
                 });
                 app.set_host_worn_pairs(mapped_pairs);
-                last_host_pairs = Some(host_pairs.clone());
             }
-            last_copy_slots = copy_slots;
-            last_whose = whose;
         }
         // an outfit card whose look is the base shows as worn too
         if pairs_changed || last_outfits_ver != outfits_version {
             last_outfits_ver = outfits_version;
-            let outfits = host_pairs
-                .as_ref()
+            let outfits = host_pairs_ref
                 .map(|p| {
                     let ids: Vec<u32> = p.iter().map(|x| x.item).collect();
                     crate::outfits_logic::worn_cached(&ids).0
@@ -1365,9 +1415,15 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             let pairs: Vec<(u32, u32)> = look.outfit.pieces().iter().map(|p| (p.item, p.pack)).collect();
             crate::kero_npc::dress_target(pairs);
         }
-        // the look the loaded save gave the player, for Full reset (not while another person is edited)
-        let save_look = if crate::preview_copy::TARGET_MODEL.load(Relaxed) == 0 { crate::player_wear::save_look() } else { None };
-        presenter.app_mut().set_save_look(save_look, crate::player_wear::save_look_reads());
+        // the look the loaded save gave the player, for Full reset (revision-gated so 125 Hz UI does not lock/clone)
+        let target_zero = crate::preview_copy::TARGET_MODEL.load(Relaxed) == 0;
+        let sl_rev = crate::player_wear::save_look_rev();
+        if last_save_target_zero != Some(target_zero) || sl_rev != last_save_look_rev {
+            last_save_target_zero = Some(target_zero);
+            last_save_look_rev = sl_rev;
+            let save_look = if target_zero { crate::player_wear::save_look() } else { None };
+            presenter.app_mut().set_save_look(save_look, crate::player_wear::save_look_reads());
+        }
         if let Some(look) = presenter.app_mut().take_applied_look() {
             let own = crate::saved_looks::own_for(crate::outfits::edited_model(), &look);
             let (items, vars) = crate::saved_looks::split_look_pieces(&look, &own);
@@ -1457,7 +1513,11 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             } else if presenter.app().wear_changes_outfit() {
                 presenter.app_mut().wore_this_session = true;
                 crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Worn);
-                crate::player_wear::request();
+                if full_reset {
+                    crate::player_wear::request_full_reset();
+                } else {
+                    crate::player_wear::request();
+                }
             } else {
                 crate::player_wear::request_saves_only();
             }
@@ -1516,8 +1576,14 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 log(&format!("bug_report: copied {} bytes to the clipboard", report.len()));
                 ("Bug report copied to the clipboard".to_string(), cac_ui::app::Tone::Good)
             } else {
-                log("bug_report: no clipboard available");
-                ("Could not reach the clipboard. Use the bug report zip beside the mod".to_string(), cac_ui::app::Tone::Warn)
+                log("bug_report: no clipboard available; packing zip fallback");
+                match crate::bug_report::pack_bug_report() {
+                    Ok((_, n)) => (
+                        format!("Clipboard unavailable; saved {} ({n} files)", crate::bug_report::REPORT_ZIP_NAME),
+                        cac_ui::app::Tone::Good,
+                    ),
+                    Err(e) => (format!("Could not copy or save bug report ({e})"), cac_ui::app::Tone::Warn),
+                }
             };
             presenter.app_mut().show_notice(&text, tone);
         }
@@ -1556,7 +1622,11 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 presenter.app_mut().show_notice(&text, if good { cac_ui::app::Tone::Good } else { cac_ui::app::Tone::Warn });
             }
         }
-        if host.is_none() {
+        #[cfg(feature = "testkit")]
+        let host_active = host.is_some();
+        #[cfg(not(feature = "testkit"))]
+        let host_active = false;
+        if !host_active {
             model_ops(presenter.app_mut());
         }
         if presenter.app_mut().take_clean_request() {
@@ -1692,6 +1762,9 @@ fn target_ops(app: &mut App) {
             TargetAsk::SwitchBack => app.show_notice("Model change is off (model_swap).", Tone::Warn),
             TargetAsk::RestoreLook => {
                 let partner = st.kind == Some(Kind::Partner);
+                if let Some(g) = edited_lead() {
+                    crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
+                }
                 if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
                     match crate::protag_swap_dress(None) {
                         Ok(lead) => {
@@ -1708,6 +1781,9 @@ fn target_ops(app: &mut App) {
                 // the appearance look is the played lead's: only theirs is restored from here
                 if !partner {
                     crate::appearance::request_restore();
+                    if !crate::model_swap::playing_other() && crate::player_wear::request_mixed_body_repair() {
+                        app.show_notice("Restoring your character's original body and outfit...", Tone::Good);
+                    }
                 }
             }
             TargetAsk::WearLook => crate::appearance::request_wear(),
@@ -1986,6 +2062,9 @@ fn apply_route(
 /// else answered with a plain refusal so the buttons are usable again. Answers come back on later ticks.
 /// Switch back's look half: the lead's own look again (a story character is worn as a look, the model stays).
 fn switch_back_look() {
+    if let Some(g) = edited_lead() {
+        crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
+    }
     if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
         match crate::protag_swap_dress(None) {
             Ok(lead) => {
@@ -2150,6 +2229,11 @@ fn model_ops(app: &mut App) {
             {
                 log("model: switch back asked for the other lead: only their look");
                 app.show_notice("Back to their own look...", Tone::Good);
+                app.set_action_result(PendingOp::SwitchBack);
+            }
+            BrowserAction::SwitchBack if !crate::model_swap::playing_other() && crate::player_wear::request_mixed_body_repair() => {
+                log("model: switch back repaired mixed-body save via full reset");
+                app.show_notice("Restoring your character's original body and outfit...", Tone::Good);
                 app.set_action_result(PendingOp::SwitchBack);
             }
             BrowserAction::SwitchBack if on => {

@@ -16,7 +16,7 @@ pub fn hook_entry(
     before: Before,
     what: &'static str,
 ) -> Result<Patch, String> {
-    crate::hook::hook_entry(entry, prologue, before, what)
+    crate::hook::hook_entry_chainable(entry, prologue, before, what).map(|(p, _)| p)
 }
 
 pub fn write_live(patches: &[Patch]) -> Result<(), String> {

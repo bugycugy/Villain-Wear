@@ -56,6 +56,7 @@ static WORN_MASK_AT_MS: AtomicU64 = AtomicU64::new(0);
 static LIVE_BOOK: Mutex<Option<MatOverrideBook>> = Mutex::new(None);
 /// Optional external map-19 material neutralization targets (`(mat_key, shaders)`), empty by default.
 static NEUTRALIZE_TARGETS: Mutex<Vec<(u32, [u32; 8])>> = Mutex::new(Vec::new());
+static NEUTRALIZE_PENDING: AtomicBool = AtomicBool::new(false);
 /// Packed `0x01RRGGBB` (0 = default) for zone-tinted Wolf/Animal head mask (`5e569f2f`) Zone 0 fur dye.
 static WOLF_FUR_RGB: AtomicU32 = AtomicU32::new(0);
 
@@ -137,6 +138,7 @@ pub fn register_neutralize_material(mat_key: u32, shaders: [u32; 8]) {
             g.push((mat_key, shaders));
         }
     }
+    NEUTRALIZE_PENDING.store(true, Release);
     if let Ok(mut st) = STATE.lock() {
         st.last_neutralize = None;
     }
@@ -252,6 +254,9 @@ pub fn on_save_load() {
         st.last_wrote.clear();
     }
     R_LEN.store(0, Release);
+    if has_neutralize_targets() {
+        NEUTRALIZE_PENDING.store(true, Release);
+    }
     BOOK_REV.fetch_add(1, AcqRel);
     crate::log("mat_override: save_load cleared cached per-ped map-19 presets");
 }
@@ -637,8 +642,12 @@ fn verify_neutralize(shaders: &[u32; 8], slot: &[u8]) -> Option<Vec<(usize, [u8;
 }
 
 fn tick_neutralize(base: usize, st: &mut State) {
+    if !NEUTRALIZE_PENDING.load(Acquire) {
+        return;
+    }
     let targets = neutralize_targets_snapshot();
     if targets.is_empty() || targets.iter().all(|(k, _)| st.neutralized.contains(k)) {
+        NEUTRALIZE_PENDING.store(false, Release);
         return;
     }
     if st.last_neutralize.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -646,15 +655,15 @@ fn tick_neutralize(base: usize, st: &mut State) {
     }
     st.last_neutralize = Some(Instant::now());
     let mut slot_buf = [0u8; SLOT_BYTES];
-    for (mat_key, shaders) in targets {
-        if st.neutralized.contains(&mat_key) {
+    for (mat_key, shaders) in &targets {
+        if st.neutralized.contains(mat_key) {
             continue;
         }
-        let Some(slot_addr) = probe_map19_swiss(base, mat_key) else { continue };
+        let Some(slot_addr) = probe_map19_swiss(base, *mat_key) else { continue };
         if !mem::bytes(slot_addr, &mut slot_buf) {
             continue;
         }
-        let Some(entries) = verify_neutralize(&shaders, &slot_buf) else { continue };
+        let Some(entries) = verify_neutralize(shaders, &slot_buf) else { continue };
         let mut ok_n = 0usize;
         for (addr, orig) in entries {
             record_restore(addr, orig);
@@ -663,12 +672,15 @@ fn tick_neutralize(base: usize, st: &mut State) {
             }
         }
         if ok_n > 0 {
-            st.neutralized.push(mat_key);
+            st.neutralized.push(*mat_key);
             crate::log(&format!(
                 "mat_override: neutralized map-19 mat {:08x} at 0x{slot_addr:x} ({ok_n} zone entries -> #ffffff)",
                 mat_key
             ));
         }
+    }
+    if targets.iter().all(|(k, _)| st.neutralized.contains(k)) {
+        NEUTRALIZE_PENDING.store(false, Release);
     }
 }
 
@@ -704,6 +716,7 @@ pub fn tick() {
         t != 0 && crate::preview_copy::now_ms().saturating_sub(t) < 2000
     };
     if !rev_changed && worn_fresh && worn_bits == 0 && st.applied.is_empty() {
+        st.last_tick = Some(Instant::now());
         return;
     }
 

@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use crate::{log, wears_logic};
+use crate::log;
+#[cfg(feature = "testkit")]
+use crate::wears_logic;
 
 /// The last `on`/`off` (`1`/`0`, `true`/`false`, `yes`/`no`) any of `keys` is given; on when none is.
 pub(crate) fn swap_flag(cfg: &str, keys: &[&str]) -> bool {
@@ -101,11 +103,13 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     if wears_logic::parse_flag(cfg, "probe") {
         crate::probe::start(game);
     }
-    // gate feed: read-only signals to StudioWorld's loading decisions, logged; off unless asked for
+    // gate feed: read-only signals to StudioWorld's loading decisions, logged; off unless asked for (testkit only)
+    #[cfg(feature = "testkit")]
     if wears_logic::parse_flag(cfg, "gate_feed") {
         crate::gate_feed::start(game);
     }
-    // studio adapter: read-only World adapter pumping StudioWorld (writes disabled, never opens); off unless asked for
+    // studio adapter: read-only World adapter pumping StudioWorld (writes disabled, never opens); off unless asked for (testkit only)
+    #[cfg(feature = "testkit")]
     if wears_logic::parse_flag(cfg, "studio_adapter") {
         crate::gate_feed::start_adapter(game);
     }

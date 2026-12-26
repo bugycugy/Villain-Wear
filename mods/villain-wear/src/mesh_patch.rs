@@ -560,11 +560,7 @@ fn try_block(v: usize, vmas: &mem::Vmas, d: &Data, got: &mut Vec<Cand>) {
 /// keeps the title's GPU memory in 2 MiB buffer mappings, and a model's vertex and strand blocks lie a level deeper, in
 /// other mappings, at any 16-byte alignment (owner 12-12 run 39814: 0 candidates under 111 worn models; an outside read
 /// found the tail's block, hash as indexed, three levels down).
-fn blocks_under(model: usize, d: &Data, vmas: &mem::Vmas) -> Vec<Cand> {
-    blocks_under_budget(model, d, vmas, None).0
-}
-
-/// Budget-bounded variant of `blocks_under`: checks the tick deadline every 32 nodes so one large model
+/// Budget-bounded candidate walker: checks the tick deadline every 32 nodes so one large model
 /// cannot blow past `budget_us` into a 200+ ms script-thread stall on Windows. Returns `(candidates, hit_budget)`.
 fn blocks_under_budget(
     model: usize,
@@ -1231,8 +1227,9 @@ pub fn tick() {
     let (mut no_match, mut header_only, mut no_body) = (0usize, 0usize, 0usize);
     let models: usize = worn.iter().map(|(_, m, _)| m.len()).sum();
     let ranged = worn.iter().flat_map(|(_, m, _)| m).filter(|m| alloc_range(**m, &vmas).is_some()).count();
-    let fc_live = crate::fur_copies::settled() && !crate::fur_copies::drawable_pairs().is_empty();
+    let fc_live = crate::fur_copies::settled() && crate::fur_copies::has_drawable_pairs();
     let any_mr1 = worn.iter().any(|(_, _, r)| !matches!(r, Some(Rig::Fr1)));
+    let mut no_match_buf = Vec::new();
     for (c, model) in &found {
         if !has_active_row_for(d, c.kind, c.n, fc_live, any_mr1) {
             continue;
@@ -1243,9 +1240,9 @@ pub fn tick() {
             .any(|&(at, t, fp)| at == c.at && fp == block_fp(c) && now.saturating_sub(t) >= NO_MATCH_SETTLE_MS);
         if settled_no_match && !st.said.contains(&(c.at, "no_match")) {
             // settled blocks are skipped below, so this is where an unknown block is named (once per block)
-            let mut body = vec![0u8; 8 * c.n as usize];
-            if mem::bytes(c.at + c.body, &mut body) {
-                say_no_match(st, d, c, &body, *model);
+            no_match_buf.resize(8 * c.n as usize, 0);
+            if mem::bytes(c.at + c.body, &mut no_match_buf) {
+                say_no_match(st, d, c, &no_match_buf, *model);
             }
             if st.said.len() > 512 {
                 st.said.clear();

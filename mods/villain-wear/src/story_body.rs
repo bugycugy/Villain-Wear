@@ -22,6 +22,12 @@ const COPY_PED_OUTFIT_TO_COLLECTION: u64 = 0xB50C_7619_AE6B_8700;
 const EVERY_MS: u64 = 1_500;
 
 static ON: AtomicBool = AtomicBool::new(true);
+/// True while a hollow-body repair collection is being applied on the player so dress_gate leaves it untouched.
+static APPLYING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn busy() -> bool {
+    APPLYING.load(Acquire)
+}
 struct St {
     next: u64,
     episode: [sl::Episode; 2],
@@ -141,7 +147,14 @@ fn check(h: H, slot: usize, st: &mut St) {
     crate::log(&sl::log_line(if slot == 0 { "player" } else { "partner" }, row.len(), &add));
     let mut all = row.clone();
     all.extend(add.iter().filter(|p| !row.contains(p)));
-    match crate::appearance::coll_begin(h, &all) {
+    if slot == 0 {
+        APPLYING.store(true, Release);
+    }
+    let res = crate::appearance::coll_begin(h, &all);
+    if slot == 0 {
+        APPLYING.store(false, Release);
+    }
+    match res {
         Ok(CollStart::Wait { coll, key }) => st.loading = Some(Loading { h, slot, coll, key, since: now_ms(), worn: sl::row_hash(&slots) }),
         Ok(CollStart::Done(ok)) => {
             crate::log(&format!("story body: put on without waiting for files, applied={ok}"));
@@ -159,7 +172,14 @@ fn load_tick(st: &mut St, now: u64, free: bool) {
         crate::log("story body: dropped, the clothes changed while its files loaded");
         return;
     }
-    match crate::appearance::coll_poll(l.h, l.coll, l.key, l.since, now) {
+    if l.slot == 0 {
+        APPLYING.store(true, Release);
+    }
+    let polled = crate::appearance::coll_poll(l.h, l.coll, l.key, l.since, now);
+    if l.slot == 0 {
+        APPLYING.store(false, Release);
+    }
+    match polled {
         None => st.loading = Some(l),
         Some(r) => {
             crate::log(&format!("story body: files in after {} ms, {}", now.saturating_sub(l.since), r.err().unwrap_or_else(|| "put on".into())));

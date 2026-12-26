@@ -302,8 +302,6 @@ pub struct Takeover {
     /// The pieces the whole outfit in `recolour` put on that are fur or black-prone (`cac_core::fur::BLACK_PRONE`): the
     /// only ones its settle re-apply re-equips (`Post::Renew`), each alone.
     renew: Vec<u32>,
-    /// The masks whose colours changed (`take_masks_recoloured`): the only pieces `Post::Material` re-equips.
-    recoloured: Vec<u32>,
     /// A Refresh (colours or a new colourway, eye or fur child) waiting for `step`: once Refreshes have settled for
     /// `REFRESH_SETTLE_MS` (`refresh_due`: due ms, preview item or None for the base look, preview number), the shown
     /// look is dressed again as `Post::Refresh`.
@@ -445,8 +443,6 @@ enum Post {
     Refresh,
     /// A whole outfit settled: only its new fur or black-prone pieces (`Takeover::renew`) are put on again, each alone.
     Renew,
-    /// A mask's colours changed: only that mask (`Takeover::recoloured`) goes on again, alone; nothing when it cannot.
-    Material,
 }
 
 /// A change dressed piece by piece: what goes on and comes off, and the copy's dressed pairs once it is done.

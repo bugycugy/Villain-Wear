@@ -22,6 +22,7 @@ struct State {
     mode: Mode,
     reader: Reader,
     last_gen: u64,
+    size_known: bool,
     cached: Option<(u32, u32, u64, Arc<[u8]>)>,
 }
 
@@ -44,6 +45,9 @@ unsafe extern "C" fn provide_frame_ffi(
             return false;
         };
         st.reader.report_target(w, h);
+        if w > 0 && h > 0 {
+            st.size_known = true;
+        }
         // The menu, or a passive image shown with the menu closed (mask vignette: Presenter::show_image sets visible)
         if !crate::input::hooks::studio_open() && !st.reader.visible() {
             let _ = st.reader.acquire();
@@ -96,13 +100,16 @@ pub fn set_mode(mode: Mode) {
 }
 
 /// Registers or unregisters the Vulkan present-thread overlay callback on visibility transitions
-/// (eliminates present-thread mutex + FFI overhead on every frame while studio, wheel, and vignette are closed).
+/// (eliminates present-thread mutex + FFI overhead on every frame while studio, wheel, and vignette are closed,
+/// while keeping the callback armed until the first present frame has reported the target extent so first-person
+/// mask vignette can activate before the menu has ever been opened).
 pub fn sync_active() {
     let Some(host) = crate::host() else { return };
     let want = {
         let Ok(mut g) = STATE.try_lock() else { return };
         let Some(st) = g.as_mut() else { return };
-        let w = !matches!(st.mode, Mode::Off) && (crate::input::hooks::studio_open() || st.reader.visible());
+        let need_size = !st.size_known;
+        let w = !matches!(st.mode, Mode::Off) && (crate::input::hooks::studio_open() || st.reader.visible() || need_size);
         if !w {
             st.cached = None;
         }
@@ -122,6 +129,7 @@ pub fn install(mode: Mode, reader: Reader) -> Result<InstallReport, String> {
             mode,
             reader,
             last_gen: 0,
+            size_known: false,
             cached: None,
         });
     }

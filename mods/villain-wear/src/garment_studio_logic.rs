@@ -317,12 +317,17 @@ const LIST_EVERY: u32 = 120;
 /// Script thread (`script_host`): nothing at all while the key is off. The job itself runs on its own thread; this
 /// only hands the page's request over, mirrors the state and keeps the file list of the page fresh.
 pub fn tick() {
+    let Ok(mut g) = STUDIO.try_lock() else { return };
+    let busy = g.as_ref().is_some_and(Studio::busy);
+    // Avoid blocking locks and synchronous disk `read_dir`/`fs::read` on the game script thread while playing.
+    if !busy && !crate::preview_copy::WANT.load(Ordering::Relaxed) {
+        return;
+    }
     let mut shared = cac_core::garment_studio::lock();
     if !shared.enabled {
         return;
     }
     let Some(root) = crate::beside(store::DIR).and_then(|d| d.parent().map(Path::to_path_buf)) else { return };
-    let Ok(mut g) = STUDIO.lock() else { return };
     let studio = g.get_or_insert_with(|| Studio::new(&root));
     if TICKS.fetch_add(1, Ordering::Relaxed) % LIST_EVERY == 0 && !studio.busy() {
         shared.sources = store::list_sources(&root).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();

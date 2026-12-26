@@ -2,11 +2,23 @@ pub const PEOPLES_PIECES: &str = "People's Pieces";
 
 /// The stand-in's worn (item, slot) pairs, set by the live side each takeover tick (`set_copy_slots`).
 pub static COPY_SLOTS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+static COPY_SLOTS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn set_copy_slots(pairs: Vec<(u32, u32)>) {
     if let Ok(mut g) = COPY_SLOTS.try_lock() {
-        *g = pairs;
+        if *g != pairs {
+            *g = pairs;
+            COPY_SLOTS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+pub fn copy_slots_rev() -> u64 {
+    COPY_SLOTS_REV.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn copy_slots_snapshot() -> Vec<(u32, u32)> {
+    COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 /// Eye slots kept in Saved Looks (excluded from `MODEL_ANATOMY_SLOTS` so saved looks can carry eye pieces).

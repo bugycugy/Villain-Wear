@@ -40,16 +40,35 @@ pub struct SetState {
     /// What the title showed in each kind when the set was put on (`base`). A piece outside it and outside the set is
     /// the title's own choice, and stays one for as long as the title shows it (a purchase stays).
     base: Vec<Piece>,
+    /// True after a whole new outfit (>= 2 new clothing kinds at once: car trunk, wardrobe, mission outfit, or shop
+    /// full-outfit preview) stepped aside so unrepresented Wear accessories (hats, eyewear, gloves, masks) do not layer
+    /// over it. Clears back to false as soon as the title returns to `base` (0 new clothing kinds).
+    whole_aside: bool,
 }
 
-/// Whether the set of lead `set` is for the character now played, lead `played` (0 Lucia, 1 Jason). A set belongs to
-/// the lead it was put on: when a mission changes who is played, the title's outfit for the new character goes on as
-/// it is, never under the other lead's body and hair. An unknown lead on either side keeps the earlier behaviour.
-pub fn set_applies(set: Option<usize>, played: Option<usize>) -> bool {
-    match (set, played) {
-        (Some(s), Some(p)) => s == p,
-        _ => true,
+/// The clothes a dress of the title takes off: the title shows `game`, the character wears `worn` (clothes only matter).
+/// A take-off in the title's wheel is the worn clothes minus some, nothing added: that is a choice of the player's, and
+/// the set must not give the pieces back. Empty when the outfit shows a piece that is not worn (the title's own outfit:
+/// the set's rules decide) or shows no clothes at all.
+pub fn removed(worn: &[Piece], game: &[Piece]) -> Vec<Piece> {
+    let game_clothes: Vec<&Piece> = game.iter().filter(|g| g.role == Role::Clothing).collect();
+    let worn_clothes: Vec<&Piece> = worn.iter().filter(|w| w.role == Role::Clothing).collect();
+    if game_clothes.is_empty() || game_clothes.iter().any(|g| !worn_clothes.iter().any(|w| w.item == g.item)) {
+        return Vec::new();
     }
+    worn_clothes.into_iter().filter(|w| !game_clothes.iter().any(|g| g.item == w.item)).copied().collect()
+}
+
+/// Whether the set of lead `set` is for the character now played, lead `played` (0 Lucia, 1 Jason). Fails closed when
+/// either lead is unknown so a transition frame never lays one lead's body or clothes onto the other.
+pub fn set_applies(set: Option<usize>, played: Option<usize>) -> bool {
+    matches!((set, played), (Some(s), Some(p)) if s == p)
+}
+
+/// Whether the gate's set applies while the title names story outfit `cur_story` (0: none), given `set_story` active
+/// when the set was worn. A different non-zero story outfit (mission disguise/fight outfit) is left alone.
+pub fn story_allows(set_story: u32, cur_story: u32) -> bool {
+    cur_story == 0 || cur_story == set_story
 }
 
 /// The answer for one dress of the played character.
@@ -79,10 +98,41 @@ impl SetState {
     pub fn set(&mut self, mine: Vec<Piece>, before: Vec<Piece>) {
         self.mine = mine;
         self.base = before;
+        self.whole_aside = false;
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The clothes the character wears right after the set went on: the set's, and the title's usual pieces in the kinds
+    /// the set has none of.
+    pub fn worn(&self) -> Vec<Piece> {
+        let mut out: Vec<Piece> = self.mine.iter().copied().filter(|p| p.role == Role::Clothing).collect();
+        for b in self.base.iter().filter(|b| b.role == Role::Clothing) {
+            if !out.iter().any(|p| p.kind == b.kind) {
+                out.push(*b);
+            }
+        }
+        out
+    }
+
+    /// The items of the set that a dress taking `removed` off (see `removed`) gives up: every clothing piece of the set in
+    /// a kind the outfit `game` has nothing in any more, else only the piece that went.
+    pub fn released_by(&self, removed: &[Piece], game: &[Piece]) -> Vec<u32> {
+        let mut items: Vec<u32> = Vec::new();
+        for r in removed {
+            let emptied = !game.iter().any(|g| g.role == Role::Clothing && g.kind == r.kind);
+            items.extend(self.mine.iter().filter(|m| m.role == Role::Clothing && m.kind == r.kind && (emptied || m.item == r.item)).map(|m| m.item));
+        }
+        items.sort_unstable();
+        items.dedup();
+        items
+    }
+
+    /// Removes items released by a title take-off from `mine` in place (keeps `base` and other kinds intact).
+    pub fn release_items(&mut self, items: &[u32]) {
+        self.mine.retain(|p| !items.contains(&p.item));
     }
 
     /// Whether the title's `game` piece in kind `k` is new there: not the set's, not the base's.
@@ -92,16 +142,61 @@ impl SetState {
 
     /// Modmee `gt_steps_aside`: the set's kind `k` gives way when the title shows a new piece of a kind the set has
     /// one piece of. `choice` says whether the piece is one the title chose (a shop's, the wardrobe's, a cutscene's),
-    /// not a piece of the person or of the look. A kind without a baseline keeps the set. A kind holding several
-    /// pieces of the set is merged instead, not given way.
+    /// not a piece of the person or of the look. If no baseline at all was captured (`base.is_empty()`), keeps the set;
+    /// otherwise a kind absent from `base` (e.g. no grill or hat worn before Wear) lets any new piece step aside.
+    /// A kind holding several pieces of the set is merged instead, not given way.
     pub fn steps_aside(&self, k: u32, game: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> bool {
-        if kinds_of(&self.mine, k) > 1 {
-            return false;
-        }
-        if !self.base.iter().any(|p| p.kind == k) {
+        if kinds_of(&self.mine, k) > 1 || self.base.is_empty() {
             return false;
         }
         game.iter().any(|g| g.kind == k && g.role == Role::Clothing && self.is_new(g) && choice(g))
+    }
+
+    /// Like [`gate`], also knowing what the character was wearing right before this dress (`worn`). When the title puts
+    /// on a whole new outfit at once (>= 2 distinct clothing kinds new against both `base` and `worn`: a car-trunk or
+    /// home-wardrobe outfit, a mission outfit, or a shop full-outfit preview), every clothing kind steps aside so old
+    /// Wear accessories (hats, eyewear, shorts, gloves, masks) do not layer over it while `Role::Person` stays the set's.
+    /// Single-item shop previews and consecutive single-item purchases change one kind at a time and keep the rest of the
+    /// set; returning to `base` (0 new clothing kinds, e.g. leaving a shop without buying) brings the set right back.
+    pub fn gate_with_worn(&mut self, game: &[Piece], worn: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> Verdict {
+        if self.mine.is_empty() || game.is_empty() {
+            return Verdict::Leave;
+        }
+        let mut new_vs_base: Vec<u32> = Vec::new();
+        let mut new_vs_both: Vec<u32> = Vec::new();
+        for g in game.iter().filter(|g| g.role == Role::Clothing && self.is_new(g) && choice(g)) {
+            if !new_vs_base.contains(&g.kind) {
+                new_vs_base.push(g.kind);
+            }
+            if !worn.iter().any(|w| w.role == Role::Clothing && w.kind == g.kind && w.item == g.item)
+                && !new_vs_both.contains(&g.kind)
+            {
+                new_vs_both.push(g.kind);
+            }
+        }
+        if !self.base.is_empty() && (new_vs_both.len() >= 2 || (self.whole_aside && new_vs_base.len() >= 2)) {
+            self.whole_aside = true;
+            let mut out: Vec<Piece> = Vec::new();
+            out.extend(self.mine.iter().filter(|p| p.role == Role::Person));
+            for g in game.iter().filter(|g| g.role == Role::Person) {
+                if !out.iter().any(|p| p.kind == g.kind) {
+                    out.push(*g);
+                }
+            }
+            out.extend(game.iter().copied().filter(|g| g.role == Role::Clothing));
+            let plain = |v: &[Piece]| -> Vec<(u32, u32)> {
+                let mut r: Vec<(u32, u32)> = v.iter().map(|p| (p.item, p.pack)).collect();
+                r.sort_unstable();
+                r.dedup();
+                r
+            };
+            let (a, b) = (plain(&out), plain(game));
+            return if a == b { Verdict::Leave } else { Verdict::Replace(a) };
+        }
+        if new_vs_base.is_empty() {
+            self.whole_aside = false;
+        }
+        self.gate(game, choice)
     }
 
     /// Works out the outfit for the title's `game` outfit.
@@ -270,11 +365,122 @@ mod tests {
         let cases = [
             ("same lead", Some(0), Some(0), true),
             ("another lead is played", Some(0), Some(1), false),
-            ("played lead unknown", Some(1), None, true),
-            ("set lead unknown", None, Some(0), true),
+            ("played lead unknown fails closed", Some(1), None, false),
+            ("set lead unknown fails closed", None, Some(0), false),
         ];
         for (what, set, played, want) in cases {
             assert_eq!(set_applies(set, played), want, "{what}");
         }
+        assert!(story_allows(0, 0));
+        assert!(story_allows(0x1234, 0));
+        assert!(story_allows(0x1234, 0x1234));
+        assert!(!story_allows(0, 0x5678), "new story outfit steps aside");
+        assert!(!story_allows(0x1234, 0x5678), "different story outfit steps aside");
+    }
+
+    #[test]
+    fn shop_preview_steps_aside_when_kind_was_empty_before_wear() {
+        const GRILL: u32 = 40;
+        let mut s = SetState::default();
+        // Before Wear: top 1 + jeans 2, NO grill. After Wear: top 100 + diamond grill 400.
+        s.set(vec![per(500, BODY), clo(100, TOP), clo(400, GRILL)], vec![clo(1, TOP), clo(2, BOTTOM)]);
+        // Shop previews panels grill 401: must step aside instead of locking the diamond grill!
+        let v = s.gate(&[per(9, BODY), clo(1, TOP), clo(2, BOTTOM), clo(401, GRILL)], &all_choice);
+        let got = items(&v);
+        assert!(got.contains(&401) && !got.contains(&400), "shop preview grill must show: {got:?}");
+        // Leaving shop without buying (no grill in game outfit): worn diamond grill stays.
+        let v = s.gate(&[per(9, BODY), clo(1, TOP), clo(2, BOTTOM)], &all_choice);
+        assert!(items(&v).contains(&400));
+    }
+
+    #[test]
+    fn a_take_off_in_the_wheel_gives_the_pieces_up_for_good() {
+        const HAT: u32 = 30;
+        const GLASSES: u32 = 31;
+        // worn: the set's top and hat, the title's usual jeans; the wheel takes the hat off
+        let mut s = SetState::default();
+        s.set(vec![per(500, BODY), clo(100, TOP), clo(400, HAT)], vec![clo(1, TOP), clo(2, BOTTOM)]);
+        let worn = s.worn();
+        assert_eq!(worn.iter().map(|p| p.item).collect::<Vec<_>>(), vec![100, 400, 2]);
+        let game = [per(9, BODY), clo(100, TOP), clo(2, BOTTOM)];
+        let off = removed(&worn, &game);
+        assert_eq!(off.iter().map(|p| p.item).collect::<Vec<_>>(), vec![400]);
+        assert_eq!(s.released_by(&off, &game), vec![400]);
+        // nothing added: another piece makes it the title's own outfit, an empty outfit is left to the rules
+        assert!(removed(&worn, &[per(9, BODY), clo(100, TOP), clo(77, GLASSES)]).is_empty());
+        assert!(removed(&worn, &[per(9, BODY)]).is_empty());
+        // one of two rings off: only that ring goes, the other stays
+        let mut r = SetState::default();
+        r.set(vec![clo(300, RING), clo(301, RING)], vec![]);
+        let game = [clo(301, RING)];
+        assert_eq!(r.released_by(&removed(&r.worn(), &game), &game), vec![300]);
+    }
+
+    #[test]
+    fn car_boot_whole_outfit_drops_old_hat_and_eyewear_and_wheel_takeoff_stays_off() {
+        const HAT: u32 = 12;
+        const EYEWEAR: u32 = 13;
+        let mut s = SetState::default();
+        // Wear outfit had Top 100, Shorts 200, Hat 300, Eyewear 400; base before Wear had Top 1, Shorts 2.
+        s.set(
+            vec![per(500, BODY), clo(100, TOP), clo(200, BOTTOM), clo(300, HAT), clo(400, EYEWEAR)],
+            vec![clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn0 = s.worn();
+        // Car boot switches to a whole wardrobe outfit: Top 70, Pants 80, Cap 90, NO eyewear.
+        let boot = [per(9, BODY), clo(70, TOP), clo(80, BOTTOM), clo(90, HAT)];
+        let v = s.gate_with_worn(&boot, &worn0, &all_choice);
+        let mut got = items(&v);
+        got.sort_unstable();
+        assert_eq!(got, vec![70, 80, 90, 500], "whole trunk outfit must not inherit old Wear eyewear or shorts");
+        // Quick wheel removes Cap 90 -> game sends Top 70, Pants 80.
+        let worn1 = vec![clo(70, TOP), clo(80, BOTTOM), clo(90, HAT)];
+        let after_wheel = [per(9, BODY), clo(70, TOP), clo(80, BOTTOM)];
+        let off = removed(&worn1, &after_wheel);
+        assert_eq!(off, vec![clo(90, HAT)]);
+        let rel = s.released_by(&off, &after_wheel);
+        assert_eq!(rel, vec![300]);
+        s.release_items(&rel);
+        // Subsequent redress of the trunk outfit (e.g. checkpoint/cutscene) still keeps Wear eyewear/shorts off.
+        let v2 = s.gate_with_worn(&after_wheel, &[clo(70, TOP), clo(80, BOTTOM)], &all_choice);
+        let mut got2 = items(&v2);
+        got2.sort_unstable();
+        assert_eq!(got2, vec![70, 80, 500]);
+    }
+
+    #[test]
+    fn shop_full_outfit_preview_restores_wear_on_cancel_and_single_buys_keep_other_wear_slots() {
+        const HAT: u32 = 12;
+        const SHOES: u32 = 14;
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), clo(100, TOP), clo(200, BOTTOM), clo(300, HAT), clo(400, SHOES)],
+            vec![clo(1, TOP), clo(2, BOTTOM), clo(4, SHOES)],
+        );
+        let worn0 = s.worn();
+        // Shop full-outfit preview (3 new kinds at once) shows cleanly without old Wear hat.
+        let preview = [per(9, BODY), clo(70, TOP), clo(80, BOTTOM), clo(90, SHOES)];
+        let v = s.gate_with_worn(&preview, &worn0, &all_choice);
+        let mut got = items(&v);
+        got.sort_unstable();
+        assert_eq!(got, vec![70, 80, 90, 500]);
+        // Cancel back to base -> Wear outfit returns completely.
+        let cancel = [per(9, BODY), clo(1, TOP), clo(2, BOTTOM), clo(4, SHOES)];
+        let v_back = s.gate_with_worn(&cancel, &[clo(70, TOP), clo(80, BOTTOM), clo(90, SHOES)], &all_choice);
+        let mut got_back = items(&v_back);
+        got_back.sort_unstable();
+        assert_eq!(got_back, vec![100, 200, 300, 400, 500]);
+        // Consecutive single-item shop buys (buy Top 71, then buy Bottom 81) keep Wear Hat 300 and Shoes 400!
+        let buy1 = [per(9, BODY), clo(71, TOP), clo(2, BOTTOM), clo(4, SHOES)];
+        let v1 = s.gate_with_worn(&buy1, &worn0, &all_choice);
+        let mut g1 = items(&v1);
+        g1.sort_unstable();
+        assert_eq!(g1, vec![71, 200, 300, 400, 500]);
+        let worn1 = vec![clo(71, TOP), clo(200, BOTTOM), clo(300, HAT), clo(400, SHOES)];
+        let buy2 = [per(9, BODY), clo(71, TOP), clo(81, BOTTOM), clo(4, SHOES)];
+        let v2 = s.gate_with_worn(&buy2, &worn1, &all_choice);
+        let mut g2 = items(&v2);
+        g2.sort_unstable();
+        assert_eq!(g2, vec![71, 81, 300, 400, 500]);
     }
 }

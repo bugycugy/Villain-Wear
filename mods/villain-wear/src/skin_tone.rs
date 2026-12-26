@@ -74,15 +74,23 @@ static WHO_TABLE: [Who; WHO] = [WHO_INIT; WHO];
 #[derive(Clone, Copy)]
 struct Block {
     at: usize,
-    warm: bool,
     pre: [usize; sl::N],
     hash: [u32; sl::N],
 }
 
 static BLOCKS: Mutex<[Option<Block>; 2]> = Mutex::new([None, None]);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicU32 = AtomicU32::new(0);
 static FAULTS: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+struct BusyGuard;
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, AcqRel);
+    }
+}
 /// The appearances the sorter saw built with the texture list each was built with: (appearance, list).
 static SEEN: [(AtomicU64, AtomicU64); 512] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 512];
 static SEEN_W: AtomicU32 = AtomicU32::new(0);
@@ -104,8 +112,15 @@ fn rd32(a: usize) -> Option<u32> {
 }
 
 fn site_is(base: usize, rva: usize, want: &[u8]) -> bool {
-    let mut b = vec![0u8; want.len()];
-    crate::mem::bytes(base + rva, &mut b) && b == want
+    let mut b = [0u8; 32];
+    debug_assert!(want.len() <= b.len());
+    let slice = &mut b[..want.len()];
+    crate::mem::bytes(base + rva, slice) && slice == want
+}
+
+fn sort_site_ok(base: usize) -> bool {
+    let mut b = [0u8; SORT_PROLOGUE.len()];
+    crate::mem::bytes(base + RVA_SORT, &mut b) && crate::hook::call_site_ok(&b, &SORT_PROLOGUE)
 }
 
 // ---------------------------------------------------------------------------------------------- the game's table
@@ -138,10 +153,6 @@ fn put(at: usize, bytes: &[u8]) {
 }
 
 fn put32(at: usize, v: u32) {
-    put(at, &v.to_le_bytes());
-}
-
-fn putf(at: usize, v: f32) {
     put(at, &v.to_le_bytes());
 }
 
@@ -374,13 +385,20 @@ fn register_block(base: usize, warm: bool, known: Option<usize>) -> Result<Block
             return Err("the game's allocator gave no node".into());
         }
         let b = hash[i] % nb;
-        let head = rd(buckets + b as usize * 8).ok_or("the bucket array is not readable")?;
         put32(node, hash[i]);
         put32(node + 4, k);
-        put64(node + 8, head as u64);
-        std::sync::atomic::fence(Release);
         let slot = unsafe { &*((buckets + b as usize * 8) as *const AtomicU64) };
-        let node_ok = crate::guard::guarded(|| slot.store(node as u64, Release)).is_ok();
+        let node_ok = crate::guard::guarded(|| {
+            let mut head = slot.load(Acquire);
+            loop {
+                put64(node + 8, head);
+                match slot.compare_exchange_weak(head, node as u64, AcqRel, Acquire) {
+                    Ok(_) => break,
+                    Err(cur) => head = cur,
+                }
+            }
+        })
+        .is_ok();
         if !node_ok {
             return Err("the bucket array faulted".into());
         }
@@ -392,7 +410,7 @@ fn register_block(base: usize, warm: bool, known: Option<usize>) -> Result<Block
         }
     }
     note("presets", &format!("{added} entered (warm={warm}, block {at:#x}, records {records:#x})"));
-    Ok(Block { at, warm, pre, hash })
+    Ok(Block { at, pre, hash })
 }
 
 fn names_of(warm: bool, what: &str) -> [u32; sl::N] {
@@ -623,8 +641,16 @@ fn add_to_lists(pres: *mut List, ops: *mut List, pct: i32, zones: i32) {
 }
 
 unsafe extern "win64" fn sorter_entered(regs: *mut Regs) {
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    BUSY.fetch_add(1, AcqRel);
+    let _busy = BusyGuard;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
     let r = regs as *const u64;
-    let res = std::panic::catch_unwind(|| unsafe {
+    let res = crate::guard::guarded(|| unsafe {
         // Regs, then the caller's return address, its 4 home slots, then the stack arguments 5 (the texture list), 6 (the
         // model) and 7 (the stacks of the appearance, which sit 0x220 into it)
         let regs = &*regs;
@@ -989,20 +1015,62 @@ fn presets_there(base: usize) -> bool {
     blocks().is_none_or(|(tone, warm)| [tone, warm].iter().all(|b| b.hash.iter().zip(&b.pre).all(|(&h, &p)| find(base, h) == p)))
 }
 
+enum SkinHook {
+    Link(u64),
+    Patch(crate::hook::Patch),
+}
+
+static SORT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static HOOK_PATCH: Mutex<Option<SkinHook>> = Mutex::new(None);
+
+/// Unhooks the skin-tone sorter hook on unload and waits for in-flight hook callbacks to drain.
+pub fn unload() {
+    UNLOADING.store(true, Release);
+    HOOKED.store(false, Release);
+    if let Ok(mut g) = HOOK_PATCH.try_lock() {
+        match g.take() {
+            Some(SkinHook::Link(h)) => {
+                let _ = crate::hook::leave_chain(h);
+            }
+            Some(SkinHook::Patch(p)) => {
+                let _ = crate::hook::write_live(&[crate::hook::undo(&p)]);
+            }
+            None => {}
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while BUSY.load(Acquire) > 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+}
+
 /// Our records and the hook, once something wants a tone.
 fn install(base: usize) -> Result<(), String> {
     if HOOKED.load(Acquire) {
         return Ok(());
     }
-    if !site_is(base, RVA_SORT, &SORT_PROLOGUE) {
-        return Err("the skin sorter is not what this build expects (byte check failed; Modmee loaded too?)".into());
+    let entry = base + RVA_SORT;
+    let mut live = [0u8; SORT_PROLOGUE.len()];
+    if !crate::mem::bytes(entry, &mut live) || !crate::hook::call_site_ok(&live, &SORT_PROLOGUE) {
+        return Err("the skin sorter is not what this build expects (unknown entry bytes)".into());
     }
     register(base)?;
-    let patch = crate::hook::hook_entry(base + RVA_SORT, &SORT_PROLOGUE, sorter_entered, "skin_sorter_hook")?;
-    match crate::hook::write_live(&[patch]) {
+    if let Ok(link) = crate::hook::join_chain_before(entry, &SORT_PROLOGUE, sorter_entered, &SORT_ORIGINAL) {
+        if let Ok(mut g) = HOOK_PATCH.lock() {
+            *g = Some(SkinHook::Link(link));
+        }
+        HOOKED.store(true, Release);
+        note("hook", &format!("in place at {entry:#x} (in the host's detour chain)"));
+        return Ok(());
+    }
+    let (patch, chained) = crate::hook::hook_entry_chainable(entry, &SORT_PROLOGUE, sorter_entered, "skin_sorter_hook")?;
+    match crate::hook::write_live(std::slice::from_ref(&patch)) {
         Ok(_) => {
+            if let Ok(mut g) = HOOK_PATCH.lock() {
+                *g = Some(SkinHook::Patch(patch));
+            }
             HOOKED.store(true, Release);
-            note("hook", &format!("in place at {:#x}", base + RVA_SORT));
+            note("hook", &format!("in place at {entry:#x}{}", if chained { " (chained onto existing detour)" } else { "" }));
             Ok(())
         }
         Err(f) => Err(format!("{} (modified={})", f.reason, f.modified)),
@@ -1022,18 +1090,20 @@ fn wet_gated(save_loading: bool, swap_busy: bool) -> bool {
 /// 0x3EBFABE9D5A7677E (Ped) -> float (VISE docs, evidence: the floats the setters write); the slider at 0 reads what the
 /// title had and puts it back when the slider returns to 0 (`sk::Track`). The sweat scale is taken as 0..1 like
 /// wetness: UNVERIFIED in the title.
-fn wet_tick(wet: i32, sweat: i32) {
+fn wet_tick(base: usize) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     static TR: Mutex<(sk::Track, sk::Track, (u64, u64))> = Mutex::new((sk::Track { base: 0.0, known: false, on: false }, sk::Track { base: 0.0, known: false, on: false }, (0, 0)));
-    // Modmee creator.inc:14534-14562 (cc_wet_tick): nothing while a save loads or a body swap is under way.
-    if wet_gated(crate::vise_link::save_loading(crate::preview_copy::base()), crate::model_swap::busy()) {
-        return;
-    }
     let now = crate::preview_copy::now_ms();
     if now < NEXT.load(Relaxed) {
         return;
     }
+    // Modmee creator.inc:14534-14562 (cc_wet_tick): nothing while a save loads or a body swap is under way.
+    if wet_gated(crate::vise_link::save_loading(base), crate::model_swap::busy()) {
+        return;
+    }
     NEXT.store(now + 500, Relaxed);
+    let v = sk::lock().values;
+    let (wet, sweat) = (v.wet(), v.sweat());
     let Some(h) = crate::preview_copy::player() else { return };
     let mut g = TR.lock().unwrap_or_else(|e| e.into_inner());
     if g.2 != h {
@@ -1087,10 +1157,7 @@ pub fn tick() {
     if base == 0 {
         return;
     }
-    {
-        let v = sk::lock().values;
-        wet_tick(v.wet(), v.sweat());
-    }
+    wet_tick(base);
     let Ok(mut guard) = ST.try_lock() else { return };
     let st = guard.get_or_insert_with(|| St {
         checked: false,
@@ -1114,9 +1181,9 @@ pub fn tick() {
     if !st.checked {
         st.checked = true;
         BASE.store(base, Relaxed);
-        if !(site_is(base, RVA_SORT, &SORT_PROLOGUE) && site_is(base, RVA_FIND, &FIND_BYTES) && site_is(base, RVA_ALLOC16, &ALLOC16_BYTES)) {
+        if !(sort_site_ok(base) && site_is(base, RVA_FIND, &FIND_BYTES) && site_is(base, RVA_ALLOC16, &ALLOC16_BYTES)) {
             st.off = true;
-            disable("title routines are not what this build expects (byte check failed; Modmee loaded too?)");
+            disable("title routines are not what this build expects (byte check failed)");
             return;
         }
         sk::lock().enabled = true;
@@ -1162,8 +1229,7 @@ pub fn tick() {
         st.match_at = now + MATCH_MS;
         match_leads(base, st, target);
     }
-    let wants: HashMap<u64, (i32, i32)> = st.wanted.iter().map(|(m, v)| (*m, want_of(st, *m, v))).collect();
-    let any = wants.values().any(|w| *w != (0, 0));
+    let any = st.wanted.iter().any(|(m, v)| want_of(st, *m, v) != (0, 0));
     // the menu being open counts too: the setup costs the script thread a moment, better on opening than on the first pick
     if (any || PREPARE.load(Relaxed)) && !HOOKED.load(Acquire) {
         if let Err(why) = install(base) {
@@ -1183,6 +1249,11 @@ pub fn tick() {
         return;
     }
     sk::lock().ready = true;
+    let wants: HashMap<u64, (i32, i32)> = if st.wanted.is_empty() {
+        HashMap::new()
+    } else {
+        st.wanted.iter().map(|(m, v)| (*m, want_of(st, *m, v))).collect()
+    };
     // Our presets drop out of the title's table when the title builds it anew (a save loaded over a running game): they
     // are entered again, as Modmee 0.41.1 does (skin.inc `sk_tick`). Without them no tone built stays.
     if now >= st.check_at {

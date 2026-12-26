@@ -52,7 +52,7 @@ enum Built {
     /// The colours change no block: the stock texture stays.
     Stock,
     Ready(PathBuf),
-    Failed(String),
+    Failed,
 }
 
 struct Variant {
@@ -269,7 +269,7 @@ fn plan(st: &mut State, name: u64) -> Desired {
         Some(Built::Stock) => return Desired::Stock,
         Some(Built::Ready(_)) => return Desired::Key(key),
         Some(Built::Pending) => return Desired::Wait,
-        Some(Built::Failed(_)) => return Desired::Stock,
+        Some(Built::Failed) => return Desired::Stock,
         None => {}
     }
     if since.elapsed() < DEBOUNCE {
@@ -282,7 +282,7 @@ fn plan(st: &mut State, name: u64) -> Desired {
         Arc::new(p)
     });
     if pools.is_empty() {
-        built.insert(key, Built::Failed("no texture pool files".into()));
+        built.insert(key, Built::Failed);
         return Desired::Stock;
     }
     built.insert(key, Built::Pending);
@@ -312,12 +312,13 @@ fn plan(st: &mut State, name: u64) -> Desired {
             }
             Err(e) => {
                 crate::log(&format!("tex_native: build of {:016x} failed: {e}", job.name));
-                b.insert(job.key, Built::Failed(e));
+                let _ = e;
+                b.insert(job.key, Built::Failed);
             }
         }
     });
     if spawned.is_err() {
-        st.built.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Built::Failed("no thread".into()));
+        st.built.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Built::Failed);
     }
     Desired::Wait
 }

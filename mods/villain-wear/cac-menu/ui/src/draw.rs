@@ -95,31 +95,36 @@ impl App {
             pad.push((&close, "Close"));
         }
         // the Wear hint goes first when a row would run past the shell's left edge (small window, large scale)
-        for row in [&mut kb, &mut pad] {
-            if Self::hint_row_w(g, row) > right - left {
-                row.retain(|(_, l)| *l != "Wear");
+        let max_w = right - left;
+        self.hint_row_fit(g, right, bar_y + 6.0, max_w, &mut kb);
+        self.hint_row_fit(g, right, bar_y + 36.0, max_w, &mut pad);
+    }
+
+    fn hint_row_fit(&self, g: &mut Gfx, right: f32, y: f32, max_w: f32, items: &mut Vec<(&str, &str)>) {
+        let mut widths: [(f32, f32); 10] = [(0.0, 0.0); 10];
+        let measure = |g: &Gfx, items: &[(&str, &str)], out: &mut [(f32, f32); 10]| -> f32 {
+            let mut total = 0.0;
+            for (i, (k, l)) in items.iter().enumerate() {
+                let kw = (g.text_w(k, T_CAPTION, Weight::Semibold) + 20.0).max(34.0);
+                let lw = g.text_w(l, T_CAPTION + 1.0, Weight::Regular);
+                if i < out.len() {
+                    out[i] = (kw, lw);
+                }
+                total += kw + 8.0 + lw + 22.0;
             }
+            total
+        };
+        let mut total = measure(g, items, &mut widths);
+        if total > max_w {
+            items.retain(|(_, l)| *l != "Wear");
+            total = measure(g, items, &mut widths);
         }
-        self.hint_row(g, right, bar_y + 6.0, &kb);
-        self.hint_row(g, right, bar_y + 36.0, &pad);
-    }
-
-    fn hint_row_w(g: &Gfx, items: &[(&str, &str)]) -> f32 {
-        let mut total = 0.0;
-        for (k, l) in items {
-            total += (g.text_w(k, T_CAPTION, Weight::Semibold) + 20.0).max(34.0) + 8.0 + g.text_w(l, T_CAPTION + 1.0, Weight::Regular) + 22.0;
-        }
-        total
-    }
-
-    fn hint_row(&self, g: &mut Gfx, right: f32, y: f32, items: &[(&str, &str)]) {
-        // measure first, draw right-aligned
-        let total = Self::hint_row_w(g, items);
         let mut x = right - total + 22.0;
-        for (k, l) in items {
+        for (i, (k, l)) in items.iter().enumerate() {
             let w = self.keycap(g, x, y, k);
             g.text(l, x + w + 8.0, y + 3.0, T_CAPTION + 1.0, Weight::Regular, MIST);
-            x += w + 8.0 + g.text_w(l, T_CAPTION + 1.0, Weight::Regular) + 22.0;
+            let lw = if i < widths.len() { widths[i].1 } else { g.text_w(l, T_CAPTION + 1.0, Weight::Regular) };
+            x += w + 8.0 + lw + 22.0;
         }
     }
 
@@ -536,14 +541,17 @@ impl App {
             g.stroke(geo.search.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
         icon(g, Icon::Search, geo.search.x + 30.0, geo.search.y + geo.search.h / 2.0, 24.0, if focused { CHAMPAGNE } else { MIST });
-        let addon_word = cac_core::addon::tab_label().unwrap_or_else(|| "add-on".to_string());
+        let addon_word;
         let area_word = match self.tab {
             Tab::Hair => "hair",
             Tab::Makeup => "makeup and nails",
             Tab::Headwear => "headwear",
             Tab::Accessories => "accessories",
             Tab::Tattoos => "tattoos",
-            Tab::Addon => addon_word.as_str(),
+            Tab::Addon => {
+                addon_word = cac_core::addon::tab_label();
+                addon_word.as_deref().unwrap_or("add-on")
+            }
             Tab::Fur => "fur and mascot items",
             _ => "clothing",
         };
@@ -1229,7 +1237,7 @@ impl App {
                     } else {
                         cover_in(g, p.img.view(), plate, RADIUS - 3.0, white);
                     }
-                } else if let Some(win) = if self.tab == Tab::Hair && p.kind == ImageKind::GarmentIcon && !p.head_framed { head_window(p.img.view()) } else { None } {
+                } else if let Some(win) = if self.tab == Tab::Hair && p.kind == ImageKind::GarmentIcon && !p.head_framed { head_window(&p.img) } else { None } {
                     // a cut-out hair capture (owner 12-13): the same head-and-hair window on every card, scaled to fill
                     // the plate; everything below the chin falls outside it, so no card keeps shoulders or a top
                     let rl = (plate.h / 2.0 - 2.0).min(thumb * 0.62);
@@ -1246,8 +1254,8 @@ impl App {
                     // a shape-only render keeps its silhouette and takes the label's single plain colour as a tint (a
                     // label-derived approximation, never verified); anything else stays as baked
                     let tint = if p.mesh_only {
-                        let name = self.backend.catalog().get(model.items[shown]).map(|i| i.name.clone()).unwrap_or_default();
-                        shape_tint_for(&model.variants[shown], &name, model.kinds[shown], shown, atlas.and_then(|a| a.colour(model.items[shown])))
+                        let name = self.backend.catalog().get(model.items[shown]).map_or("", |i| i.name.as_str());
+                        shape_tint_for(&model.variants[shown], name, model.kinds[shown], shown, atlas.and_then(|a| a.colour(model.items[shown])))
                     } else {
                         None
                     };
@@ -1387,22 +1395,24 @@ impl App {
                 Hit::CardChip(i, v) if i == idx => Some(v),
                 _ => None,
             };
-            for (i, v, cr) in &self.geo.card_chips {
-                if *i != idx {
-                    continue;
+            let chip_start = self.geo.card_chips.partition_point(|&(i, _, _)| i < idx);
+            for &(i, v, cr) in &self.geo.card_chips[chip_start..] {
+                if i != idx {
+                    break;
                 }
                 let (cx, cy) = (cr.x + cr.w / 2.0, cr.y + cr.h / 2.0 - 3.0 * t);
-                self.item_chip(g, cx, cy, cr.w / 2.0, model.items[*v], &swatch_of(&model.variants[*v], model.kinds[*v], *v), fade);
+                self.item_chip(g, cx, cy, cr.w / 2.0, model.items[v], &swatch_of(&model.variants[v], model.kinds[v], v), fade);
                 // a ring marks the worn variation (gold) and the one the card shows, but only while the card is in use
                 // (hovered, focused or trying): an idle card's default variation is not a selection
                 let active = t > 0.02 || previewing || loading || (self.device == Device::Pad && self.focus == idx);
-                if Some(*v) == eq {
+                if Some(v) == eq {
                     g.ring(cx, cy, cr.w / 2.0 + 3.5, 2.0, CHAMPAGNE);
-                } else if Some(*v) == hov || (hov.is_none() && *v == sel && active) {
+                } else if Some(v) == hov || (hov.is_none() && v == sel && active) {
                     g.ring(cx, cy, cr.w / 2.0 + 3.5, 1.6, MIST);
                 }
             }
-            if let Some((_, more, mr)) = self.geo.card_more.iter().find(|(i, _, _)| *i == idx) {
+            if let Ok(pos) = self.geo.card_more.binary_search_by_key(&idx, |&(i, _, _)| i) {
+                let (_, more, mr) = self.geo.card_more[pos];
                 // the rest of the variations: a pill that reads as more of the same (the strip opens on the card)
                 let text = format!("+{more} \u{25be}");
                 let pw = (g.text_w(&text, T_CAPTION - 2.0, Weight::Semibold) + 18.0).min(mr.w);
@@ -1449,7 +1459,8 @@ impl App {
                 line(g, text_y + CARD_LABEL_Y, &label, IVORY.faded(0.92), Weight::Regular);
             }
         }
-        if let Some((_, zr)) = self.geo.card_zones.iter().find(|(i, _)| *i == idx) {
+        if let Ok(pos) = self.geo.card_zones.binary_search_by_key(&idx, |&(i, _)| i) {
+            let (_, zr) = self.geo.card_zones[pos];
             let pr = Rect::new(zr.x, zr.y - 3.0 * t, zr.w, zr.h);
             let hov = self.hit == Hit::CardZones(idx);
             let item = model.items[shown.min(model.items.len() - 1)];
@@ -1588,7 +1599,7 @@ impl App {
             let (tone, text) = match &c.hooks {
                 HookState::Refused { other_tool: true, .. } => (WARNING, "Look handling is off this session. Another tool is using the same spot (Menyoo's appearance swap). Nothing was changed. Turn that off and restart the game.".to_string()),
                 HookState::Refused { reason, .. } => (WARNING, format!("Look handling is off this session ({reason}). Nothing was changed.")),
-                HookState::Disabled => (MIST_DIM, "Look handling is switched off in the settings file (character_hooks). Your look settings are saved but not applied.".to_string()),
+                HookState::Disabled => (MIST_DIM, "Look handling is switched off in the settings file (look_swap / protag_swap). Your look settings are saved but not applied.".to_string()),
                 HookState::NotPlaced => (MIST_DIM, "Look handling is not in place yet. It starts once the game has loaded; see villain-wear.log if it stays this way.".to_string()),
                 HookState::Degraded { stuck } => (WARNING, format!("Look handling works, but {stuck} game thread(s) did not resume cleanly after it was set up. It keeps trying. If the game feels stuck, restart it.")),
                 HookState::Unsafe { reason } => (DANGER, format!("Look handling may be half set up ({reason}). Restart the game before playing on.")),
@@ -1813,7 +1824,7 @@ impl App {
                     self.focus_ring(g, Ctl::LookBtn(a), *r, RADIUS);
                 }
             }
-            for (a, r) in self.geo.look_btns.clone() {
+            for &(a, r) in &self.geo.look_btns {
                 if let LookAct::WardSlot(i) = a {
                     self.ward_slot_button(g, r, i, self.hit == Hit::LookBtn(a));
                     self.focus_ring(g, Ctl::LookBtn(a), r, RADIUS);
@@ -1966,7 +1977,27 @@ fn opaque_backdrop(img: crate::thumbs::ImageRef) -> bool {
 /// The head-and-hair window of a cut-out head capture (transparent background), in picture pixels: a square half the
 /// picture's height (less for a small floating head), its top just above the first opaque row, centred on the head (the opaque texels of the top rows).
 /// `None` for a picture with an opaque backdrop or nothing cut out.
-fn head_window(img: crate::thumbs::ImageRef) -> Option<Rect> {
+fn head_window(img: &crate::thumbs::CardImg) -> Option<Rect> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, Option<Rect>>> = RefCell::new(HashMap::new());
+    }
+    if let Some(cached) = CACHE.with(|c| c.borrow().get(&img.id).copied()) {
+        return cached;
+    }
+    let computed = head_window_compute(img.view());
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 2048 {
+            map.clear();
+        }
+        map.insert(img.id, computed);
+    });
+    computed
+}
+
+fn head_window_compute(img: crate::thumbs::ImageRef) -> Option<Rect> {
     let (w, h) = (img.w as usize, img.h as usize);
     if w == 0 || h == 0 || img.rgba.len() < w * h * 4 || opaque_backdrop(img) {
         return None;
@@ -2040,3 +2071,30 @@ fn image_in_rrect(g: &mut Gfx, img: crate::thumbs::ImageRef, dst: Rect, area: Re
 /// A top bar button stays pressed in this long after a press, then stays lit for `BTN_LIT_MS` (owner 12-17).
 const BTN_PRESS_MS: u64 = 140;
 const BTN_LIT_MS: u64 = 1_000;
+
+#[cfg(test)]
+mod head_window_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn cutout(w: u32, h: u32, top_y: u32, cx: u32, id: u64) -> crate::thumbs::CardImg {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in top_y..(h - 4) {
+            for x in cx.saturating_sub(8)..(cx + 8).min(w) {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i + 3] = 255;
+            }
+        }
+        crate::thumbs::CardImg { w, h, rgba: Arc::from(rgba), id }
+    }
+
+    #[test]
+    fn head_window_cache_keys_by_monotonic_id_not_pointer() {
+        let a = cutout(64, 80, 6, 20, 900_001);
+        let b = cutout(64, 80, 18, 44, 900_002);
+        let wa = head_window(&a).expect("cutout a");
+        let wb = head_window(&b).expect("cutout b");
+        assert!((wa.x - wb.x).abs() > 10.0, "distinct CardImg ids must never alias: {wa:?} vs {wb:?}");
+        assert_eq!(head_window(&a), Some(wa));
+    }
+}

@@ -257,7 +257,7 @@ fn ends_in_the_title(entry: usize, site: &Site) -> bool {
         return cfg!(windows);
     }
     let mut stub = [0u8; 11];
-    tl::jump_target(entry, &live).is_some_and(|to| crate::mem::bytes(to, &mut stub) && tl::runs_the_routine(&stub))
+    tl::jump_target_with(entry, &live, crate::mem::u64).is_some_and(|to| crate::mem::bytes(to, &mut stub) && tl::runs_the_routine(&stub))
 }
 
 struct BusyGuard;
@@ -800,6 +800,45 @@ unsafe extern "win64" fn copy_job_after(job: usize) {
             }
         }
     }
+}
+
+/// At early startup, joins PengVIn's shared detour chain for `S_POSE_JOB` and `S_COPY_JOB` if available.
+/// When no detour chain exists (Windows or older hosts), leaves `HL_STATE = 0` untouched so Kerosene/VISF see
+/// original entry bytes; `install_hl_hooks` then runs lazily only if Villain Wear's own height slider moves off 1.0.
+fn install_hl_hooks_chain_only(base: usize) {
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    if HL_STATE.compare_exchange(0, 3, AcqRel, Acquire).is_err() {
+        return;
+    }
+    let (pose_at, copy_at) = (base + S_POSE_JOB.rva, base + S_COPY_JOB.rva);
+    let pose = match crate::hook::join_chain(pose_at, S_POSE_JOB.bytes, pose_job_detour as *const () as usize, &POSE_JOB_ORIGINAL) {
+        Ok(link) => EntryHook::Link(link),
+        Err(_) => {
+            HL_STATE.store(0, Release);
+            return;
+        }
+    };
+    let copy = match crate::hook::join_chain(copy_at, S_COPY_JOB.bytes, copy_job_detour as *const () as usize, &COPY_JOB_ORIGINAL) {
+        Ok(link) => EntryHook::Link(link),
+        Err(_) => {
+            pose.remove();
+            HL_STATE.store(0, Release);
+            return;
+        }
+    };
+    if UNLOADING.load(Acquire) {
+        pose.remove();
+        copy.remove();
+        HL_STATE.store(2, Release);
+        return;
+    }
+    if let Ok(mut g) = HL_HOOKS.lock() {
+        *g = vec![pose, copy];
+    }
+    HL_STATE.store(1, Release);
+    note_with("hl_hook", || format!("in place at pose={pose_at:#x} copy={copy_at:#x} (in the host's detour chain)"));
 }
 
 /// Installs the standing hip-lift `S_POSE_JOB` and `S_COPY_JOB` post-hooks independently of `S_SKEL_POSE`.
@@ -1682,7 +1721,9 @@ pub fn place_early(game: usize) {
             crate::log(&format!("face_sculpt: early pose hook deferred: {why}"));
             note_with("hook_early", || why.clone());
         }
-        install_hl_hooks(game);
+        // Join PengVIn's detour chain early when available; on Windows / non-chain hosts, defer S_POSE_JOB & S_COPY_JOB
+        // until height actually differs from 1.0 so Kerosene's own height hooks always see original prologues.
+        install_hl_hooks_chain_only(game);
     }
 }
 
@@ -2221,8 +2262,13 @@ pub fn tick() {
         return;
     }
     st.ped = target;
-    // nothing moved off the character's own and never hooked: nothing to do (the game's code stays untouched)
-    if !values.any() && !jv.any() && !cf_values.any() && !(hip_lift_on && (body_size - 1.0).abs() > 0.001) && !HOOKED.load(Acquire) {
+    // Nothing moved off the character's own: keep LIVE null so pose_cb does zero writes and never competes with
+    // Kerosene or VISF on the skeleton when Villain Wear's own face/bounce/fit/height sliders are at 0.
+    if !values.any() && !jv.any() && !cf_values.any() && !(hip_lift_on && (body_size - 1.0).abs() > 0.001) {
+        if !LIVE.load(Acquire).is_null() {
+            publish(None);
+        }
+        st.skel = 0;
         st.bound_rev = rev;
         let mut g = fp::lock();
         g.ready = true;

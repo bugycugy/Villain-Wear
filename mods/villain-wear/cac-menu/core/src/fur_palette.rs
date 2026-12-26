@@ -109,11 +109,13 @@ pub fn srgb_to_oklab(c: [u8; 3]) -> [f32; 3] {
 /// OKLab distance under which two deck swatches count as the same colour (`PaletteTable::deck`).
 pub const DECK_DEDUP_DELTA: f32 = 0.04;
 
-pub fn oklab_dist2(a: [u8; 3], b: [u8; 3]) -> f32 {
-    let x = srgb_to_oklab(a);
-    let y = srgb_to_oklab(b);
+fn oklab_lab_dist2(x: [f32; 3], y: [f32; 3]) -> f32 {
     let (dl, da, db) = (x[0] - y[0], x[1] - y[1], x[2] - y[2]);
     dl * dl + da * da + db * db
+}
+
+pub fn oklab_dist2(a: [u8; 3], b: [u8; 3]) -> f32 {
+    oklab_lab_dist2(srgb_to_oklab(a), srgb_to_oklab(b))
 }
 
 /// The one deck section's label.
@@ -278,32 +280,38 @@ impl PaletteTable {
     /// that order, a swatch whose colour lies within `DECK_DEDUP_DELTA` (OKLab distance) of one already shown is
     /// dropped, so the first palette that has a colour keeps it. With the real file this leaves about 230 swatches.
     /// Display only: the Fur picker still maps a pick to the item's own palette row (`App::pick_zone_swatch`).
+    fn sort_by_deck_order(all: &mut [&Swatch]) {
+        all.sort_by_cached_key(|s| deck_order(s.mid));
+    }
+
     pub fn deck(&self) -> Vec<(String, Vec<&Swatch>)> {
         let mut out: Vec<(String, Vec<&Swatch>)> = Vec::new();
-        let mut shown: Vec<[u8; 3]> = Vec::new();
+        let mut shown: Vec<[f32; 3]> = Vec::new();
         let max2 = DECK_DEDUP_DELTA * DECK_DEDUP_DELTA;
-        fn keep<'a>(rows: Vec<&'a Swatch>, shown: &mut Vec<[u8; 3]>, max2: f32) -> Vec<&'a Swatch> {
-            rows.into_iter()
-                .filter(|s| {
-                    let new = shown.iter().all(|c| oklab_dist2(*c, s.mid) >= max2);
-                    if new {
-                        shown.push(s.mid);
-                    }
-                    new
-                })
-                .collect()
-        }
-        // owner 12-12: no palette or family sections, one deck in rainbow order (deck_order)
         let mut all: Vec<&Swatch> = Vec::new();
         for p in self.garment_palettes() {
-            all.extend(keep(self.groups(p).into_iter().flat_map(|(_, v)| v).collect(), &mut shown, max2));
+            for (_, rows) in self.groups(p) {
+                for s in rows {
+                    let lab = srgb_to_oklab(s.mid);
+                    if shown.iter().all(|c| oklab_lab_dist2(*c, lab) >= max2) {
+                        shown.push(lab);
+                        all.push(s);
+                    }
+                }
+            }
         }
         if let Some(hp) = self.hair_palette() {
             for (_, rows) in self.groups(hp) {
-                all.extend(keep(rows, &mut shown, max2));
+                for s in rows {
+                    let lab = srgb_to_oklab(s.mid);
+                    if shown.iter().all(|c| oklab_lab_dist2(*c, lab) >= max2) {
+                        shown.push(lab);
+                        all.push(s);
+                    }
+                }
             }
         }
-        all.sort_by_key(|s| deck_order(s.mid));
+        Self::sort_by_deck_order(&mut all);
         if !all.is_empty() {
             out.push((DECK_LABEL.to_string(), all));
         }
@@ -314,19 +322,20 @@ impl PaletteTable {
     /// drawn from), near duplicates dropped, in rainbow order; no garment palettes (owner 12-17).
     pub fn hair_deck(&self) -> Vec<(String, Vec<&Swatch>)> {
         let max2 = DECK_DEDUP_DELTA * DECK_DEDUP_DELTA;
-        let mut shown: Vec<[u8; 3]> = Vec::new();
+        let mut shown: Vec<[f32; 3]> = Vec::new();
         let mut all: Vec<&Swatch> = Vec::new();
         if let Some(hp) = self.hair_palette() {
             for (_, rows) in self.groups(hp) {
                 for s in rows {
-                    if shown.iter().all(|c| oklab_dist2(*c, s.mid) >= max2) {
-                        shown.push(s.mid);
+                    let lab = srgb_to_oklab(s.mid);
+                    if shown.iter().all(|c| oklab_lab_dist2(*c, lab) >= max2) {
+                        shown.push(lab);
                         all.push(s);
                     }
                 }
             }
         }
-        all.sort_by_key(|s| deck_order(s.mid));
+        Self::sort_by_deck_order(&mut all);
         if all.is_empty() {
             return Vec::new();
         }
@@ -344,12 +353,12 @@ impl PaletteTable {
                 return Some(*s);
             }
         }
-        let src = self.row(palette, row)?;
+        let src_lab = srgb_to_oklab(self.row(palette, row)?.mid);
         deck.iter()
             .flat_map(|(_, swatches)| swatches.iter().copied())
             .min_by(|a, b| {
-                oklab_dist2(a.mid, src.mid)
-                    .total_cmp(&oklab_dist2(b.mid, src.mid))
+                oklab_lab_dist2(srgb_to_oklab(a.mid), src_lab)
+                    .total_cmp(&oklab_lab_dist2(srgb_to_oklab(b.mid), src_lab))
                     .then_with(|| a.palette.cmp(&b.palette))
                     .then_with(|| a.row.cmp(&b.row))
             })
@@ -380,7 +389,7 @@ impl PaletteTable {
         }
         by.into_iter()
             .map(|((_, f), mut v)| {
-                v.sort_by_key(|s| (oklab_sort_key(s.mid), s.row));
+                v.sort_by_cached_key(|s| (oklab_sort_key(s.mid), s.row));
                 (f, v)
             })
             .collect()

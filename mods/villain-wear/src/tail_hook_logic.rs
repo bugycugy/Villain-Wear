@@ -36,9 +36,10 @@ pub fn page(tail: &Tail, after: usize, resume: usize) -> Vec<u8> {
     c.extend((after as u64).to_le_bytes()); // mov rax, after
     c.extend([0xFF, 0xD0]); // call rax
     c.extend([0x48, 0x89, 0xF0]); // mov rax, rsi
+    // Unwind range stops before `add rsp, imm32` so an unwind sampled after it never double-adds the frame allocation.
+    let end = c.len();
     c.extend(&tail.bytes[..PATCH]); // add rsp, imm32
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
-    let end = c.len();
     c.extend((resume as u64).to_le_bytes());
     c.resize(UNWIND, 0xCC);
     // UNWIND_INFO v1, no prolog of its own (every code always applies), no frame register
@@ -58,11 +59,23 @@ pub fn runs_the_routine(stub: &[u8]) -> bool {
     stub.starts_with(&[0x53, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCB]) && matches!(stub.get(9..11), Some([0xFF, 0x15] | [0xE8, _]))
 }
 
-/// Where a jump at a routine's entry leads: `jmp [rip+0]` or `jmp rel32`.
+/// Where a jump at a routine's entry leads: `jmp [rip+0]`, `jmp rel32`, or `movabs rax, imm64; jmp rax`.
 pub fn jump_target(entry: usize, live: &[u8]) -> Option<usize> {
+    jump_target_with(entry, live, |_| None)
+}
+
+/// Like [`jump_target`], also resolving 6-byte RIP-relative `jmp [rip+disp32]` (MinHook / SafetyHook / Detours)
+/// via `read_u64`.
+pub fn jump_target_with(entry: usize, live: &[u8], read_u64: impl FnOnce(usize) -> Option<u64>) -> Option<usize> {
     match live {
         [0xFF, 0x25, 0, 0, 0, 0, rest @ ..] => rest.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize),
+        [0xFF, 0x25, a, b, c, d, ..] => {
+            let disp = i32::from_le_bytes([*a, *b, *c, *d]);
+            let slot = entry.wrapping_add(6).wrapping_add_signed(disp as isize);
+            read_u64(slot).map(|v| v as usize)
+        }
         [0xE9, a, b, c, d, ..] => Some(entry.wrapping_add(5).wrapping_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as isize)),
+        [0x48, 0xB8, a, b, c, d, e, f, g, h, 0xFF, 0xE0, ..] => Some(u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) as usize),
         _ => None,
     }
 }
@@ -153,6 +166,8 @@ mod tests {
         assert!(!runs_the_routine(&[0x53, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCB]));
         assert!(!runs_the_routine(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48]), "another mod's replacement");
         assert_eq!(jump_target(0x1000, &[0xE9, 0xFB, 0x0F, 0, 0]), Some(0x2000));
+        assert_eq!(jump_target(0x1000, &[0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0x01, 0, 0, 0, 0xFF, 0xE0]), Some(0x1_1234_5678));
+        assert_eq!(jump_target_with(0x1000, &[0xFF, 0x25, 0x10, 0, 0, 0], |slot| (slot == 0x1016).then_some(0x7000_0000)), Some(0x7000_0000));
         assert_eq!(jump_target(0x1000, &ENTRY), None);
         assert_eq!(jump_target(0x1000, &[0xFF, 0x25, 0, 0, 0, 0, 1]), None, "cut short");
     }

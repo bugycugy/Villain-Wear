@@ -57,12 +57,6 @@ pub fn on_save_load() {
     }
 }
 
-pub fn force_redraw(slot: usize) {
-    if let Ok(mut m) = machine().try_lock() {
-        m.force_redraw(slot);
-    }
-}
-
 fn ped_look_hash(b: usize, ped_ptr: usize) -> u64 {
     if b == 0 || ped_ptr < 0x1_0000 {
         return 0;

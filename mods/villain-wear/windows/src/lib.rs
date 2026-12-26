@@ -47,8 +47,10 @@ mod parlor_logic;
 mod parlor;
 #[path = "../../src/gate_feed.rs"]
 mod gate_feed;
+#[cfg(feature = "testkit")]
 #[path = "../../src/live_world.rs"]
 mod live_world;
+#[cfg(feature = "testkit")]
 #[path = "../../src/studio_link.rs"]
 mod studio_link;
 #[path = "../../src/wears.rs"]
@@ -190,12 +192,14 @@ mod handler_check;
 mod platform;
 #[path = "../../src/data_files.rs"]
 mod data_files;
+#[cfg(feature = "testkit")]
+pub(crate) use data_files::add_heights;
 pub(crate) use data_files::{
-    add_heights, append_beside, catalog, catalog_category, cfg_text, has_hat_hair, headwear_hair_var, log, no_default_var,
+    append_beside, catalog, catalog_category, cfg_text, has_hat_hair, headwear_hair_var, log, no_default_var,
     protag_swap_body_theirs, protag_swap_dress, read_beside, read_data_or_builtin, write_beside_atomic, CATALOG,
     PEOPLE_PIECES, PROTAG_SWAP_LOADED, STORY_CAST,
 };
-use data_files::{load_catalog, load_slots};
+use data_files::load_catalog;
 #[cfg(feature = "testkit")]
 #[path = "../../src/testkit/mod.rs"]
 mod testkit;
@@ -215,8 +219,6 @@ mod script_host;
 #[path = "../../src/startup.rs"]
 mod startup;
 mod vise_link;
-#[path = "../../src/runtime.rs"]
-mod runtime;
 #[path = "../../src/dropped.rs"]
 mod dropped;
 #[path = "../../src/fur_copies.rs"]
@@ -316,9 +318,6 @@ mod perf_throttle_logic;
 mod usability_logic;
 #[path = "../../src/bug_report.rs"]
 mod bug_report;
-mod vodka_guard;
-#[allow(dead_code)]
-mod vodka_guard_logic;
 mod native_abi_logic;
 mod game_roots_logic;
 
@@ -355,7 +354,7 @@ pub static VILLAIN_WEAR_ATTRIBUTION: &[u8] =
 static SELF_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
+pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         DisableThreadLibraryCalls(module);
         // Without an absolute path, files would resolve against the game's working directory.
@@ -375,18 +374,25 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *
         CreateThread(std::ptr::null(), 0, Some(worker), std::ptr::null(), 0, std::ptr::null_mut());
     }
     if reason == DLL_PROCESS_DETACH {
-        // Only a flag: nothing else is safe under the loader lock. The adapter pump (if running) routes it to the machine.
+        // Always set atomic shutdown flags first.
         gate_feed::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         STOP.store(true, std::sync::atomic::Ordering::Release);
-        // the live recolour test's one write, if still in place (atomics and one WriteProcessMemory only)
+        // When `reserved != null`, the process is terminating (`ExitProcess`): other threads are already terminated
+        // arbitrarily (possibly holding heap/WRITE_LOCK/BUSY). Never acquire locks, suspend threads, sleep, or call
+        // game routines under the loader lock during process exit; the OS reclaims all memory immediately.
+        if !reserved.is_null() {
+            return TRUE;
+        }
+        // Explicit `FreeLibrary` detach: unhook and restore live patches cleanly.
         #[cfg(feature = "testkit")]
         recolor_test::unload();
         pack_hold::unload();
-        // the fur discovery probe's tint store, if still in place (same rules)
         #[cfg(feature = "testkit")]
         fur_probe::unload();
+        addon_host::unload();
         mat_override::unload();
         add_items::unload();
+        face_mesh::unload();
         face_sculpt::unload();
         hair_hit::unload();
         grillz::unload();
@@ -398,6 +404,9 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *
         pswap::unload();
         section_cam::unload();
         item_alias::unload();
+        item_tables::unload();
+        fur_copies::unload();
+        skin_tone::unload();
         lead_inventory::unload();
         tattoo_stack::unload();
         // the world freeze puts the world back from the next script tick, if one still runs (atomics only here)
@@ -653,12 +662,12 @@ unsafe fn start() -> u32 {
     hotkeys::configure(&ui_cfg);
     let canvas = overlay::configure_level(&ui_cfg);
     overlay::prefetch_data();
-    let rt = runtime::start(load_catalog(), load_slots());
+    let catalog = std::sync::Arc::new(load_catalog());
     perf_log::mark_catalog();
-    let _ = CATALOG.set(rt.catalog.clone());
+    let _ = CATALOG.set(catalog.clone());
     perf_log::configure(&ui_cfg);
     anim_wheel::configure(&ui_cfg, canvas);
-    overlay::start(rt.catalog.clone());
+    overlay::start(catalog);
 
     // What this run is allowed to do. Everything that changes the game's code or the player is OFF unless the
     // config file (villain-wear-render.txt beside the DLL) switches it on:
@@ -667,6 +676,7 @@ unsafe fn start() -> u32 {
     let cfg = render_cfg_text().unwrap_or_default();
     log_diag_summary(&cfg);
     let frame_hook_on = wears_logic::parse_flag(&cfg, "frame_hook");
+    #[cfg(feature = "testkit")]
     log(&format!(
         "stage: frame hook {}, probe {}, gate feed {}, studio adapter {} (config frame_hook / probe / gate_feed / studio_adapter, default off)",
         if frame_hook_on { "ON" } else { "off" },
@@ -674,6 +684,8 @@ unsafe fn start() -> u32 {
         if wears_logic::parse_flag(&cfg, "gate_feed") { "ON (read-only)" } else { "off" },
         if wears_logic::parse_flag(&cfg, "studio_adapter") { "ON (read-only, writes disabled, never opens)" } else { "off" }
     ));
+    #[cfg(not(feature = "testkit"))]
+    log(&format!("stage: frame hook {}", if frame_hook_on { "ON" } else { "off" }));
 
     anim_play::configure(&cfg, probe_logic::ProbeConfig::parse(&cfg).0.preview_copy);
     // Protagonist Swap alongside (owner 12-10 run 12): its DLL, kept beside this one as protagonist-swap.dll, is
@@ -858,16 +870,19 @@ unsafe fn find_game() -> Option<usize> {
 unsafe fn runs_code(at: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
         && info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
 }
 
 unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
-    let mut h = [0u8; 0x400];
+    // Full 4 KiB header page so section tables with added engine sections (`.pcdata`) past 16 entries are not truncated.
+    let mut h = [0u8; 0x1000];
     let mut read = 0usize;
-    if ReadProcessMemory(process, base as *const c_void, h.as_mut_ptr().cast(), h.len(), &mut read) == 0 || read != h.len() {
+    if ReadProcessMemory(process, base as *const c_void, h.as_mut_ptr().cast(), h.len(), &mut read) == 0 || read < 0x400 {
         return false;
     }
-    ident::header_matches(&h)
+    ident::header_matches(&h[..read])
 }
 
 #[cfg(test)]

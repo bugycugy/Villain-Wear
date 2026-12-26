@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
-use cac_core::{BaseTable, Catalog, SlotBook};
+use cac_core::{BaseTable, Catalog};
 
 use crate::{assets_dir, beside, beside_read};
 
@@ -25,12 +25,12 @@ pub(crate) fn external_swap() -> bool {
 pub(crate) static STORY_CAST: OnceLock<cac_core::story_cast::StoryCast> = OnceLock::new();
 /// Measured model heights (core `height`, owner 12-11): `villain-wear-heights.tsv`, read at start, added to by the UI
 /// thread (`overlay`), written back when it changes. Never trusted: bad lines are skipped.
+#[cfg(feature = "testkit")]
 pub(crate) static HEIGHTS: std::sync::Mutex<Option<cac_core::height::HeightBook>> = std::sync::Mutex::new(None);
 pub(crate) static PEOPLE_PIECES: OnceLock<cac_core::people::PeoplePieces> = OnceLock::new();
 
 pub(crate) const STYLES_FILE: &str = "villain-wear-styles.tsv";
 const MAX_CATALOG_BYTES: u64 = 24 * 1024 * 1024;
-const MAX_SLOTS_BYTES: u64 = 2 * 1024 * 1024;
 /// `villain-wear.log` over this size is moved to `villain-wear.log.prev` at the first line of a session.
 const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -110,6 +110,85 @@ mod swap_tests {
         assert!(super::builtin_swap_running(true).is_ok());
         assert!(super::builtin_swap_running(false).unwrap_err().contains("separate Protagonist Swap mod"));
     }
+
+    #[test]
+    fn builtin_tsv_zlib_matches_disk_files() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let expected = [
+            "catalog-wear.tsv",
+            "catalog-models.tsv",
+            "catalog-basemesh.tsv",
+            "catalog-tattoo-zones.tsv",
+            "catalog-tattoo-covers.tsv",
+            "catalog-owner-names.tsv",
+            "catalog-people.tsv",
+            "catalog-people-models.tsv",
+            "villain-wear-story-cast.tsv",
+            "villain-wear-furry.tsv",
+            "villain-wear-fur-palette.tsv",
+            "villain-wear-anims.tsv",
+            "villain-wear-unavailable.tsv",
+            "villain-wear-capture-unwearable.tsv",
+            "villain-wear-pack-owners.tsv",
+            "villain-wear-heights.tsv",
+        ];
+        for name in expected {
+            let disk = std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
+            let embedded = super::builtin_data(name).unwrap_or_else(|| panic!("missing builtin {name}"));
+            assert_eq!(embedded, disk, "builtin-tsv.zlib out of sync with data/{name}");
+        }
+        assert!(super::builtin_data("villain-wear-bare.tsv").is_some());
+    }
+
+    #[test]
+    fn natives_bin_zlib_matches_json() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let json = std::fs::read_to_string(dir.join("natives.1.0.2.1.json")).expect("read natives json");
+        let zbytes = std::fs::read(dir.join("natives.1.0.2.1.bin.zlib")).expect("read natives bin zlib");
+        let raw = cac_body_pure::iris_bc7::zlib_inflate_up_to(&zbytes, 4 << 20).expect("inflate natives");
+        assert!(raw.len() >= 4);
+        let cnt = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let mut pos = 4;
+        let mut bin_rows: Vec<(u64, u32, String)> = Vec::with_capacity(cnt);
+        let mut hashes = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            hashes.push(u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+            pos += 8;
+        }
+        let mut rvas = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            rvas.push(u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()));
+            pos += 4;
+        }
+        for i in 0..cnt {
+            let nl = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+            pos += 2;
+            let name = std::str::from_utf8(&raw[pos..pos + nl]).unwrap().to_owned();
+            pos += nl;
+            bin_rows.push((hashes[i], rvas[i], name));
+        }
+        assert_eq!(pos, raw.len());
+        let mut json_rows: Vec<(u64, u32, String)> = Vec::new();
+        let (mut ch, mut cn, mut cr) = (None, None, None);
+        for raw_line in json.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('{') {
+                (ch, cn, cr) = (None, None, None);
+            } else if let Some(r) = line.strip_prefix("\"hash\"") {
+                ch = r.split('"').nth(1).and_then(|s| s.strip_prefix("0x")).and_then(|s| u64::from_str_radix(s, 16).ok());
+            } else if let Some(r) = line.strip_prefix("\"name\"") {
+                cn = r.split('"').nth(1).map(str::to_owned);
+            } else if let Some(r) = line.strip_prefix("\"rva\"") {
+                cr = r.split('"').nth(1).and_then(|s| s.strip_prefix("0x")).and_then(|s| u32::from_str_radix(s, 16).ok());
+            } else if line.starts_with('}') {
+                if let (Some(h), Some(rva)) = (ch.take(), cr.take()) {
+                    json_rows.push((h, rva, cn.take().unwrap_or_default()));
+                }
+            }
+        }
+        json_rows.sort_unstable_by_key(|r| r.0);
+        assert_eq!(bin_rows, json_rows, "natives.1.0.2.1.bin.zlib out of sync with natives.1.0.2.1.json");
+    }
 }
 
 /// Dresses the played lead as a story character through Protagonist Swap's settings file (it re-reads the file while
@@ -131,27 +210,46 @@ pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String
     Ok(lead)
 }
 
+fn builtin_tsvs() -> &'static [(String, String)] {
+    static CACHE: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        const RAW_MAX: usize = 8 << 20;
+        static PACK: &[u8] = include_bytes!("../data/builtin-tsv.zlib");
+        let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate_up_to(PACK, RAW_MAX) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(16);
+        let mut pos = 0usize;
+        while pos + 2 <= raw.len() {
+            let nlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+            pos += 2;
+            if pos + nlen + 4 > raw.len() {
+                break;
+            }
+            let Ok(name) = std::str::from_utf8(&raw[pos..pos + nlen]) else {
+                break;
+            };
+            pos += nlen;
+            let blen = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+            pos += 4;
+            if pos + blen > raw.len() {
+                break;
+            }
+            let Ok(body) = std::str::from_utf8(&raw[pos..pos + blen]) else {
+                break;
+            };
+            pos += blen;
+            out.push((name.to_owned(), body.to_owned()));
+        }
+        out
+    })
+}
+
 pub(crate) fn builtin_data(name: &str) -> Option<&'static str> {
-    match name {
-        "catalog-wear.tsv" => Some(include_str!("../data/catalog-wear.tsv")),
-        "catalog-models.tsv" => Some(include_str!("../data/catalog-models.tsv")),
-        "catalog-basemesh.tsv" => Some(include_str!("../data/catalog-basemesh.tsv")),
-        "catalog-tattoo-zones.tsv" => Some(include_str!("../data/catalog-tattoo-zones.tsv")),
-        "catalog-tattoo-covers.tsv" => Some(include_str!("../data/catalog-tattoo-covers.tsv")),
-        "catalog-owner-names.tsv" => Some(include_str!("../data/catalog-owner-names.tsv")),
-        "catalog-people.tsv" => Some(include_str!("../data/catalog-people.tsv")),
-        "catalog-people-models.tsv" => Some(include_str!("../data/catalog-people-models.tsv")),
-        "villain-wear-story-cast.tsv" => Some(include_str!("../data/villain-wear-story-cast.tsv")),
-        "villain-wear-furry.tsv" => Some(include_str!("../data/villain-wear-furry.tsv")),
-        "villain-wear-fur-palette.tsv" => Some(include_str!("../data/villain-wear-fur-palette.tsv")),
-        "villain-wear-anims.tsv" => Some(include_str!("../data/villain-wear-anims.tsv")),
-        "villain-wear-unavailable.tsv" => Some(include_str!("../data/villain-wear-unavailable.tsv")),
-        "villain-wear-capture-unwearable.tsv" => Some(include_str!("../data/villain-wear-capture-unwearable.tsv")),
-        "villain-wear-bare.tsv" => Some(cac_core::bare::TEXT),
-        "villain-wear-pack-owners.tsv" => Some(include_str!("../data/villain-wear-pack-owners.tsv")),
-        "villain-wear-heights.tsv" => Some(include_str!("../data/villain-wear-heights.tsv")),
-        _ => None,
+    if name == "villain-wear-bare.tsv" {
+        return Some(cac_core::bare::TEXT);
     }
+    builtin_tsvs().iter().find(|(n, _)| n == name).map(|(_, b)| b.as_str())
 }
 
 /// Reads `name` from `data_dir`, then `mod_dir`, falling back to the embedded copy so
@@ -359,24 +457,20 @@ fn write_log_lines(lines: &[String]) {
     }
 }
 
-/// The height book (read the first time).
-pub(crate) fn heights() -> cac_core::height::HeightBook {
-    let Ok(mut g) = HEIGHTS.lock() else { return cac_core::height::HeightBook::new() };
-    if g.is_none() {
+/// Adds measures; writes the file (through a temporary file) when anything changed. Returns how many changed.
+#[cfg(feature = "testkit")]
+pub(crate) fn add_heights(measures: &[(u64, f32)]) -> usize {
+    if measures.is_empty() {
+        return 0;
+    }
+    let Ok(mut g) = HEIGHTS.lock() else { return 0 };
+    let b = g.get_or_insert_with(|| {
         let b = read_data_or_builtin(cac_core::height::FILE, 4 * 1024 * 1024)
             .map(|t| cac_core::height::HeightBook::parse(&t))
             .unwrap_or_default();
         log(&format!("{}: {} measured models ({} lines skipped)", cac_core::height::FILE, b.len(), b.skipped));
-        *g = Some(b);
-    }
-    g.clone().unwrap_or_default()
-}
-
-/// Adds measures; writes the file (through a temporary file) when anything changed. Returns how many changed.
-pub(crate) fn add_heights(measures: &[(u64, f32)]) -> usize {
-    let _ = heights();
-    let Ok(mut g) = HEIGHTS.lock() else { return 0 };
-    let Some(b) = g.as_mut() else { return 0 };
+        b
+    });
     let n = measures.iter().filter(|(m, f)| b.set(*m, *f)).count();
     if n > 0 {
         if let Some(path) = beside(cac_core::height::FILE) {
@@ -471,24 +565,6 @@ pub(crate) fn load_catalog() -> Catalog {
     }
     log(&format!("catalog: {} items in {} categories", all.len(), all.categories().len()));
     all
-}
-
-/// The saved looks (`cac-outfits.txt`). The file is left alone when it cannot be read; nothing here writes it.
-pub(crate) fn load_slots() -> SlotBook {
-    let Some(path) = beside_read("cac-outfits.txt").filter(|p| p.exists()) else { return SlotBook::new() };
-    match read_small(&path, MAX_SLOTS_BYTES) {
-        Ok(text) => match SlotBook::parse(&text) {
-            Ok(b) => {
-                log(&format!("cac-outfits.txt: {} saved looks", b.len()));
-                b
-            }
-            Err(e) => {
-                log(&format!("cac-outfits.txt: {e:?}; ignored, the file is not touched"));
-                SlotBook::new()
-            }
-        },
-        Err(_) => SlotBook::new(), // too big or unreadable: nothing is read, nothing is touched
-    }
 }
 
 #[cfg(test)]

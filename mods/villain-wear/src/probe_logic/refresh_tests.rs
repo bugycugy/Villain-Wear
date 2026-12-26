@@ -383,61 +383,6 @@ fn a_whole_outfit_settles_by_re_equipping_only_its_new_black_prone_piece() {
     assert_eq!((r.counts().0, r.calls.borrow().equips.len()), (1, 2), "never again: {:#?}", r.lines);
 }
 
-/// A Cat mask's female fur copy (Lucia), registered as live so the copy's id maps back to the mask.
-const HEAD_FUR: u32 = crate::add_items_logic::FUR_LAST - 0x11;
-
-#[test]
-fn a_mask_colour_change_puts_on_only_the_mask() {
-    let _g = lock();
-    let mut r = Run::settled(HAT, &[HEAD, TOP, SHOES], 60);
-    take_masks_recoloured();
-    let (posts, equips, _) = r.counts();
-    note_mask_recoloured(HEAD);
-    r.run(2_000);
-    assert_eq!(r.counts().0, posts, "no whole outfit: {:#?}", r.lines);
-    assert_eq!(r.equips_since(equips), vec![HEAD], "the mask alone, once: {:#?}", r.lines);
-    assert!(r.calls.borrow().unequips.is_empty());
-    // nothing changed since: nothing more goes on
-    r.run(2_000);
-    assert_eq!(r.equips_since(equips), vec![HEAD], "{:#?}", r.lines);
-}
-
-#[test]
-fn a_recoloured_mask_the_copy_does_not_wear_puts_nothing_on() {
-    let _g = lock();
-    let mut r = Run::settled(HAT, &[HEAD, TOP, SHOES], 60);
-    take_masks_recoloured();
-    let before = r.counts();
-    note_mask_recoloured(0x0bad_0009);
-    r.run(2_000);
-    assert_eq!(r.counts(), before, "{:#?}", r.lines);
-    assert_eq!(r.said("takeover_refresh_unchanged"), 1, "{:#?}", r.lines);
-}
-
-#[test]
-fn a_female_fur_mask_is_never_dressed_whole_for_its_colour() {
-    let _g = lock();
-    {
-        let mut live = crate::add_items_logic::LIVE_FUR.write().unwrap_or_else(|e| e.into_inner());
-        if !live.iter().any(|f| f.id == HEAD_FUR) {
-            live.push(crate::add_items_logic::LiveFur { item: HEAD, id: HEAD_FUR });
-        }
-    }
-    // Lucia wears the mask as its female fur copy from the first dress on
-    MAT_OVERRIDE_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
-    let calls = Rc::new(RefCell::new(Calls { wearing: vec![HEAD_FUR, TOP, SHOES], kids: vec![(HEAD, HEAD_FUR)], ..Calls::default() }));
-    let mut r = Run { t: Takeover::new(vec![HAT], 60, 5), calls, base: vec![HEAD, TOP, SHOES], lines: Vec::new(), ms: 0 };
-    r.run(4_000);
-    take_masks_recoloured();
-    let (posts, equips, _) = r.counts();
-    note_mask_recoloured(HEAD);
-    r.run(2_000);
-    assert_eq!(r.counts().0, posts, "no whole outfit: {:#?}", r.lines);
-    assert_eq!(r.equips_since(equips), vec![HEAD_FUR], "re-equips only the female mask copy in place: {:#?}", r.lines);
-    assert_eq!(r.said("takeover_material_skipped"), 0, "{:#?}", r.lines);
-    crate::add_items_logic::LIVE_FUR.write().unwrap_or_else(|e| e.into_inner()).retain(|f| f.id != HEAD_FUR);
-}
-
 const HAIR: u32 = 0x4007;
 const HAIR_2: u32 = 0x5007;
 

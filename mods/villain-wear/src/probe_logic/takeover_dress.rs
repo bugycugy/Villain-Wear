@@ -86,10 +86,10 @@ impl Takeover {
         if !self.coll_dressed {
             return Err("first_dress".into());
         }
-        // a Refresh, a settle re-apply or a recolour changes no piece of the look: only the pieces whose dressed pair
-        // changed (or the renewed or recoloured ones) go on, whatever the shown item is, so the item's own whole-outfit
+        // a Refresh or settle re-apply changes no piece of the look: only the pieces whose dressed pair
+        // changed (or the renewed ones) go on, whatever the shown item is, so the item's own whole-outfit
         // reasons do not apply
-        let refresh = matches!(how, Post::Refresh | Post::Renew | Post::Material);
+        let refresh = matches!(how, Post::Refresh | Post::Renew);
         if !refresh {
             self.change_mode(item, look)?;
         }
@@ -108,12 +108,6 @@ impl Takeover {
         let mut force: Vec<u32> = match (how, item) {
             (Post::Again, Some(i)) => vec![i],
             (Post::Renew, _) => self.renew.clone(),
-            // the recoloured mask as the copy wears it: the item, or our child of it (Lucia's female fur copy)
-            (Post::Material, _) => next
-                .iter()
-                .map(|p| p.0)
-                .filter(|&i| self.recoloured.contains(&i) || crate::add_items_logic::parent_of_added_child(i).is_some_and(|p| self.recoloured.contains(&p)))
-                .collect(),
             _ => Vec::new(),
         };
         // Back to the base (`item == None`): a base piece a previewed piece pushed out of another slot (DirectEquipItem
@@ -137,10 +131,8 @@ impl Takeover {
             return Err("addon_diff".into());
         }
         // a female fur item put on alone is drawn but missing from the worn list, so the readback reverted the Wear
-        // (run 12-19 13:00: fffb400c added single, takeover_fur_unshown): fur goes on with the whole outfit,
-        // except Post::Material where the mask is already worn and only re-equipped in place to refresh map-19 colours
-        // (no whole-outfit flash, and redress skips the worn-list revert check).
-        if how != Post::Material && plan.add.iter().any(|(i, _)| crate::add_items_logic::is_fur_child(*i)) {
+        // (run 12-19 13:00: fffb400c added single, takeover_fur_unshown): fur goes on with the whole outfit.
+        if plan.add.iter().any(|(i, _)| crate::add_items_logic::is_fur_child(*i)) {
             return Err("fur_item".into());
         }
         Ok((plan, next))
@@ -161,20 +153,6 @@ impl Takeover {
                 fur.is_some_and(|f| f.binary_search(&card).is_ok()) || cac_core::fur::BLACK_PRONE.binary_search(&card).is_ok()
             })
             .collect()
-    }
-
-    /// Masks recoloured since the last look and no dress under way: they go on again (`Post::Material`), alone.
-    fn material_now(&mut self, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<Post> {
-        if self.coll_job.is_some() {
-            return None;
-        }
-        let masks = take_masks_recoloured();
-        if masks.is_empty() {
-            return None;
-        }
-        log("takeover_material", &[("items", item_list(&masks))]);
-        self.recoloured = masks;
-        Some(Post::Material)
     }
 
     /// A Refresh settled for the look shown (`item`): dressed again as `Post::Refresh`. One for another look is dropped
@@ -365,7 +343,7 @@ impl Takeover {
         // the look the copy already wears, asked again (`bump_takeover_pick` re-picks a kept piece after a colour child
         // was made): a Refresh, only changed pairs go on, never the whole outfit its item would otherwise ask for
         let how = if how == Post::Change && self.coll_applied.as_ref().is_some_and(|(l, v)| *l == look && *v == vars) { Post::Refresh } else { how };
-        let refresh = matches!(how, Post::Refresh | Post::Renew | Post::Material);
+        let refresh = matches!(how, Post::Refresh | Post::Renew);
         let single = match self.dress_mode(how, item, &look, &vars, s, dress) {
             Ok((plan, _)) if refresh && plan.add.is_empty() && plan.remove.is_empty() => {
                 // nothing the copy wears changed: nothing is applied (owner 12-20)
@@ -379,7 +357,7 @@ impl Takeover {
                         ("seq", seq.to_string()),
                         ("item", item.map_or("-".into(), |i| format!("{i:08x}"))),
                         ("dress_mode", "single".into()),
-                        ("reason", match how { Post::Again => "reequip", Post::Refresh => "refresh", Post::Renew => "renew", Post::Material => "material", _ => "change" }.into()),
+                        ("reason", match how { Post::Again => "reequip", Post::Refresh => "refresh", Post::Renew => "renew", _ => "change" }.into()),
                         ("add", if plan.add.is_empty() { "-".into() } else { plan.add.iter().map(|(i, v)| format!("{i:08x}:{v:08x}")).collect::<Vec<_>>().join(",") }),
                         ("remove", if plan.remove.is_empty() { "-".into() } else { item_list(&plan.remove) }),
                         ("swap", if plan.swap.is_empty() { "-".into() } else { item_list(&plan.swap) }),
@@ -393,19 +371,13 @@ impl Takeover {
                 log("takeover_renew_skipped", &[("seq", seq.to_string()), ("reason", clean(&why)), ("items", item_list(&self.renew))]);
                 return;
             }
-            // a mask colour is never worth the whole outfit (the bare body shows in between): when the mask cannot go on
-            // alone (a female fur copy, `fur_item`; single dressing off) the copy keeps it as it is
-            Err(why) if how == Post::Material => {
-                log("takeover_material_skipped", &[("seq", seq.to_string()), ("reason", clean(&why)), ("items", item_list(&self.recoloured))]);
-                return;
-            }
             Err(why) => {
                 log("takeover_dress_mode", &[("seq", seq.to_string()), ("item", item.map_or("-".into(), |i| format!("{i:08x}"))), ("dress_mode", "collection".into()), ("reason", clean(&why)), ("pieces", look.len().to_string())]);
                 dress.post_vars(seq, s.ped, &look, &vars);
                 None
             }
         };
-        let redress = matches!(how, Post::Renew | Post::Material);
+        let redress = how == Post::Renew;
         self.coll_job = Some(CollJob { seq, item, look, vars, since: now, single, redress });
     }
 
@@ -833,9 +805,6 @@ impl Takeover {
                     log("takeover_parlor", &[("on", parlor_on().to_string()), ("addon_tab", addon_tab_on().to_string()), ("updo", capture_updo_on().to_string()), ("shirtless", capture_shirtless_on().to_string()), ("mat_dirty", mat_dirty.to_string()), ("item", format!("{item:08x}"))]);
                     return self.coll_post(now, Some(item), if mat_dirty { Post::Whole("repost") } else if shirtless_flip { Post::Whole("shirtless") } else { Post::Change }, s, dress, log);
                 }
-                if let Some(how) = self.material_now(log) {
-                    return self.coll_post(now, Some(item), how, s, dress, log);
-                }
                 // a whole outfit settled: its new fur or black-prone pieces again, each alone (the base look's too: its
                 // pieces stay on under the pick, and only those still in the look shown are put on)
                 if self.coll_job.is_none() && self.recolour.is_some_and(|(due, i, no)| ((i == Some(item) && no == self.preview_no) || i.is_none()) && now >= due) {
@@ -994,8 +963,6 @@ impl Takeover {
                 let vars = self.post_vars_for(&prepared.look, None);
                 if self.coll_applied.as_ref().is_none_or(|(l, v)| *l != prepared.look || *v != vars) {
                     self.coll_post_prepared(now, None, Post::Change, prepared, s, dress, log);
-                } else if let Some(how) = self.material_now(log) {
-                    self.coll_post_prepared(now, None, how, prepared, s, dress, log);
                 } else if self.coll_job.is_none() && matches!(self.whole_next, Some("reset" | "saved_look")) {
                     // a Reset or a saved look that left the base as it is dresses nothing: its whole dress is not kept
                     // for the next change (run 12-20: a later single remove went whole)
