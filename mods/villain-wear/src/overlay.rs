@@ -1738,20 +1738,20 @@ fn target_ops(app: &mut App) {
         log(&format!("target: {a:?} asked"));
         match a {
             TargetAsk::Select(Choice::Me) => {
-                crate::probe_logic::clear_takeover_pick();
+                crate::probe_logic::cancel_takeover_keeps();
                 crate::target::ask(Kind::Me);
             }
             TargetAsk::Select(Choice::Nearest) => {
-                crate::probe_logic::clear_takeover_pick();
+                crate::probe_logic::cancel_takeover_keeps();
                 crate::target::ask(Kind::Nearest);
             }
             TargetAsk::Select(Choice::Create) => {} // only through its confirm (CreateNpc)
             TargetAsk::CreateNpc { key } => {
-                crate::probe_logic::clear_takeover_pick();
+                crate::probe_logic::cancel_takeover_keeps();
                 crate::target::ask(Kind::Create(key));
             }
             TargetAsk::SwapLead => {
-                crate::probe_logic::clear_takeover_pick();
+                crate::probe_logic::cancel_takeover_keeps();
                 crate::target::ask_swap_lead();
             }
             TargetAsk::KeepNpc => crate::target::ask_keep(),
@@ -1777,7 +1777,7 @@ fn target_ops(app: &mut App) {
                     }
                 }
                 // the last pick belonged to the look just dropped: a later bump (the Eyes tab) must not show it again
-                crate::probe_logic::clear_takeover_pick();
+                crate::probe_logic::cancel_takeover_keeps();
                 // the appearance look is the played lead's: only theirs is restored from here
                 if !partner {
                     crate::appearance::request_restore();

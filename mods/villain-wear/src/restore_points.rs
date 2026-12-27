@@ -2,9 +2,10 @@
 //! the hold timer are `cac_core::restore_points` (host-tested); this is the live side, shared by the Linux and Windows
 //! builds. A restore point is taken just before a look is put on (`saved_looks::queue_apply_when_ready`) and before the
 //! appearance swap changes it, from what the player wears now (`player_wear::published_pairs`, the same capture as the
-//! quick outfit). Keys (villain-wear-render.txt, `cac_core::hotkey_cfg`): `restore_key` (End) puts back the newest
-//! automatic point, Shift + it the newest hold-save, Ctrl + it the pinned first look; `hold_save_key` (Insert) held about a second saves the look to a
-//! hold-save slot. Books live in villain-wear-restore-<lead>.txt, new files that no other save touches.
+//! quick outfit). Keys (villain-wear-render.txt, `cac_core::hotkey_cfg`): active only while the studio is open;
+//! `restore_key` (End) puts back the newest automatic point, Shift + it the newest hold-save, Ctrl + it the pinned
+//! first look; `hold_save_key` (Insert) held about a second saves the look to a hold-save slot. Books live in
+//! villain-wear-restore-<lead>.txt, new files that no other save touches.
 //!
 //! THIRD-PARTY: the idea (keep the last good look, put it back on demand) is Kerosene's failsafe restore, v0.14.0-alpha
 //! (MIT, Copyright 2026 ACDevkit and the Kerosene contributors). See NOTICE.md.
@@ -104,7 +105,18 @@ pub fn hold_save(lead: Gender) -> Result<String, String> {
     Ok(name)
 }
 
-/// Script thread, every tick: reads the keys and acts on them.
+fn step_keys(s: &mut State, now: u64, studio_open: bool, restore_down: bool, hold_down: bool) -> (bool, bool) {
+    if !studio_open {
+        s.restore_down = restore_down;
+        s.hold.step(now, false);
+        return (false, false);
+    }
+    let edge = restore_down && !s.restore_down;
+    s.restore_down = restore_down;
+    (edge, s.hold.step(now, hold_down))
+}
+
+/// Script thread, every tick: reads the keys and acts on them (only while the studio is open).
 pub fn tick() {
     let now = crate::preview_copy::now_ms();
     let keys = crate::key_binds::hotkeys();
@@ -112,12 +124,11 @@ pub fn tick() {
     if cac_core::hotkey_cfg::capturing() {
         return;
     }
+    let open = hooks::studio_open();
     let (restore_down, hold_down) = (hooks::real_key_down(keys.restore_key), hooks::real_key_down(keys.hold_save_key));
     let (restore_edge, hold_fire) = {
         let Ok(mut s) = STATE.lock() else { return };
-        let edge = restore_down && !s.restore_down;
-        s.restore_down = restore_down;
-        (edge, s.hold.step(now, hold_down))
+        step_keys(&mut s, now, open, restore_down, hold_down)
     };
     if !restore_edge && !hold_fire {
         return;
@@ -138,5 +149,34 @@ pub fn tick() {
             Ok(n) => crate::log(&format!("restore_points: hold-save {n}")),
             Err(e) => crate::log(&format!("restore_points: hold-save refused ({e})")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State { books: [None, None], hold: HoldTimer::new(), restore_down: false }
+    }
+
+    #[test]
+    fn restore_and_hold_save_only_fire_while_studio_is_open() {
+        let mut s = state();
+        // Closed studio: End press and prolonged Insert hold both do nothing.
+        assert_eq!(step_keys(&mut s, 0, false, true, true), (false, false));
+        assert_eq!(step_keys(&mut s, 2_000, false, true, true), (false, false));
+        // Opening studio while End is already held does not fire a spurious restore edge.
+        assert_eq!(step_keys(&mut s, 2_100, true, true, false), (false, false));
+        // Release then press End while studio is open fires once.
+        assert_eq!(step_keys(&mut s, 2_200, true, false, false), (false, false));
+        assert_eq!(step_keys(&mut s, 2_300, true, true, false), (true, false));
+        assert_eq!(step_keys(&mut s, 2_400, true, true, false), (false, false));
+        // Closing studio mid-hold resets the Insert hold timer; a full hold while open fires.
+        assert_eq!(step_keys(&mut s, 3_000, true, false, true), (false, false));
+        assert_eq!(step_keys(&mut s, 3_500, false, false, true), (false, false));
+        assert_eq!(step_keys(&mut s, 3_600, true, false, true), (false, false));
+        assert_eq!(step_keys(&mut s, 4_200, true, false, true), (false, false));
+        assert_eq!(step_keys(&mut s, 4_700, true, false, true), (false, true));
     }
 }

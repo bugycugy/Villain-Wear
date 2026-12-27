@@ -322,6 +322,10 @@ pub struct Takeover {
     /// each key's base look, Reset start, Undo / Redo history and kept-outfit variants.
     look_key: u64,
     target_key: u64,
+    /// Character identity of the active preview session (`(look_key, 0, 0)` for a keyed lead, `(0, ped, ent)`
+    /// otherwise). Switching to another character drops any waiting pick/keep from the previous one, while recreating
+    /// the same character's stand-in (or switching to its parlor copy) keeps it.
+    session_of: Option<(u64, usize, u32)>,
     book: Vec<(u64, LookState)>,
     /// The wear style of the current pick (findings/CS-wear-styles.md): (item, variant) from the menu's style row; None
     /// = the item's own (a kept style, the player's, else the default).

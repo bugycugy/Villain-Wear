@@ -2,7 +2,7 @@ use super::*;
 
 impl Takeover {
     pub fn new(items: Vec<u32>, cycle_s: u32, resident_s: u32) -> Takeover {
-        Takeover { items, idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_seq: 0, baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_wait: None, pending_fn: crate::pswap::wears::dress_pending, installed_fn: || crate::pswap::INSTALLED.load(std::sync::atomic::Ordering::Acquire), start: Vec::new(), rebase_start: None, coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), newest_on: Vec::new(), checked_new: Vec::new(), hair_seen: Vec::new(), hair_waits: 0, miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, recolour: None, renew: Vec::new(), refresh_wanted: false, refresh_due: None, last_grillz_rev: crate::grillz_logic::tint_revision(), last_grillz_reapply_ms: 0, misses: Vec::new(), dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, book: Vec::new(), pick_style: None, hat_hair: None, headwear_hair: None, prefetched: None, parlor_shown: false, addon_tab_shown: false, mask_hide_tab_shown: false, capture_updo_shown: false, capture_shirtless_shown: false, parlor: None, parlor_target: false, parlor_refused: None, place: None }
+        Takeover { items, idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_seq: 0, baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_wait: None, pending_fn: crate::pswap::wears::dress_pending, installed_fn: || crate::pswap::INSTALLED.load(std::sync::atomic::Ordering::Acquire), start: Vec::new(), rebase_start: None, coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), newest_on: Vec::new(), checked_new: Vec::new(), hair_seen: Vec::new(), hair_waits: 0, miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, recolour: None, renew: Vec::new(), refresh_wanted: false, refresh_due: None, last_grillz_rev: crate::grillz_logic::tint_revision(), last_grillz_reapply_ms: 0, misses: Vec::new(), dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, session_of: None, book: Vec::new(), pick_style: None, hat_hair: None, headwear_hair: None, prefetched: None, parlor_shown: false, addon_tab_shown: false, mask_hide_tab_shown: false, capture_updo_shown: false, capture_shirtless_shown: false, parlor: None, parlor_target: false, parlor_refused: None, place: None }
     }
 
     /// The character the next stand-in edits (the look book's key; 0 = no book: start from what it wears). A stand-in
@@ -83,6 +83,32 @@ impl Takeover {
         if !self.book.is_empty() {
             self.book.clear();
         }
+        self.drop_character_pick();
+        self.session_of = None;
+    }
+
+    pub(super) fn session_identity(&self, who: (usize, u32)) -> (u64, usize, u32) {
+        if self.look_key != 0 { (self.look_key, 0, 0) } else { (0, who.0, who.1) }
+    }
+
+    pub(super) fn drop_character_pick(&mut self) {
+        self.pinned = None;
+        self.pending_keep = None;
+        self.pick_style = None;
+        self.preview_off = None;
+        self.phase = TPhase::Idle;
+        self.not_ready = 0;
+    }
+
+    /// Drops waiting picks and keeps when switching to another character, before adopting any new pick for them.
+    /// Recreating the same keyed character (or switching to its parlor copy) preserves the waiting pick.
+    pub fn bind_session(&mut self, stand: Option<&StandIn>) {
+        let Some(stand) = stand else { return };
+        let id = self.session_identity((stand.ped, stand.ent));
+        if self.session_of.is_some_and(|prev| prev != id) {
+            self.drop_character_pick();
+        }
+        self.session_of = Some(id);
     }
 
     /// The catalog's category lookup for slot replacement, tattoo stripping and Keep.
@@ -415,23 +441,17 @@ impl Takeover {
                 self.rebase_start = None;
                 self.target = None;
                 self.target_key = 0;
+                self.session_of = None;
                 self.worn_by_us = None;
-                self.preview_off = None;
                 self.coll_applied = None;
                 self.coll_dressed = false;
                 self.coll_pairs = None;
-                self.phase = TPhase::Idle;
-                self.rebase_wait = Some(None);
-                // an outfit card is the character's own look N: after a character change the same id is the new
-                // character's look N (owner 12-16: Outfit 1 kept on Lucia came back on each Random character as
-                // their 5-piece look 1, no body, an invisible preview)
-                if self.pinned.is_some_and(cac_core::outfits::is_outfit) {
-                    log("takeover_outfit_pick_dropped", &[("item", format!("{:08x}", self.pinned.unwrap_or(0)))]);
-                    self.pinned = None;
-                    self.pending_keep = None;
-                    self.pick_style = None;
+                if let Some(item) = self.pinned.filter(|i| cac_core::outfits::is_outfit(*i)) {
+                    log("takeover_outfit_pick_dropped", &[("item", format!("{item:08x}"))]);
                     self.idx = self.items.len();
                 }
+                self.drop_character_pick();
+                self.rebase_wait = Some(None);
                 log("takeover_rebase_asked", &[("key", format!("0x{:x}", self.look_key))]);
             }
             return;

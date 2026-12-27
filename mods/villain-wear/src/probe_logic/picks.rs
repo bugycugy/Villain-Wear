@@ -355,6 +355,15 @@ pub fn clear_takeover_pick() {
     TAKEOVER_PICK.store(cleared_pick(TAKEOVER_PICK.load(Relaxed)), SeqCst);
 }
 
+/// Clears the pick and drops any queued Keep / Combine commands so a click right before a character switch or restore
+/// cannot apply to the next character.
+pub fn cancel_takeover_keeps() {
+    clear_takeover_pick();
+    if let Ok(mut q) = TAKEOVER_CMDS.lock() {
+        q.retain(|c| !matches!(c, TakeoverCmd::Keep(_) | TakeoverCmd::Combine(_)));
+    }
+}
+
 /// Re-triggers the current preview or base look (e.g. after a colourway book change or `add_items` colourway creation).
 pub fn bump_takeover_pick() {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};

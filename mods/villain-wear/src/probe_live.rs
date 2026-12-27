@@ -963,6 +963,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         MENU_WAS_OPEN.store(false, Relaxed);
     }
     t.set_look_key(crate::preview_copy::LOOK_KEY.load(Acquire));
+    t.bind_session(stand_in.as_ref());
     crate::probe_logic::set_copy_slots(copy_slots.unwrap_or_else(crate::player_wear::copy_worn_slots));
     // Load wear style BEFORE pick (matching `set_takeover_pick_styled` writing style then pick).
     let style = TAKEOVER_STYLE.load(std::sync::atomic::Ordering::SeqCst);

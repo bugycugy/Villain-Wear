@@ -485,3 +485,76 @@ fn picking_a_piece_learned_as_undrawn_tries_it_again() {
     r.t.adopt_styled(Some((77, SHIRT)), 0);
     assert!(!undrawn_items().contains(&SHIRT));
 }
+
+#[test]
+fn changing_characters_drops_pinned_pick_and_pending_keep_while_recreating_same_character_keeps_pick() {
+    let _g = lock();
+    const LUCIA: u64 = crate::target_logic::LUCIA_MODEL;
+    const JASON: u64 = crate::target_logic::JASON_MODEL;
+    const PICK: u32 = 0x2005;
+    const PICK_VAR: u32 = 0x7777;
+    const JASON_PICK: u32 = 0x2006;
+
+    let calls = Rc::new(RefCell::new(Calls { wearing: vec![HEAD, TOP, SHOES], ..Calls::default() }));
+    let mut t = Takeover::new(vec![HAT], 60, 5);
+    let (mut link, mut game) = (Link(calls.clone()), G(calls.clone()));
+    let mut fit = |_: u8, _: u32| -> FitAnswer { Ok(Some(true)) };
+    let mut noop = |_: &str, _: &[(&str, String)]| {};
+
+    // Step 1: Lucia's first stand-in.
+    t.set_look_key(LUCIA);
+    let lucia_1 = StandIn { ped: 0x1000, ent: 1, mtype: 1, worn: Some(vec![HEAD, TOP, SHOES]), base: Some(vec![HEAD, TOP, SHOES]) };
+    t.step(0, 0x2000, Some(&lucia_1), &mut fit, &mut game, &mut link, &mut noop);
+
+    // Pick + style + pending keep on Lucia.
+    t.adopt_styled(Some((1, PICK)), (u64::from(PICK) << 32) | u64::from(PICK_VAR));
+    t.command(TakeoverCmd::Keep(PICK), Some(&[HEAD, TOP, SHOES]), &mut noop);
+    assert_eq!(t.pinned, Some(PICK));
+    assert_eq!(t.pending_keep, Some((PICK, false)));
+    assert_eq!(t.pick_style(), Some((PICK, PICK_VAR)));
+
+    // Step 2: Same character recreated (new ped/ent, same look_key, e.g. stand-in respawn or parlor copy): pinned stays.
+    t.step(100, 0x2000, None, &mut fit, &mut game, &mut link, &mut noop);
+    let lucia_2 = StandIn { ped: 0x1000, ent: 2, mtype: 1, worn: Some(vec![HEAD, TOP, SHOES]), base: Some(vec![HEAD, TOP, SHOES]) };
+    t.step(200, 0x2000, Some(&lucia_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, Some(PICK), "recreating the same character keeps its waiting pick");
+    assert_eq!(t.pick_style(), Some((PICK, PICK_VAR)));
+
+    // Step 3: Switch to Jason (different look_key, even across a None tick): pinned, pending_keep, and pick_style drop.
+    t.command(TakeoverCmd::Keep(PICK), Some(&[HEAD, TOP, SHOES]), &mut noop);
+    assert!(t.pending_keep.is_some());
+    t.step(300, 0x2000, None, &mut fit, &mut game, &mut link, &mut noop);
+    t.set_look_key(JASON);
+    let jason = StandIn { ped: 0x3000, ent: 3, mtype: 0, worn: Some(vec![HEAD, TOP]), base: Some(vec![HEAD, TOP]) };
+    t.step(400, 0x2000, Some(&jason), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, None, "switching characters must drop the previous character's pinned pick");
+    assert_eq!(t.pending_keep, None);
+    assert_eq!(t.pick_style(), None);
+    assert!(!calls.borrow().equips.contains(&PICK), "Lucia's clicked piece must never equip on Jason");
+
+    // Step 4: bind_session before adopt_styled clears the old pick while keeping a fresh pick for the new character.
+    t.adopt_styled(Some((2, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    t.set_look_key(LUCIA);
+    t.bind_session(Some(&lucia_2));
+    assert_eq!(t.pinned, None, "bind_session drops Jason's pick on switch back to Lucia");
+    t.adopt_styled(Some((3, JASON_PICK)), 0);
+    t.step(500, 0x2000, Some(&lucia_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, Some(JASON_PICK), "fresh pick adopted after bind_session survives step");
+
+    // Step 5: Switching between two unkeyed NPC stand-ins (look_key = 0) drops pinned.
+    t.set_look_key(0);
+    let npc_1 = StandIn { ped: 0x4000, ent: 10, mtype: 0, worn: Some(vec![HEAD]), base: Some(vec![HEAD]) };
+    t.step(600, 0x2000, Some(&npc_1), &mut fit, &mut game, &mut link, &mut noop);
+    t.adopt_styled(Some((4, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    let npc_2 = StandIn { ped: 0x4000, ent: 11, mtype: 0, worn: Some(vec![HEAD]), base: Some(vec![HEAD]) };
+    t.step(700, 0x2000, Some(&npc_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, None, "switching to another unkeyed NPC drops pinned");
+
+    // Step 6: Rebase drops a non-outfit pinned pick too.
+    t.adopt_styled(Some((5, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    t.command(TakeoverCmd::Rebase, None, &mut noop);
+    assert_eq!(t.pinned, None, "Rebase drops any waiting pick");
+}
