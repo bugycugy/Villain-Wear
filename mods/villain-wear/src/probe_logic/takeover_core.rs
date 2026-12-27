@@ -620,11 +620,25 @@ impl Takeover {
                     let vars: Vec<(u32, u32)> = self.base_vars.iter().copied().filter(|&(i, _)| !matches_item(i)).collect();
                     let mut displaced = self.displaced.clone();
                     displaced.retain(|d| !matches_item(d.0));
-                    let removed_cover = self.known_cat(item).as_deref().is_some_and(|k| {
+                    let removed_cat = self.known_cat(item);
+                    let removed_cover = removed_cat.as_deref().is_some_and(|k| {
                         LOWER_COVER.contains(&k) || UPPER_COVER.contains(&k) || ONE_PIECE.contains(&k)
                     }) || matches!(item, PARLOR_BRIEF_F | PARLOR_BRIEF_M | PARLOR_BRA);
                     if removed_cover && !addon_tab_on() && !cac_core::addon::is_loaded() {
                         cover_bare_pieces(&mut b, edited_body(), &mut |i| self.known_cat(i));
+                    }
+                    let removed_mask = cac_core::styles::HAIR_HIDING_ITEMS.contains(&crate::add_items_logic::fur_card_of(item));
+                    let removed_brow = !is_non_brow_gel(item) && matches!(removed_cat.as_deref(), Some("Brows" | "Eyebrows"));
+                    let removed_lash = matches!(removed_cat.as_deref(), Some("Lashes"));
+                    if removed_brow || removed_mask {
+                        if let Some(brow) = missing_lead_brows(&b, &|x| matches!(self.known_cat(x).as_deref(), Some("Brows" | "Eyebrows"))) {
+                            b.push(brow);
+                        }
+                    }
+                    if removed_lash || removed_mask {
+                        if let Some(lash) = missing_lead_lashes(&b, &|x| matches!(self.known_cat(x).as_deref(), Some("Lashes"))) {
+                            b.push(lash);
+                        }
                     }
                     self.push_base_with_displaced(b, vars, displaced);
                     self.pinned = None;

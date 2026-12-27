@@ -897,6 +897,7 @@ fn live_hair_tick() {
         }
         return;
     }
+    let lock_wear = crate::dress_gate::sync_keep_wear_look();
     let headwear = |i: u32| crate::catalog_category(i).is_some_and(|c| pl::is_headwear_cat(&c));
     let (over, ..) = cac_core::styles::headwear_hair(&worn, &mut |i| crate::catalog_category(i), &crate::headwear_hair_var);
     let covered = over != cac_core::styles::HeadwearKind::None;
@@ -905,8 +906,13 @@ fn live_hair_tick() {
             let Some(words) = live_slot_words(pick.0) else { return };
             let read = || capture_appearance(me).ok()?.into_iter().find(|p| p.0 == pick.0).map(|p| p.1);
             if let Some(var) = watch.restyled(words, read) {
-                save_hairstyle_for(model, Some((pick.0, var)));
-                title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
+                if !lock_wear {
+                    save_hairstyle_for(model, Some((pick.0, var)));
+                    let _ = crate::dress_gate::update_item_var(lead_index(model), pick.0, var);
+                    title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
+                } else {
+                    put_hair_on(model, &worn, pick, "hairstyle_keep_wear_look");
+                }
             }
             if watch.left_tucked(covered) {
                 put_hair_on(model, &worn, pick, "hairstyle_after_headwear");
@@ -914,13 +920,18 @@ fn live_hair_tick() {
         }
         wl::HairSeen::Same => {}
         wl::HairSeen::TitleDressed => put_hair_on(model, &worn, pick, "hairstyle_after_title_dress"),
+        wl::HairSeen::Haircut if lock_wear => {
+            put_hair_on(model, &worn, pick, "hairstyle_keep_wear_look");
+        }
         wl::HairSeen::Haircut => {
-            // the save keeps a lead's own haircut; a character's is kept here
+            // the save keeps a lead's own haircut; a character's is kept here. Also release the old Wear hairstyle
+            // from dress_gate so further salon haircuts (including back to stock) are never overridden.
             let cut = hair.filter(|_| key != model).map(|h| {
                 let var = capture_appearance(me).ok().and_then(|p| p.into_iter().find(|p| p.0 == h)).map_or(0, |p| p.1);
                 (h, if var == 0 || cac_core::styles::is_headwear_hair_var(var) { pl::DEFAULT_PACK } else { var })
             });
             save_hairstyle_for(model, cut);
+            let _ = crate::dress_gate::release(lead_index(model), &[pick.0]);
             if let Some(cut) = cut {
                 watch.picked(key, cut.0, None, None);
             }
@@ -1107,9 +1118,14 @@ fn kept_look_tick() {
     if look.pieces.len() != prev_len {
         save_kept(key, Some(look.clone()), "gender_hygiene");
     }
-    let story = match story_outfit(male) {
-        0 => false,
-        s => s != look.story,
+    let lock_wear = crate::dress_gate::sync_keep_wear_look();
+    let story = if lock_wear {
+        false
+    } else {
+        match story_outfit(male) {
+            0 => false,
+            s => s != look.story,
+        }
     };
     let Ok(mut watch) = KEPT_WATCH.lock() else { return };
     let watch = watch.get_or_insert_with(Default::default);
@@ -1145,6 +1161,19 @@ fn kept_look_tick() {
     // Never absorb pieces from a cross-lead contaminated live ped into `villain-wear-worn.txt`.
     let who = if male { wl::CHAR_JASON } else { wl::CHAR_LUCIA };
     if key == model && crate::story_body_logic::anothers_body(who, &worn, &|_| false) {
+        return;
+    }
+    if lock_wear {
+        // "Keep Wear look" is active: never let store/trunk/wardrobe/salon/mission changes overwrite the kept Wear
+        // look; put the Wear look back if anything drifted (bounded by `KEPT_DRESSES_MAX`).
+        let (want, _) = kept_over(&worn, &look.pieces, false);
+        let has: Vec<u32> = worn.iter().map(|&i| plain_item(i)).collect();
+        let aligned = want.iter().all(|&i| has.contains(&plain_item(i))) && has.iter().all(|i| want.iter().any(|&l| plain_item(l) == *i));
+        if aligned {
+            KEPT_DRESSES.store(0, Relaxed);
+        } else if KEPT_DRESSES.load(Relaxed) < KEPT_DRESSES_MAX && put_kept_on(&worn, &look.pieces, false, "keep_wear_look") {
+            KEPT_DRESSES.fetch_add(1, Relaxed);
+        }
         return;
     }
     let seen: Vec<kl::Seen> = slots
@@ -1188,6 +1217,7 @@ fn title_dyed_hair(male: bool) {
 fn kept_over(worn: &[u32], kept: &[(u32, u32)], story: bool) -> (Vec<u32>, Vec<(u32, u32)>) {
     let cats: Vec<String> = kept
         .iter()
+        .filter(|&&(i, _)| !crate::probe_logic::is_non_brow_gel(plain_item(i)))
         .filter_map(|&(i, _)| match crate::catalog_category(i) {
             // only eyelashes are kept without a catalog row; right after a start their slot is not known yet
             None if !in_catalog(i) => Some("Lashes".to_string()),

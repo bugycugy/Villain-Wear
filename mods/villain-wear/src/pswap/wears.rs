@@ -1681,11 +1681,15 @@ fn dress_gate(regs: &mut Regs) {
     }
     // a whole outfit of the title's own (ours are wardrobe-made and left above): a repair waiting from before is out of date
     let seen = GATE_DRESSES.fetch_add(1, Relaxed) + 1;
-    // If the title switched this lead into a different story/mission outfit, leave the mission outfit alone.
-    if let Ok(set) = GATE_SET[lead].try_lock() {
-        if let Some((_, set_story)) = set.as_ref() {
-            if !crate::dress_gate_logic::story_allows(*set_story, story_now(lead)) {
-                return;
+    // If the title switched this lead into a different story/mission outfit, leave the mission outfit alone
+    // unless the user enabled "Keep Wear look".
+    let lock_wear = crate::dress_gate::keep_wear_look();
+    if !lock_wear {
+        if let Ok(set) = GATE_SET[lead].try_lock() {
+            if let Some((_, set_story)) = set.as_ref() {
+                if !crate::dress_gate_logic::story_allows(*set_story, story_now(lead)) {
+                    return;
+                }
             }
         }
     }
@@ -1693,7 +1697,7 @@ fn dress_gate(regs: &mut Regs) {
     let key = (
         u32::from_le_bytes([look[0], look[1], look[2], look[3]]),
         u32::from_le_bytes([look[4], look[5], look[6], look[7]]),
-        lead as u32,
+        (lead as u32) | (u32::from(lock_wear) << 8),
         generation,
         worn_hash,
     );
@@ -1825,17 +1829,29 @@ pub(crate) fn gate_make_pending() {
         }
         Err(_) => return,
     };
-    // the person: the title's bodies, heads, skin and hair, and the leads' own body pieces (never default unknown items to Person)
+    // Classify each piece: core anatomy (`Person`), salon/barber/mirror/makeup/nails/tattoos (`Grooming`),
+    // or clothes/accessories (`Clothing`). Never default unknown items to Person.
     let piece = |item: u32, pack: u32| -> gl::Piece {
         let cat = cat_of(base, item);
         let kind = cat.unwrap_or(item);
-        let person = cat.is_some_and(|c| crate::appearance_logic::is_person(c) || crate::appearance_logic::is_hair(c))
-            || LUCIA_BODY.contains(&item)
+        let anatomy = LUCIA_BODY.contains(&item)
             || crate::appearance_logic::JASON_BODY.contains(&item)
             || crate::body_split::is_body(item)
-            || crate::story_body_logic::is_anatomy(item);
-        gl::Piece { item, pack, kind, role: if person { gl::Role::Person } else { gl::Role::Clothing } }
+            || crate::story_body_logic::is_anatomy(item)
+            || cat.is_some_and(|c| crate::appearance_logic::is_person(c) && !crate::appearance_logic::is_grooming(c));
+        let grooming = !anatomy
+            && (cat.is_some_and(crate::appearance_logic::is_grooming)
+                || crate::catalog_category(item).is_some_and(|c| crate::probe_logic::is_tattoo_category(&c)));
+        let role = if anatomy {
+            gl::Role::Person
+        } else if grooming {
+            gl::Role::Grooming
+        } else {
+            gl::Role::Clothing
+        };
+        gl::Piece { item, pack, kind, role }
     };
+    let lock_wear = crate::dress_gate::keep_wear_look();
     let mut generation = crate::dress_gate::generation_for(played);
     if generation == 0 {
         *set_guard = None;
@@ -1869,11 +1885,12 @@ pub(crate) fn gate_make_pending() {
     }
     let Some((set, set_story)) = set_guard.as_mut() else { return };
     let set_story = *set_story;
-    if !gl::story_allows(set_story, story_now(played)) {
+    if !lock_wear && !gl::story_allows(set_story, story_now(played)) {
         return;
     }
+    let policy = gl::GatePolicy { lock_wear };
     for (key, asked, seen) in queued {
-        if key.2 != played as u32 || key.3 != generation {
+        if (key.2 & 0xff) != played as u32 || key.3 != generation {
             continue; // another lead or superseded set: ignored
         }
         let (id, filed) = (key.0, key.1);
@@ -1892,26 +1909,28 @@ pub(crate) fn gate_make_pending() {
         let game: Vec<gl::Piece> = game.iter().map(|&(i, p)| piece(i, p)).collect();
         let clothes = |l: &[gl::Piece]| l.iter().copied().filter(|p| p.role == gl::Role::Clothing).collect::<Vec<_>>();
         let worn = GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| set.worn()).clone();
-        // the wheel's take-off: the worn clothes minus some, nothing added. The player's choice: the title's outfit goes on
-        // as it is, and the set gives those pieces up in place (preserving GATE_WORN for subsequent take-offs).
-        let off = gl::removed(&worn, &game);
-        let released = set.released_by(&off, &game);
-        if !released.is_empty() {
-            if GATE_SAID.fetch_add(1, Relaxed) < 40 {
-                say(format_args!("dress gate: the title's outfit {id:#010x} filed {filed:#010x} ({} pieces) takes {} worn pieces off: the worn look gives up {} pieces and the title's outfit goes on", game.len(), off.len(), released.len()));
+        // the wheel's take-off: the worn clothes minus some, nothing added. In default mode the player's choice
+        // sticks and releases those pieces from the set; with "Keep Wear look" on, the Wear look stays locked.
+        if !lock_wear {
+            let off = gl::removed(&worn, &game);
+            let released = set.released_by(&off, &game);
+            if !released.is_empty() {
+                if GATE_SAID.fetch_add(1, Relaxed) < 40 {
+                    say(format_args!("dress gate: the title's outfit {id:#010x} filed {filed:#010x} ({} pieces) takes {} worn pieces off: the worn look gives up {} pieces and the title's outfit goes on", game.len(), off.len(), released.len()));
+                }
+                let game_clothes = clothes(&game);
+                set.release_items(&released);
+                GATE_WORN_HASH[played].store(worn_hash_of(&game_clothes), Release);
+                *GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()) = Some(game_clothes.clone());
+                record(0, game_clothes);
+                if let Some(new_gen) = crate::dress_gate::release(played, &released) {
+                    GATE_SEEN[played].store(new_gen, Relaxed);
+                    generation = new_gen;
+                }
+                continue;
             }
-            let game_clothes = clothes(&game);
-            set.release_items(&released);
-            GATE_WORN_HASH[played].store(worn_hash_of(&game_clothes), Release);
-            *GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()) = Some(game_clothes.clone());
-            record(0, game_clothes);
-            if let Some(new_gen) = crate::dress_gate::release(played, &released) {
-                GATE_SEEN[played].store(new_gen, Relaxed);
-                generation = new_gen;
-            }
-            continue;
         }
-        let gl::Verdict::Replace(list) = set.gate_with_worn(&game, &worn, &|g: &gl::Piece| g.role == gl::Role::Clothing) else {
+        let gl::Verdict::Replace(list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
             let game_clothes = clothes(&game);
             GATE_WORN_HASH[played].store(worn_hash_of(&game_clothes), Release);
             *GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()) = Some(game_clothes.clone());
@@ -1988,11 +2007,12 @@ fn gate_repair_tick() {
         GATE_REPAIR_ACTIVE.store(false, Release);
         return;
     };
+    let lock_wear = crate::dress_gate::keep_wear_look();
     let stale = !crate::dress_gate::on()
         || r.generation != crate::dress_gate::generation_for(r.lead)
         || r.seen != GATE_DRESSES.load(Relaxed)
         || lead_of_player() != Some(r.lead)
-        || !crate::dress_gate_logic::story_allows(r.set_story, story_now(r.lead));
+        || (!lock_wear && !crate::dress_gate_logic::story_allows(r.set_story, story_now(r.lead)));
     if stale || r.ticks_left == 0 {
         if !stale && GATE_SAID.fetch_add(1, Relaxed) < 40 {
             say(format_args!("dress gate: the worn look's files did not come in: the title's outfit stays until it dresses the character again"));
@@ -2119,6 +2139,55 @@ pub(crate) fn item_is_eye(base: usize, item: u32) -> bool {
     }
 }
 
+pub(crate) fn item_is_brow(base: usize, item: u32) -> bool {
+    if crate::probe_logic::BASE_BROW_KITS.contains(&item) {
+        return true;
+    }
+    if base == 0 || crate::probe_logic::is_non_brow_gel(item) {
+        return false;
+    }
+    cat_of(base, item) == Some(0x7C50_AD43)
+}
+
+/// Normalizes eye items in `whole` for a lead's look: swaps the played lead's eyes to their synthetic eye child when
+/// `eye_on`, swaps lingering synthetic eye children back to their stock parent when `!eyes` (partner / non-played ped
+/// must never carry the active player's shared private eye texture), and unconditionally restores `raw_eye` when a
+/// whole outfit (`>= 15` pieces) has zero eye items (save dropped synthetic eye child). Returns `(pieces, restored_eye)`.
+fn normalize_face_eyes(
+    whole: &[(u32, u32)],
+    eyes: bool,
+    eye_on: bool,
+    raw_eye: u32,
+    is_eye: &dyn Fn(u32) -> bool,
+    swap_eye: &dyn Fn(u32) -> Option<u32>,
+    eye_parent: &dyn Fn(u32) -> Option<u32>,
+) -> (Vec<(u32, u32)>, Option<u32>) {
+    let mut pieces: Vec<(u32, u32)> = if eye_on {
+        whole.iter().map(|p| (swap_eye(p.0).unwrap_or(p.0), p.1)).collect()
+    } else if !eyes {
+        whole
+            .iter()
+            .map(|p| {
+                let id = if crate::add_items_logic::is_eye_child(p.0) {
+                    eye_parent(p.0).unwrap_or(raw_eye)
+                } else {
+                    p.0
+                };
+                (id, p.1)
+            })
+            .collect()
+    } else {
+        whole.to_vec()
+    };
+    let mut restored = None;
+    if whole.len() >= 15 && !pieces.iter().any(|&(id, _)| is_eye(id)) {
+        let eff_eye = if eye_on { swap_eye(raw_eye).unwrap_or(raw_eye) } else { raw_eye };
+        pieces.push((eff_eye, crate::add_items_logic::DEFAULT_VAR));
+        restored = Some(eff_eye);
+    }
+    (pieces, restored)
+}
+
 fn fallback_eye_for(lead: &Lead, base: usize) -> u32 {
     if lead.wearing() {
         if let Ok(wp) = lead.wearing_pieces.try_lock() {
@@ -2212,11 +2281,16 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         }
     }
     let whole = look_pieces(asked).filter(|p| !p.is_empty())?;
-    let mut pieces: Pieces = if eye_on {
-        whole.iter().map(|p| (crate::add_items::eye_swap(p.0).unwrap_or(p.0), p.1)).collect()
-    } else {
-        whole.clone()
-    };
+    let raw_eye = fallback_eye_for(lead, base);
+    let (mut pieces, restored_eye) = normalize_face_eyes(
+        &whole,
+        eyes,
+        eye_on,
+        raw_eye,
+        &|id| item_is_eye(base, id),
+        &crate::add_items::eye_swap,
+        &crate::add_items_logic::parent_of_added_child,
+    );
     if let Some((kept, hair)) = head {
         let with = crate::player_wear::with_chosen_head(&pieces, &kept, hair);
         if with != pieces {
@@ -2229,17 +2303,18 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         let new: Pieces = pieces.iter().copied().filter(|p| !whole.contains(p)).collect();
         say(format_args!("{}: look {:08x} holds Lucia's brows or lashes on another head, the right ones go on: {}", lead.name, key.0, shown(&new)));
     }
-    if eyes && whole.len() >= 15 && !whole.iter().any(|&(id, _)| item_is_eye(base, id)) {
-        let raw_eye = fallback_eye_for(lead, base);
-        let eff_eye = if eye_on {
-            crate::add_items::eye_swap(raw_eye).unwrap_or(raw_eye)
-        } else {
-            raw_eye
-        };
-        pieces.push((eff_eye, crate::add_items_logic::DEFAULT_VAR));
+    if let Some(eff_eye) = restored_eye {
         say(format_args!(
             "{}: restored missing eye 0x{:08x} onto look {:08x} (save dropped synthetic eye child)",
             lead.name, eff_eye, key.0
+        ));
+    }
+    let item_ids: Vec<u32> = pieces.iter().map(|p| p.0).collect();
+    if let Some(brow) = crate::probe_logic::missing_lead_brows(&item_ids, &|id| item_is_brow(base, id)) {
+        pieces.push((brow, crate::add_items_logic::DEFAULT_VAR));
+        say(format_args!(
+            "{}: restored missing base brows 0x{:08x} onto look {:08x}",
+            lead.name, brow, key.0
         ));
     }
     if pieces == whole {
@@ -3473,6 +3548,7 @@ pub(crate) fn tick_now() {
         }
     }
     let _in_tick = InTickGuard;
+    crate::dress_gate::sync_keep_wear_look();
     gate_make_pending();
     gate_repair_tick();
     let in_cutscene = crate::vise_link::cutscene_playing();
@@ -3778,5 +3854,33 @@ mod gate_tests {
         assert!(!fit_verdict(false, 7, Some(7)));
         assert!(!fit_verdict(true, 7, Some(8)));
         assert!(!fit_verdict(true, 7, None));
+    }
+
+    #[test]
+    fn normalize_face_eyes_restores_missing_eye_even_for_partner_ped() {
+        const LUCIA_EYE: u32 = 0x9b09_8d4e;
+        const SYN_EYE: u32 = crate::add_items_logic::EYE_FIRST;
+        const VAR: u32 = crate::add_items_logic::DEFAULT_VAR;
+        let whole: Vec<(u32, u32)> = (1..=16).map(|i| (i, VAR)).collect();
+        let is_eye = |id: u32| id == LUCIA_EYE || id == SYN_EYE;
+        let swap = |id: u32| (id == LUCIA_EYE).then_some(SYN_EYE);
+        let parent = |id: u32| (id == SYN_EYE).then_some(LUCIA_EYE);
+
+        // Partner ped (eyes=false, eye_on=false): restores stock eye 0x9b098d4e instead of empty sockets.
+        let (pieces, restored) = normalize_face_eyes(&whole, false, false, LUCIA_EYE, &is_eye, &swap, &parent);
+        assert_eq!(restored, Some(LUCIA_EYE));
+        assert!(pieces.contains(&(LUCIA_EYE, VAR)));
+
+        // Played ped with Lead eye colour active (eyes=true, eye_on=true): restores synthetic eye child.
+        let (pieces, restored) = normalize_face_eyes(&whole, true, true, LUCIA_EYE, &is_eye, &swap, &parent);
+        assert_eq!(restored, Some(SYN_EYE));
+        assert!(pieces.contains(&(SYN_EYE, VAR)));
+
+        // Partner ped carrying lingering synthetic eye child swaps back to stock parent.
+        let mut with_syn = whole.clone();
+        with_syn.push((SYN_EYE, VAR));
+        let (pieces, restored) = normalize_face_eyes(&with_syn, false, false, LUCIA_EYE, &is_eye, &swap, &parent);
+        assert_eq!(restored, None);
+        assert!(pieces.contains(&(LUCIA_EYE, VAR)) && !pieces.iter().any(|p| p.0 == SYN_EYE));
     }
 }

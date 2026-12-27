@@ -103,10 +103,13 @@ pub fn click_step(r: Rect, i: usize, x: f32, y: f32) -> Option<i32> {
 /// options with this too.
 pub fn draw_option(g: &mut Gfx, r: Rect, i: usize, v: f32) {
     let d = &DEFS[i];
-    let text_w = r.w - 24.0 - (BTN_W * 2.0 + VAL_W + 24.0);
+    let text_w = match d.kind {
+        Kind::Toggle => r.w - 24.0 - (SWITCH_W + 84.0),
+        Kind::Range { .. } => r.w - 24.0 - (BTN_W * 2.0 + VAL_W + 24.0),
+    };
     g.rrect(r, RADIUS, SLATE_HI);
-    g.text_in(d.label, Rect::new(r.x + 18.0, r.y + 6.0, text_w, 40.0), T_BODY, Weight::Semibold, IVORY, Align::Left);
-    g.text_in(ms::help(i, v), Rect::new(r.x + 18.0, r.y + 42.0, text_w, 34.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Left);
+    g.text_in(d.label, Rect::new(r.x + 18.0, r.y + 4.0, text_w, 34.0), T_BODY, Weight::Semibold, IVORY, Align::Left);
+    g.paragraph(ms::help(i, v), Rect::new(r.x + 18.0, r.y + 38.0, text_w, 42.0), T_CAPTION, Weight::Regular, MIST_DIM, 2);
     match d.kind {
         Kind::Toggle => {
             let s = SettingsPanel::switch_rect(r);
@@ -172,11 +175,13 @@ pub fn stepper_click(r: Rect, x: f32, y: f32) -> Option<i32> {
     }
 }
 
-/// The options the Character tab shows, in order: Swap places and each lead's fighting moves while the built-in
-/// Protagonist Swap runs, then Keep It On and Match Body.
+/// The options the Character tab shows, in order: Keep Wear look first, then Swap places and each lead's fighting moves
+/// while the built-in Protagonist Swap runs, then Keep It On and Match Body.
 pub fn character_options() -> Vec<usize> {
     let story = ms::lock().story;
-    (0..DEFS.len()).filter(|i| ms::is_character_option(*i) && (story || !ms::is_story(*i))).collect()
+    let mut out = vec![ms::KEEP_WEAR_LOOK];
+    out.extend((0..DEFS.len()).filter(|i| *i != ms::KEEP_WEAR_LOOK && ms::is_character_option(*i) && (story || !ms::is_story(*i))));
+    out
 }
 
 #[derive(Default)]
@@ -460,11 +465,11 @@ mod tests {
         let _rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
         let has = || character_options().contains(&ms::STORY_SWAP_PLACES);
         assert!(!has(), "hidden while it does not run (an external Protagonist Swap has its own menu)");
-        assert_eq!(character_options(), vec![ms::KEEP_IT_ON, ms::MATCH_BODY]);
+        assert_eq!(character_options(), vec![ms::KEEP_WEAR_LOOK, ms::KEEP_IT_ON, ms::MATCH_BODY]);
         ms::show_story(true, [0, 2]);
         assert!(has());
         assert!(ms::snapshot().0.on(ms::STORY_SWAP_PLACES));
-        assert_eq!(character_options().len(), 5);
+        assert_eq!(character_options().len(), 6);
         for i in character_options() {
             assert!(!SettingsPanel::new().rows().contains(&Row::Opt(i)), "option {i} is not on the Settings page");
         }

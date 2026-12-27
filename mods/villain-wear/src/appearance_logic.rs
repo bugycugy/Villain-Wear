@@ -241,6 +241,23 @@ pub const PERSON_CATS: [u32; 45] = [
 /// Hair and beards (Kerosene `kHair`, MIT): the person's unless the owner picks a hairstyle.
 pub const HAIR_CATS: [u32; 6] = [0x864B_03AE, 0x7C36_89DC, 0xDCEE_8C18, 0x44D2_709F, 0xB84D_B493, 0x85DC_8364];
 
+/// Salon, barber, mirror, makeup and nail categories editable in-game: subset of `PERSON_CATS` + `HAIR_CATS` that
+/// should step aside in `dress_gate` for new in-game picks (while staying through cutscenes and trunk/wardrobe swaps).
+#[rustfmt::skip]
+pub const GROOMING_CATS: [u32; 23] = [
+    0x864B_03AE, 0x7C36_89DC, 0xDCEE_8C18, 0x44D2_709F, 0xB84D_B493, 0x85DC_8364, // HAIR_CATS (hairstyles, beards)
+    0x38B8_4C7D, 0xCDEC_C238, 0x3C31_D8BF, // hairstrands
+    0x83BC_550A, // haircolor
+    0x7C50_AD43, 0xBC5D_1108, // brows, browscolor
+    0xDE72_533B, 0x9FA9_B61D, 0xDD78_6BF7, 0x83A6_64E7, 0xBB5A_1E47, // eyelashes, lashes, lashescolor
+    0x9F7C_E58F, 0x8CBF_FD53, 0x424F_80A0, // makeup lipstick, eyeshadow, eyeliner
+    0xB7F3_ECA1, 0xC97C_0C01, 0x2F85_56CD, // fingernails
+];
+
+pub fn is_grooming(cat: u32) -> bool {
+    GROOMING_CATS.contains(&cat)
+}
+
 /// Owner 12-12 ("her hair and tattoos are gone, and so is her fishnets"): the pieces a story look gives the lead when
 /// the lead keeps their own clothes: the face only (heads, eyes, teeth, eyelashes, eyecaps, skin tone, brows and their
 /// colour, lashes and their colour, make-up). Body layers, nails, hair strands and hair colour stay the lead's own,

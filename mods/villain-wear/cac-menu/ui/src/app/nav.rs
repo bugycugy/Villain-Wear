@@ -553,9 +553,9 @@ impl App {
             Ctl::Wardrobe(m) => {
                 self.backend.controls_mut().set_wardrobe(m);
                 let text = match m {
-                    WardrobeMode::Off => "Wardrobe: always the chosen look".to_string(),
-                    WardrobeMode::Auto => "Wardrobe: the chosen look, until the game changes it".to_string(),
-                    WardrobeMode::On => "Wardrobe: the game's clothes always win".to_string(),
+                    WardrobeMode::Off => "Swapped model: always keep chosen look".to_string(),
+                    WardrobeMode::Auto => "Swapped model: keep through cutscenes, follow game changes".to_string(),
+                    WardrobeMode::On => "Swapped model: game's clothes always win".to_string(),
                 };
                 self.note(&text, Tone::Good);
             }

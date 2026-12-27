@@ -12,6 +12,8 @@ use std::sync::Mutex;
 pub const LEADS: usize = 2;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `cac_core::menu_settings::KEEP_WEAR_LOOK` (read inside `APPLY_OUTFIT` hook without locking).
+static KEEP_WEAR_LOCK: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU32 = AtomicU32::new(0);
 /// Per-lead active generation (0: no set for this lead). Read lock-free by the dress hook so lock contention never
 /// reads as 0 and wipes the active set.
@@ -37,6 +39,49 @@ pub fn configure(cfg: &str) {
 
 pub fn on() -> bool {
     ON.load(Relaxed)
+}
+
+/// True when the user enabled "Keep Wear look" on the Character/Model tab (locks Wear look through story missions,
+/// trunk, wardrobe, mirror, salon & stores; off by default so cutscenes keep Wear items while game updates apply).
+pub fn keep_wear_look() -> bool {
+    KEEP_WEAR_LOCK.load(Acquire)
+}
+
+/// Syncs `KEEP_WEAR_LOCK` from `cac_core::menu_settings` (safe on script/frame thread, never inside `APPLY_OUTFIT`).
+/// Bumps active lead generations on change so cached `GATE_MADE` verdicts from the opposite mode are invalidated.
+pub fn sync_keep_wear_look() -> bool {
+    let want = cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::KEEP_WEAR_LOOK);
+    let prev = KEEP_WEAR_LOCK.swap(want, AcqRel);
+    if prev != want {
+        if let Ok(mut p) = PUBLISHED.lock() {
+            for (lead, slot) in p.iter_mut().enumerate() {
+                if let Some(s) = slot.as_mut() {
+                    let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+                    s.generation = g;
+                    LIVE_GEN[lead].store(g, Release);
+                }
+            }
+        }
+    }
+    want
+}
+
+/// Updates the stored variant of `item` in `lead`'s active set (e.g. after a mirror hair restyle).
+pub fn update_item_var(lead: usize, item: u32, var: u32) -> Option<u32> {
+    if lead >= LEADS || item == 0 || var == 0 {
+        return None;
+    }
+    let mut p = PUBLISHED.lock().ok()?;
+    let s = p[lead].as_mut()?;
+    let entry = s.pairs.iter_mut().find(|(i, _)| *i == item)?;
+    if entry.1 == var {
+        return None;
+    }
+    entry.1 = var;
+    let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+    s.generation = g;
+    LIVE_GEN[lead].store(g, Release);
+    Some(g)
 }
 
 /// player_wear: a look went on the played character, lead `lead` (0 Lucia, 1 Jason), over the items the character wore
@@ -137,6 +182,11 @@ mod tests {
         clear_lead(0);
         assert_eq!(generation_for(0), 0);
         assert_eq!(generation_for(1), g1, "clearing Lucia keeps Jason's set");
+        let g1_var = update_item_var(1, 300, 99).unwrap();
+        assert_ne!(g1_var, g1);
+        let (_, p1_after, _, _) = take_if_new(1, g1).unwrap();
+        assert_eq!(p1_after, vec![(300, 99)]);
+        assert!(update_item_var(1, 300, 99).is_none());
         clear();
         assert_eq!(generation_for(1), 0);
     }

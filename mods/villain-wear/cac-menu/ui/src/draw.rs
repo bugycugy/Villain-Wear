@@ -1633,9 +1633,9 @@ impl App {
             g.text_in(&i.to_string(), *r, T_BODY + 2.0, Weight::Semibold, if sel { GRAPHITE } else { IVORY }, Align::Center);
             self.focus_ring(g, Ctl::LookPick(i), *r, RADIUS);
         }
-        // wardrobe mode
-        g.text("GAME WARDROBE", p.x + PAD, l.ward_label + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
-        for (m, label, r) in [(crate::backend::WardrobeMode::Off, "Off", l.ward[0]), (crate::backend::WardrobeMode::Auto, "Auto", l.ward[1]), (crate::backend::WardrobeMode::On, "On", l.ward[2])] {
+        // wardrobe mode (for a swapped character model; Wear look lock sits under Options below)
+        g.text("GAME WARDROBE (SWAPPED MODEL)", p.x + PAD, l.ward_label + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
+        for (m, label, r) in [(crate::backend::WardrobeMode::Off, "Keep Look", l.ward[0]), (crate::backend::WardrobeMode::Auto, "Follow Game", l.ward[1]), (crate::backend::WardrobeMode::On, "Game Wins", l.ward[2])] {
             let sel = c.wardrobe == m;
             let hov = self.hit == Hit::Ctl(Ctl::Wardrobe(m));
             g.rrect(r, RADIUS, if sel { CHAMPAGNE } else if hov { STEEL_HI } else { STEEL });
@@ -1644,9 +1644,9 @@ impl App {
         }
         let (_, _, him) = self.who();
         let desc = match c.wardrobe {
-            crate::backend::WardrobeMode::Off => format!("Always the chosen look. The game's wardrobe, barber and shops do not change {him}."),
-            crate::backend::WardrobeMode::Auto => format!("The chosen look, until the story, the game's wardrobe, a barber or a shop changes {him}."),
-            crate::backend::WardrobeMode::On => "The game's clothes always win. The chosen character's face and body stay.".to_string(),
+            crate::backend::WardrobeMode::Off => format!("Keep Look: always the swapped character's look. Cutscenes, missions, trunk, wardrobe, mirror, salon and stores do not change {him}."),
+            crate::backend::WardrobeMode::Auto => format!("Follow Game (default): keep the look through cutscenes; story missions, trunk, wardrobe, mirror, salon and stores update {him}."),
+            crate::backend::WardrobeMode::On => format!("Game Wins: the game's clothes always win on {him}; the swapped character's face and body stay."),
         };
         g.paragraph(&desc, l.ward_desc, T_BODY - 2.0, Weight::Regular, MIST, 3);
         // the last look the game committed

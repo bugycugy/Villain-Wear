@@ -162,11 +162,26 @@ pub(super) fn taken_off_filter(l: &[(u32, u64)], worn: &mut Vec<u32>, now: u64) 
     worn.retain(|w| !l.iter().any(|(i, at)| i == w && now.saturating_sub(*at) < TAKEN_OFF_MS));
 }
 
+/// Five nail-polish gel/soap items misclassified as `"Eyebrows"` in older Kerosene / catalog-wear TSVs
+/// (`m89c2d3dc53c0caa4.{gel,soap}`). They are never replacement brow meshes and must never strip `BASE_BROW_KITS`.
+pub const NON_BROW_GEL_ITEMS: [u32; 5] = [0x87dc_3486, 0xc585_3363, 0x3fb3_91e1, 0xfe41_a91e, 0x299e_5342];
+
+pub fn is_non_brow_gel(item: u32) -> bool {
+    NON_BROW_GEL_ITEMS.contains(&item)
+}
+
 /// The leads' own brow kits (Jason, Lucia): no catalog item, part of every base face. A brows kit brings its own,
 /// and two on one face are refused (ExtendedShops GPL b8a3078 `kept_styles_tied_hair`, GPL-3.0).
 pub const BASE_BROW_KITS: [u32; 4] = [0xF63C_8256, 0x025F_155A, 0x2E50_B2E8, 0xAACA_11B0];
 /// The leads' own lash kits (Jason, Lucia), the same way for a lashes kit.
 pub const BASE_LASH_KITS: [u32; 4] = [0x1C25_D5E8, 0x5D08_BCE5, 0x5305_781B, 0xD76E_68C3];
+
+const LUCIA_HEAD_ID: u32 = 0x144e_6ee3;
+const JASON_HEAD_ID: u32 = 0x1ffa_54dc;
+const LUCIA_BASE_BROW: u32 = 0x2E50_B2E8;
+const JASON_BASE_BROW: u32 = 0x025F_155A;
+const LUCIA_BASE_LASH: u32 = 0x5305_781B;
+const JASON_BASE_LASH: u32 = 0x5D08_BCE5;
 
 /// The base face kits a kit of this category takes the place of.
 pub(super) fn own_face_of(cat: &str) -> &'static [u32] {
@@ -177,9 +192,55 @@ pub(super) fn own_face_of(cat: &str) -> &'static [u32] {
     }
 }
 
+/// The base face kits that equipping `item` (in category `cat`) takes the place of.
+pub(super) fn own_face_of_item(item: u32, cat: &str) -> &'static [u32] {
+    if is_non_brow_gel(item) {
+        return &[];
+    }
+    own_face_of(cat)
+}
+
 /// Whether `item` is a lead's own brow or lash kit that a piece of one of these categories takes the place of.
 pub fn own_face_replaced(item: u32, cats: &[String]) -> bool {
     cats.iter().any(|c| own_face_of(c).contains(&item))
+}
+
+fn has_hair_hiding_mask(items: &[u32]) -> bool {
+    items.iter().any(|&i| cac_core::styles::HAIR_HIDING_ITEMS.contains(&crate::add_items_logic::fur_card_of(i)))
+}
+
+/// Returns the lead's stock brow kit (`0x2E50_B2E8` Lucia / `0x025F_155A` Jason) when a whole look wears that lead's
+/// own head without a hair-hiding mask and has zero brow items (self-heals browless saves or removed brow/mask items).
+pub fn missing_lead_brows(items: &[u32], is_brow: &dyn Fn(u32) -> bool) -> Option<u32> {
+    if items.len() < 15 || has_hair_hiding_mask(items) {
+        return None;
+    }
+    let base = if items.contains(&LUCIA_HEAD_ID) {
+        LUCIA_BASE_BROW
+    } else if items.contains(&JASON_HEAD_ID) {
+        JASON_BASE_BROW
+    } else {
+        return None;
+    };
+    let has_brow = items.iter().any(|&i| BASE_BROW_KITS.contains(&i) || (!is_non_brow_gel(i) && is_brow(i)));
+    (!has_brow).then_some(base)
+}
+
+/// Returns the lead's stock lash kit (`0x5305_781B` Lucia / `0x5D08_BCE5` Jason) when a look wears that lead's own
+/// head without a hair-hiding mask and has zero lash items (restores lashes after removing a lash or mask item).
+pub fn missing_lead_lashes(items: &[u32], is_lash: &dyn Fn(u32) -> bool) -> Option<u32> {
+    if items.len() < 15 || has_hair_hiding_mask(items) {
+        return None;
+    }
+    let base = if items.contains(&LUCIA_HEAD_ID) {
+        LUCIA_BASE_LASH
+    } else if items.contains(&JASON_HEAD_ID) {
+        JASON_BASE_LASH
+    } else {
+        return None;
+    };
+    let has_lash = items.iter().any(|&i| BASE_LASH_KITS.contains(&i) || is_lash(i));
+    (!has_lash).then_some(base)
 }
 
 #[cfg(test)]
@@ -189,4 +250,33 @@ fn a_kept_lash_kit_takes_the_place_of_the_leads_own() {
     assert!(BASE_LASH_KITS.iter().all(|&i| own_face_replaced(i, &lashes)));
     assert!(!BASE_BROW_KITS.iter().any(|&i| own_face_replaced(i, &lashes)), "her own brows stay");
     assert!(!own_face_replaced(BASE_LASH_KITS[0], &["Lipstick".to_string()]), "nothing to take their place");
+    for gel in NON_BROW_GEL_ITEMS {
+        assert!(own_face_of_item(gel, "Eyebrows").is_empty(), "nail gel {gel:08x} must never strip base brows");
+    }
+    assert_eq!(own_face_of_item(0x0043_6a15, "Brows"), &BASE_BROW_KITS);
+}
+
+#[cfg(test)]
+#[test]
+fn missing_lead_brows_and_lashes_restore_on_lead_head_only() {
+    let mut lucia: Vec<u32> = (1..=15).collect();
+    lucia.push(LUCIA_HEAD_ID);
+    assert_eq!(missing_lead_brows(&lucia, &|_| false), Some(LUCIA_BASE_BROW));
+    assert_eq!(missing_lead_lashes(&lucia, &|_| false), Some(LUCIA_BASE_LASH));
+    // Misclassified nail gel does not satisfy brows.
+    lucia.push(0x87dc_3486);
+    assert_eq!(missing_lead_brows(&lucia, &|i| i == 0x87dc_3486), Some(LUCIA_BASE_BROW));
+    // Real brow item or hair-hiding mask suppresses restoration.
+    assert_eq!(missing_lead_brows(&lucia, &|i| i == 1), None);
+    let mut masked = lucia.clone();
+    masked.push(cac_core::styles::HAIR_HIDING_ITEMS[0]);
+    assert_eq!(missing_lead_brows(&masked, &|_| false), None);
+    assert_eq!(missing_lead_lashes(&masked, &|_| false), None);
+    // Jason head gets Jason's stock kits; NPC head is left alone.
+    let mut jason: Vec<u32> = (1..=15).collect();
+    jason.push(JASON_HEAD_ID);
+    assert_eq!(missing_lead_brows(&jason, &|_| false), Some(JASON_BASE_BROW));
+    assert_eq!(missing_lead_lashes(&jason, &|_| false), Some(JASON_BASE_LASH));
+    let npc: Vec<u32> = (1..=16).collect();
+    assert_eq!(missing_lead_brows(&npc, &|_| false), None);
 }
