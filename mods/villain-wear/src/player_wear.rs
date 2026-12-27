@@ -1339,6 +1339,8 @@ struct Job {
     before_hair: Option<u32>,
     /// What the player wore when this Wear started.
     before_worn: Vec<u32>,
+    /// `(item, variant)` pairs the player wore right before a genuine user Wear started (baseline for `dress_gate`).
+    before_worn_pairs: Vec<(u32, u32)>,
     /// This dress puts the kept look back (`put_kept_on`).
     kept: bool,
     /// Stock pieces not owned yet that go into the wardrobe before the equips (`wl::unlockable`).
@@ -1779,6 +1781,24 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
         base_vars = pl::look_style_vars_for(&look, None, &base_vars, &mut |i| crate::catalog_category(i), &crate::headwear_hair_var);
     }
     let before_worn = if whom == Who::Player { live_worn_items().unwrap_or_default() } else { Vec::new() };
+    let before_worn_pairs = if whom == Who::Player && !restore && !full_reset && source != "live_worn" && source != "undress" {
+        let mut pairs = capture(me).unwrap_or_default();
+        if let Ok(app) = capture_appearance(me) {
+            for (item, var) in app {
+                if var != 0 && !pairs.iter().any(|(i, _)| *i == item) {
+                    pairs.push((item, var));
+                }
+            }
+        }
+        for &item in &before_worn {
+            if !pairs.iter().any(|(i, _)| *i == item) {
+                pairs.push((item, 0));
+            }
+        }
+        pairs
+    } else {
+        before_worn.iter().map(|&i| (i, 0)).collect()
+    };
     let before_hair = if whom == Who::Player && !restore && source != "live_worn" && source != "undress" {
         live_worn_items().and_then(|w| w.into_iter().find(|&i| is_hairstyle_item(i)))
     } else {
@@ -1791,7 +1811,7 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
         .model_key
         .unwrap_or_else(|| crate::coll_dress::PLAYER_MODEL.load(Relaxed));
     WEAR_LEAD.store(usize::from(male), Relaxed);
-    let mut job = Job { me, model: live_model, who, whom, name, look: shown, inv, male, before: Vec::new(), plan: None, calls: Vec::new(), call_failed: Vec::new(), live_only: Vec::new(), restore: source == "start_outfit", full_reset, undress: source == "undress", from_live: source == "live_worn", base_vars, eye_wait_since: None, step: Step::Live, pairs: Vec::new(), strict, undo_refused: None, plan_look: look.clone(), before_hair, before_worn, kept: source == "live_worn" && KEPT_DRESS.lock().is_ok_and(|d| d.is_some()), unlock: Vec::new(), spot: None };
+    let mut job = Job { me, model: live_model, who, whom, name, look: shown, inv, male, before: Vec::new(), plan: None, calls: Vec::new(), call_failed: Vec::new(), live_only: Vec::new(), restore: source == "start_outfit", full_reset, undress: source == "undress", from_live: source == "live_worn", base_vars, eye_wait_since: None, step: Step::Live, pairs: Vec::new(), strict, undo_refused: None, plan_look: look.clone(), before_hair, before_worn, before_worn_pairs, kept: source == "live_worn" && KEPT_DRESS.lock().is_ok_and(|d| d.is_some()), unlock: Vec::new(), spot: None };
     match wardrobe {
         Ok((items, spot)) => match wl::plan_with(&items, &look, &in_wardrobe_catalog, &is_unlisted_clothing, source == "undress") {
             Ok(p) => {
@@ -2296,7 +2316,41 @@ fn finish(j: &mut Job, live: bool) -> bool {
         if j.restore || j.full_reset || j.undress {
             crate::dress_gate::clear_lead(usize::from(j.male));
         } else if !j.from_live {
-            crate::dress_gate::publish(&j.pairs, &j.before_worn, usize::from(j.male), story_outfit(j.male));
+            // Preserve the save's underlying title baseline when `live_hair_tick` / `kept_look_tick` already put
+            // previous Wear items onto the live ped before the first Wear of this session.
+            let kind_of = |i: u32| item_cat(i).unwrap_or(i);
+            let is_grm = |k: u32| crate::appearance_logic::is_grooming(k);
+            let mut prev_wear: Vec<(u32, u32)> = Vec::new();
+            if let Some(h) = saved_hairstyle_for(j.model) {
+                prev_wear.push(h);
+            }
+            let key = hair_key(j.model);
+            with_kept(|l| {
+                if let Some(k) = l.iter().find(|k| k.key == key) {
+                    prev_wear.extend(k.pieces.iter().copied());
+                }
+            });
+            // Also match synthetic child IDs in `before_worn_pairs` whose plain parent is in `prev_wear`.
+            let extra_children: Vec<(u32, u32)> = j
+                .before_worn_pairs
+                .iter()
+                .filter_map(|&(raw, pack)| {
+                    let parent = plain_item(raw);
+                    (parent != raw && prev_wear.iter().any(|&(pi, _)| pi == parent)).then_some((raw, pack))
+                })
+                .collect();
+            prev_wear.extend(extra_children);
+            let save_pairs: Vec<(u32, u32)> = SAVE_LOOK
+                .lock()
+                .ok()
+                .and_then(|l| l.as_ref().filter(|(h, _)| *h == j.who).map(|(_, p)| p.iter().map(|x| (x.item, x.pack)).collect()))
+                .unwrap_or_default();
+            let gate_before = if !prev_wear.is_empty() && !save_pairs.is_empty() {
+                crate::dress_gate_logic::merge_before_pairs(&prev_wear, &save_pairs, &j.before_worn_pairs, &kind_of, &is_grm)
+            } else {
+                j.before_worn_pairs.clone()
+            };
+            crate::dress_gate::publish(&j.pairs, &gate_before, usize::from(j.male), story_outfit(j.male), &kind_of, &is_grm);
         }
     }
     j.live_only.sort_unstable();

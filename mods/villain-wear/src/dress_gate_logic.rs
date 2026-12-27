@@ -58,6 +58,48 @@ pub struct SetState {
     whole_aside: bool,
 }
 
+/// Builds the title baseline (`before`) for a new Wear publish so consecutive Wear presses and post-reload
+/// Wear presses (after `live_hair_tick`/`kept_look_tick`) never replace the title's underlying stock/salon/store
+/// items with Wear's own previous picks.
+///
+/// - Any `(item, pack)` in `before` that matches `prev_wear` (and not `prev_base`) is replaced by `prev_base`'s
+///   entry(s) of the same kind (or omitted when `prev_base` had none in that kind).
+/// - Any `(item, pack)` in `before` that is not in `prev_wear` is kept as-is (a genuine title/store/salon/mirror/
+///   wardrobe change).
+/// - Any grooming item in `prev_base` whose kind is absent from the result (e.g. a fur mask hid hair during Wear #1)
+///   is carried forward so the title's underlying hair/brows stay in `base`.
+pub fn merge_before_pairs(
+    prev_wear: &[(u32, u32)],
+    prev_base: &[(u32, u32)],
+    before: &[(u32, u32)],
+    kind_of: &dyn Fn(u32) -> u32,
+    is_grooming_kind: &dyn Fn(u32) -> bool,
+) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(before.len().max(prev_base.len()));
+    let matches_pair = |list: &[(u32, u32)], item: u32, pack: u32| {
+        list.iter().any(|&(li, lp)| li == item && (lp == 0 || pack == 0 || lp == pack))
+    };
+    for &(item, pack) in before {
+        if matches_pair(prev_wear, item, pack) && !matches_pair(prev_base, item, pack) {
+            let k = kind_of(item);
+            for &pb in prev_base.iter().filter(|&&(bi, _)| kind_of(bi) == k) {
+                if !out.iter().any(|&(i, _)| i == pb.0) {
+                    out.push(pb);
+                }
+            }
+        } else if !out.iter().any(|&(i, _)| i == item) {
+            out.push((item, pack));
+        }
+    }
+    for &pb in prev_base {
+        let k = kind_of(pb.0);
+        if is_grooming_kind(k) && !out.iter().any(|&(i, _)| kind_of(i) == k) {
+            out.push(pb);
+        }
+    }
+    out
+}
+
 /// The clothes a dress of the title takes off: the title shows `game`, the character wears `worn` (clothes only matter).
 /// A take-off in the title's wheel is the worn clothes minus some, nothing added: that is a choice of the player's, and
 /// the set must not give the pieces back. Empty when the outfit shows a piece that is not worn (the title's own outfit:
@@ -251,7 +293,10 @@ impl SetState {
                 let m = mine[0];
                 let step = !self.base.is_empty()
                     && theirs.iter().any(|g| {
-                        choice(g) && (self.is_new(g) || (g.item == m.item && g.pack != 0 && g.pack != m.pack))
+                        let same_as_base_pack =
+                            self.base.iter().any(|b| b.kind == k && b.item == g.item && b.pack != 0 && b.pack == g.pack);
+                        let restyled = g.item == m.item && g.pack != 0 && g.pack != m.pack && !same_as_base_pack;
+                        choice(g) && (self.is_new(g) || restyled)
                     });
                 if step {
                     out.extend(theirs);
@@ -598,5 +643,72 @@ mod tests {
         let mut got = items(&s.gate_with_policy(&everything_new, &worn, locked, &all_choice));
         got.sort_unstable();
         assert_eq!(got, vec![100, 200, 500, 501]);
+    }
+
+    #[test]
+    fn consecutive_wear_and_same_item_variant_preserve_title_baseline_through_cutscenes() {
+        const HAT: u32 = 30;
+        let kind_of = |i: u32| match i {
+            8 | 501 | 502 | 601 => HAIR,
+            1 | 100 | 101 | 70 => TOP,
+            2 | 200 => BOTTOM,
+            300 | 301 => HAT,
+            _ => i,
+        };
+        let is_grm = |k: u32| k == HAIR;
+
+        // 1. Wear #1 (H_stock=8 -> H1=501, T_stock=1 -> T1=100, add Hat1=300 over hatless base),
+        //    then Wear #2 (H1 -> H2=502, T1 -> T2=101, Hat1 -> Hat2=301).
+        let base0 = vec![(8, 1), (1, 1), (2, 1)];
+        let wear1 = vec![(501, 1), (100, 1), (2, 1), (300, 1)];
+        let before2 = vec![(501, 1), (100, 1), (2, 1), (300, 1)];
+        let merged = merge_before_pairs(&wear1, &base0, &before2, &kind_of, &is_grm);
+        assert_eq!(merged, vec![(8, 1), (1, 1), (2, 1)], "title baseline preserved; Wear-added hat stays out of base");
+
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm_var(502, 1, HAIR), clo(101, TOP), clo(2, BOTTOM), clo(301, HAT)],
+            vec![grm_var(8, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn = s.worn();
+        // Cutscene sends stock hair 8 + stock top 1 -> H2=502, T2=101 and Hat2=301 ALL survive!
+        let cutscene = [per(99, BODY), grm_var(8, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got = items(&s.gate_with_worn(&cutscene, &worn, &all_choice));
+        got.sort_unstable();
+        assert_eq!(got, vec![2, 101, 301, 500, 502]);
+        // Salon haircut 601 still updates cleanly.
+        let salon = [per(99, BODY), grm_var(601, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got_salon = items(&s.gate_with_worn(&salon, &worn, &all_choice));
+        got_salon.sort_unstable();
+        assert_eq!(got_salon, vec![2, 101, 301, 500, 601]);
+
+        // 2. Store buy (T_store=70) + salon haircut (H_salon=601) between Wear #1 and Wear #2 updates base!
+        let before_after_shop = vec![(601, 1), (70, 1), (2, 1)];
+        let merged_shop = merge_before_pairs(&wear1, &base0, &before_after_shop, &kind_of, &is_grm);
+        assert_eq!(merged_shop, vec![(601, 1), (70, 1), (2, 1)]);
+
+        // 3. Fur mask hid hair in Wear #1 -> Wear #2 unmasked carries stock hair 8 forward in base.
+        let wear_mask = vec![(900, 1), (1, 1), (2, 1)];
+        let merged_unmask = merge_before_pairs(&wear_mask, &base0, &wear_mask, &kind_of, &is_grm);
+        assert!(merged_unmask.contains(&(8, 1)), "stock hair carried forward: {merged_unmask:?}");
+
+        // 4. Same-item Wear variant (H_stock=8, pack 5) over title (H_stock=8, pack 1):
+        //    cutscene passing (8, 1) keeps (8, 5), while mirror passing (8, 9) updates to (8, 9).
+        let merged_var = merge_before_pairs(&[(8, 5), (1, 1)], &[(8, 1), (1, 1)], &[(8, 5), (1, 1)], &kind_of, &is_grm);
+        assert_eq!(merged_var, vec![(8, 1), (1, 1)]);
+        let mut sv = SetState::default();
+        sv.set(
+            vec![per(500, BODY), grm_var(8, 5, HAIR), clo(100, TOP)],
+            vec![grm_var(8, 1, HAIR), clo(1, TOP)],
+        );
+        let wv = sv.worn();
+        let Verdict::Replace(c_pairs) = sv.gate_with_worn(&[per(99, BODY), grm_var(8, 1, HAIR), clo(1, TOP)], &wv, &all_choice) else {
+            panic!("cutscene should keep Wear hair variant 5");
+        };
+        assert!(c_pairs.contains(&(8, 5)) && !c_pairs.contains(&(8, 1)), "{c_pairs:?}");
+        let Verdict::Replace(m_pairs) = sv.gate_with_worn(&[per(99, BODY), grm_var(8, 9, HAIR), clo(1, TOP)], &wv, &all_choice) else {
+            panic!("mirror restyle should update hair variant to 9");
+        };
+        assert!(m_pairs.contains(&(8, 9)) && !m_pairs.contains(&(8, 5)), "{m_pairs:?}");
     }
 }

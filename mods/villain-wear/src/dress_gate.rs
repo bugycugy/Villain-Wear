@@ -23,7 +23,7 @@ static LIVE_GEN: [AtomicU32; LEADS] = [AtomicU32::new(0), AtomicU32::new(0)];
 struct Published {
     generation: u32,
     pairs: Vec<(u32, u32)>,
-    before: Vec<u32>,
+    before: Vec<(u32, u32)>,
     story: u32,
 }
 
@@ -66,7 +66,7 @@ pub fn sync_keep_wear_look() -> bool {
     want
 }
 
-/// Updates the stored variant of `item` in `lead`'s active set (e.g. after a mirror hair restyle).
+/// Updates the stored variant of `item` in `lead`'s active set and baseline (e.g. after a mirror hair restyle).
 pub fn update_item_var(lead: usize, item: u32, var: u32) -> Option<u32> {
     if lead >= LEADS || item == 0 || var == 0 {
         return None;
@@ -78,21 +78,36 @@ pub fn update_item_var(lead: usize, item: u32, var: u32) -> Option<u32> {
         return None;
     }
     entry.1 = var;
+    if let Some(base_entry) = s.before.iter_mut().find(|(i, _)| *i == item) {
+        base_entry.1 = var;
+    }
     let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
     s.generation = g;
     LIVE_GEN[lead].store(g, Release);
     Some(g)
 }
 
-/// player_wear: a look went on the played character, lead `lead` (0 Lucia, 1 Jason), over the items the character wore
-/// before it (`before`) and active story outfit `story` (0: none).
-pub fn publish(pairs: &[(u32, u32)], before: &[u32], lead: usize, story: u32) {
+/// player_wear: a look went on the played character, lead `lead` (0 Lucia, 1 Jason), over the `(item, pack)` pairs the
+/// character wore before it (`before`) and active story outfit `story` (0: none). Consecutive publishes preserve the
+/// title's underlying baseline items across Wear picks so cutscenes never treat stock items as new changes.
+pub fn publish(
+    pairs: &[(u32, u32)],
+    before: &[(u32, u32)],
+    lead: usize,
+    story: u32,
+    kind_of: &dyn Fn(u32) -> u32,
+    is_grooming_kind: &dyn Fn(u32) -> bool,
+) {
     if !on() || pairs.is_empty() || lead >= LEADS {
         return;
     }
     if let Ok(mut p) = PUBLISHED.lock() {
+        let merged_before = match p[lead].as_ref() {
+            Some(prev) => crate::dress_gate_logic::merge_before_pairs(&prev.pairs, &prev.before, before, kind_of, is_grooming_kind),
+            None => before.to_vec(),
+        };
         let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        p[lead] = Some(Published { generation: g, pairs: pairs.to_vec(), before: before.to_vec(), story });
+        p[lead] = Some(Published { generation: g, pairs: pairs.to_vec(), before: merged_before, story });
         LIVE_GEN[lead].store(g, Release);
     }
 }
@@ -146,7 +161,7 @@ pub fn clear() {
 }
 
 /// The published set for `lead` when it is newer than `seen`.
-pub fn take_if_new(lead: usize, seen: u32) -> Option<(u32, Vec<(u32, u32)>, Vec<u32>, u32)> {
+pub fn take_if_new(lead: usize, seen: u32) -> Option<(u32, Vec<(u32, u32)>, Vec<(u32, u32)>, u32)> {
     if lead >= LEADS {
         return None;
     }
@@ -165,19 +180,32 @@ mod tests {
 
     #[test]
     fn leads_are_isolated_and_clear_lead_keeps_other_lead() {
+        let kind_of = |i: u32| match i {
+            1 | 100 | 101 => 10,
+            2 | 200 => 20,
+            3 | 300 => 30,
+            _ => i,
+        };
+        let no_grm = |_: u32| false;
         ON.store(true, Relaxed);
         clear();
-        publish(&[(100, 1), (200, 1)], &[1, 2], 0, 0xAAAA);
-        publish(&[(300, 2)], &[3], 1, 0xBBBB);
+        publish(&[(100, 1), (200, 1)], &[(1, 1), (2, 1)], 0, 0xAAAA, &kind_of, &no_grm);
+        publish(&[(300, 2)], &[(3, 2)], 1, 0xBBBB, &kind_of, &no_grm);
         let g0 = generation_for(0);
         let g1 = generation_for(1);
         assert!(g0 != 0 && g1 != 0 && g0 != g1);
         let (got_g0, p0, b0, s0) = take_if_new(0, 0).unwrap();
-        assert_eq!((got_g0, p0, b0, s0), (g0, vec![(100, 1), (200, 1)], vec![1, 2], 0xAAAA));
+        assert_eq!((got_g0, p0, b0, s0), (g0, vec![(100, 1), (200, 1)], vec![(1, 1), (2, 1)], 0xAAAA));
         assert!(take_if_new(0, g0).is_none());
-        let g0_rel = release(0, &[100]).unwrap();
-        assert!(g0_rel != g0 && generation_for(0) == g0_rel && generation_for(1) == g1);
-        let (_, p0_after, _, _) = take_if_new(0, g0).unwrap();
+        // Second consecutive publish on Lucia preserves original title baseline (1, 1) instead of replacing with 100.
+        publish(&[(101, 1), (200, 1)], &[(100, 1), (200, 1)], 0, 0xAAAA, &kind_of, &no_grm);
+        let g0_2 = generation_for(0);
+        let (_, p0_2, b0_2, _) = take_if_new(0, g0).unwrap();
+        assert_eq!(p0_2, vec![(101, 1), (200, 1)]);
+        assert_eq!(b0_2, vec![(1, 1), (2, 1)]);
+        let g0_rel = release(0, &[101]).unwrap();
+        assert!(g0_rel != g0_2 && generation_for(0) == g0_rel && generation_for(1) == g1);
+        let (_, p0_after, _, _) = take_if_new(0, g0_2).unwrap();
         assert_eq!(p0_after, vec![(200, 1)]);
         clear_lead(0);
         assert_eq!(generation_for(0), 0);

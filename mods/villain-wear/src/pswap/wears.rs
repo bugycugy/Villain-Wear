@@ -1876,7 +1876,7 @@ pub(crate) fn gate_make_pending() {
             return;
         };
         let mut st = gl::SetState::default();
-        st.set(pairs.iter().map(|&(i, p)| piece(i, p)).collect(), before.iter().map(|&i| piece(i, 0)).collect());
+        st.set(pairs.iter().map(|&(i, p)| piece(i, p)).collect(), before.iter().map(|&(i, p)| piece(i, p)).collect());
         *set_guard = Some((st, story));
         *GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()) = None;
         GATE_WORN_HASH[played].store(0, Release);
