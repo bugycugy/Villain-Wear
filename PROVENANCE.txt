@@ -6,8 +6,8 @@ mods/villain-wear/NOTICE-Z-ROX.md, THIRD-PARTY-LICENSES.txt, RUST-STD-COPYRIGHT.
 Source revision
   repository   : the author's fork of PengVIn (https://github.com/lobomfz/PengVIn).
                  The commit is not pushed to that repository; this archive is its published form.
-  commit       : f4eca600ec699664801c9c74d4bba7a9f308eafd
-  subject      : release: Villain Wear 0.2.6-beta.1 (Direct Face Sculpt, salon fixes, haircol isolation, camera/Just-exit fixes)
+  commit       : 42cd14f90b10afb0715abdb46204c4102ebaaf3a
+  subject      : test(saved_looks): isolate pswap state in haircol_lead_index test
   this archive : git archive of that commit, paths mods/villain-wear, crates/pengvin-mod, LICENSE,
                  rust-toolchain.toml, rustfmt.toml, clippy.toml; plus the files listed under
                  "Added for publication".
@@ -22,7 +22,7 @@ Binaries this corresponds to (GitHub release v0.2.6-beta.1 of Villain-GH/Villain
           Built from the tag by .github/workflows/ci.yml, x86-64-v2. Its checksum is in the release's
           SHA256SUMS-Linux.txt, and `gh attestation verify` shows where it was built.
   Windows Villain-Wear-v0.2.6-beta.1.zip : villain-wear.dll (also attached on its own)
-          sha256 f06dec8a5f64df264d69a8ab00289032a11db14732167434131c2d0f8bc0d51f
+          sha256 03417fb6e8aeef59725f17a9cc5806c189b174358f9d4bb7b7e69526f9fef256
           Built from the commit with mods/villain-wear/windows/build.sh (output cac_menu.dll,
           renamed villain-wear.dll).
 

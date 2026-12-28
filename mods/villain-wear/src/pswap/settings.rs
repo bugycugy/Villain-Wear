@@ -728,7 +728,7 @@ fn save() -> bool {
 /// Host tests that write a lead's settings (character, wardrobe, pick hold) hold this, so they do not see each other's
 /// picks.
 #[cfg(test)]
-static LEAD0_TEST: Mutex<()> = Mutex::new(());
+pub(crate) static LEAD0_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod hold_tests {

@@ -1204,6 +1204,11 @@ mod tests {
 
     #[test]
     fn haircol_lead_index_matches_cac_body_pure_and_preserves_per_lead_colour() {
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_pswap = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(0, 0);
+        crate::pswap::settings::set_character(1, 0);
+
         assert_eq!(haircol_lead_index(Gender::Male), cac_body_pure::haircol::JASON);
         assert_eq!(haircol_lead_index(Gender::Female), cac_body_pure::haircol::LUCIA);
         assert_eq!(haircol_lead_index(Gender::Any), cac_body_pure::haircol::LUCIA);
@@ -1261,6 +1266,7 @@ mod tests {
             assert_eq!(hc.leads[cac_body_pure::haircol::LUCIA].kept[0].h, 35);
             (hc.enabled, hc.edit_lead, hc.leads, hc.trial) = saved_state;
         }
+        crate::pswap::settings::restore_snapshot(&saved_pswap);
     }
 
     /// A tester's log of 2026-12-24: the outfit was asked for 2.5 s after each load whether or not it could be put on, and
