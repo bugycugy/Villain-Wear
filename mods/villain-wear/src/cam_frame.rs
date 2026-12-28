@@ -53,6 +53,41 @@ fn bone(h: H, id: u32, near: [f32; 3]) -> Option<[f32; 3]> {
     (p.iter().all(|v| v.is_finite()) && d2 < 2.5 * 2.5 && d2 > 0.0).then_some(p)
 }
 
+/// Live preview-copy head pose for Sims 4 face sculpt: exact `FB_L_EYEBALL` / `FB_R_EYEBALL` / `SKEL_HEAD` /
+/// `SKEL_NECK1` world bone frame when available, else fallback `(origin, ped_heading)`.
+pub(crate) fn head_pose(h: H, ped_heading: f32) -> Option<LiveHeadPose> {
+    let at = v3(&invoke(GET_ENTITY_COORDS, &[h.0, h.1, 0])?);
+    if !at.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if let (Some(el), Some(er), Some(hd), Some(nk)) = (
+        bone(h, FB_L_EYEBALL, at),
+        bone(h, FB_R_EYEBALL, at),
+        bone(h, SKEL_HEAD, at),
+        bone(h, SKEL_NECK1, at),
+    ) {
+        if let Some(p) = cac_body_pure::face_mesh::PedPose::from_bones(el, er, hd, nk) {
+            return Some(LiveHeadPose::Bones(p));
+        }
+    }
+    Some(LiveHeadPose::Entity { origin: at, heading: ped_heading })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LiveHeadPose {
+    Bones(cac_body_pure::face_mesh::PedPose),
+    Entity { origin: [f32; 3], heading: f32 },
+}
+
+impl LiveHeadPose {
+    pub fn resolve(self, lm: &cac_body_pure::face_mesh::Landmarks) -> cac_body_pure::face_mesh::PedPose {
+        match self {
+            LiveHeadPose::Bones(p) => p,
+            LiveHeadPose::Entity { origin, heading } => cac_body_pure::face_mesh::PedPose::from_entity(origin, heading, lm),
+        }
+    }
+}
+
 /// The lower of the ped's two foot bones, world place (script thread). None: not readable.
 fn lower_foot(h: H) -> Option<[f32; 3]> {
     let at = v3(&invoke(GET_ENTITY_COORDS, &[h.0, h.1, 0])?);

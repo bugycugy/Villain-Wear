@@ -478,6 +478,9 @@ fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
 }
 
 fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+    if key == 0 {
+        return;
+    }
     let fname = char_file_name(lead, key);
     if let Some(p) = crate::beside(&fname) {
         let tmp = p.with_extension("tmp");
@@ -1080,7 +1083,6 @@ pub fn tick() {
     if st.ready && now < st.next_try && st.dirty_at.is_none() && hc::lock().rev == st.saved_rev {
         return;
     }
-    save_files(st, now);
     // the colour tables are watched for stillness during the load too (reads only), so the colour can go on as soon
     // as the screen opens
     if !st.ready && now >= st.next_try {
@@ -1124,7 +1126,7 @@ pub fn tick() {
             }
         }
     }
-    if now < st.next_try {
+    if now < st.next_try && st.dirty_at.is_none() {
         let cur_rev = hc::lock().rev;
         if cur_rev == st.saved_rev {
             return;
@@ -1181,13 +1183,9 @@ pub fn tick() {
             ck
         }
     };
-    let mut target_keys = st.active_key;
-    if let Some(l) = player_lead {
-        target_keys[l] = resolve_key(player, l);
-    }
-    if let Some(l) = copy_lead {
-        target_keys[l] = resolve_key(copy, l);
-    }
+    let player_key = player_lead.map(|l| resolve_key(player, l));
+    let copy_key = copy_lead.map(|l| resolve_key(copy, l));
+    let target_keys = next_active_keys(st.active_key, player_lead, player_key, copy_lead, copy_key);
     if target_keys != st.active_key {
         let mut g = hc::lock();
         if g.rev != st.saved_rev {
@@ -1207,6 +1205,7 @@ pub fn tick() {
             }
         }
     }
+    save_files(st, now);
     let partner = match player_model {
         hc::LUCIA_MODEL => Some((hc::JASON, hc::JASON_MODEL)),
         hc::JASON_MODEL => Some((hc::LUCIA, hc::LUCIA_MODEL)),
@@ -1216,14 +1215,21 @@ pub fn tick() {
             _ => None,
         },
     };
+    let previewing_other_model = copy_lead.is_some() && copy_lead == player_lead && copy_key != player_key;
     let (copy_spec, player_spec, partner_spec) = {
         let mut g = hc::lock();
-        if g.edit_lead != copy_lead {
-            g.edit_lead = copy_lead;
+        let edit = if previewing_other_model { None } else { copy_lead };
+        if g.edit_lead != edit {
+            g.edit_lead = edit;
             g.trial = None;
         }
+        let cspec = match (copy_lead, copy_key) {
+            (Some(l), Some(ck)) if previewing_other_model => Some(load_char_look(l, ck).kept),
+            (Some(l), _) => Some(g.wanted(true, l)),
+            _ => None,
+        };
         (
-            copy_lead.map(|l| g.wanted(true, l)),
+            cspec,
             player_lead.map(|l| g.wanted(false, l)),
             partner.map(|(ol, _)| g.wanted(false, ol)),
         )
@@ -1381,6 +1387,27 @@ pub fn tick() {
     }
 }
 
+/// Computes the next `active_key` pair without letting a Model Browser preview on `copy`
+/// clobber `player`'s active key when both occupy the same lead slot.
+fn next_active_keys(
+    current: [u64; hc::LEADS],
+    player_lead: Option<usize>,
+    player_key: Option<u64>,
+    copy_lead: Option<usize>,
+    copy_key: Option<u64>,
+) -> [u64; hc::LEADS] {
+    let mut next = current;
+    if let (Some(l), Some(k)) = (player_lead, player_key) {
+        next[l] = k;
+    }
+    if let (Some(l), Some(k)) = (copy_lead, copy_key) {
+        if player_lead != Some(l) {
+            next[l] = k;
+        }
+    }
+    next
+}
+
 /// Which `(is_copy_slot, lead)` `PARLOR_PED` uses when it is a distinct live ped (`!= 0`, `!= copy`, `!= player`):
 /// prefers the preview copy's lead/slot (carrying live menu edits), falling back to the player's lead/slot.
 fn parlor_target(parlor: usize, copy: usize, player: usize, copy_lead: Option<usize>, player_lead: Option<usize>) -> Option<(bool, usize)> {
@@ -1402,5 +1429,17 @@ mod tests {
         assert_eq!(parlor_target(0x30, 0x10, 0x20, Some(hc::LUCIA), Some(hc::JASON)), Some((true, hc::LUCIA)));
         assert_eq!(parlor_target(0x30, 0, 0x20, None, Some(hc::LUCIA)), Some((false, hc::LUCIA)));
         assert_eq!(parlor_target(0x30, 0, 0, None, None), None);
+    }
+
+    #[test]
+    fn preview_copy_other_model_does_not_clobber_player_active_key() {
+        let cur = [hc::JASON_MODEL, hc::LUCIA_MODEL];
+        // Same lead previewing another model: player's active key stays intact.
+        let same_lead = next_active_keys(cur, Some(hc::JASON), Some(hc::JASON_MODEL), Some(hc::JASON), Some(0x78b2_6fde_4636_0cd8));
+        assert_eq!(same_lead[hc::JASON], hc::JASON_MODEL);
+        // Editing the other lead updates that other lead's active key.
+        let other_lead = next_active_keys(cur, Some(hc::JASON), Some(hc::JASON_MODEL), Some(hc::LUCIA), Some(0xf2e1_4bd4_fceb_b54f));
+        assert_eq!(other_lead[hc::JASON], hc::JASON_MODEL);
+        assert_eq!(other_lead[hc::LUCIA], 0xf2e1_4bd4_fceb_b54f);
     }
 }

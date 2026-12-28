@@ -256,6 +256,42 @@ fn read_words(blob_at: usize, count: usize) -> Option<Vec<u64>> {
     Some(out)
 }
 
+struct SculptMesh {
+    model: u64,
+    lm: Landmarks,
+    orig: Vec<[f64; 3]>,
+    deformed: Vec<[f64; 3]>,
+    sig: Vec<u32>,
+}
+
+static SCULPT_MESH: Mutex<Option<SculptMesh>> = Mutex::new(None);
+
+/// Runs `f` with the cached landmarks, rest, and currently deformed LOD0 head vertices of the active preview character
+/// (lock-scoped, zero vertex-buffer cloning on the UI thread).
+pub(crate) fn with_sculpt_mesh<R>(f: impl FnOnce(u64, &Landmarks, &[[f64; 3]], &[[f64; 3]]) -> R) -> Option<R> {
+    let g = SCULPT_MESH.try_lock().ok()?;
+    let m = g.as_ref()?;
+    Some(f(m.model, &m.lm, &m.orig, &m.deformed))
+}
+
+fn publish_sculpt_mesh(model: u64, orig: &[[f64; 3]], lm: &Landmarks, vals: &fp::Values, warp: &[fp::WarpPt], sig: &[u32]) {
+    if let Ok(mut g) = SCULPT_MESH.try_lock() {
+        if let Some(m) = g.as_ref() {
+            if m.model == model && m.orig.len() == orig.len() && m.sig == sig {
+                return;
+            }
+        }
+        let deformed = fm::deformed_positions(orig, lm, vals, warp);
+        *g = Some(SculptMesh { model, lm: *lm, orig: orig.to_vec(), deformed, sig: sig.to_vec() });
+    }
+}
+
+fn clear_sculpt_mesh() {
+    if let Ok(mut g) = SCULPT_MESH.try_lock() {
+        *g = None;
+    }
+}
+
 struct CachedHead {
     at: usize,
     hdr: HeadHeader,
@@ -510,17 +546,18 @@ fn apply_to_ped(
     copy_ped: usize,
     target_model: u64,
     vals: &fp::Values,
+    warp: &[fp::WarpPt],
+    bind_for_sculpt: bool,
     now: u64,
 ) {
-    let active = fm::any_mesh_active(vals);
-    // no slider set and no head of ours to put back: nothing to do, so no search (a search costs 20-60 ms on the
-    // script thread and finds nothing on some heads, so it ran every 500 ms)
-    if !active && !st.heads.values().any(|h| h.mine || h.refresh_due) {
+    let active = fm::any_active(vals, warp);
+    // no slider/warp set and not binding for direct sculpt and no head of ours to put back: nothing to do
+    if !active && !bind_for_sculpt && !st.heads.values().any(|h| h.mine || h.refresh_due) {
         return;
     }
-    let sig = fm::mesh_signature(vals);
+    let sig = fm::signature(vals, warp);
     let Some((blob_at, hdr)) = head_of(st, target_ped) else {
-        if active {
+        if active || bind_for_sculpt {
             say_idle(st, target_ped, target_model, "no head found that can be shaped");
         }
         return;
@@ -528,7 +565,7 @@ fn apply_to_ped(
 
     // Ensure original vertex snapshot is cached
     if !st.heads.contains_key(&blob_at) {
-        if !active {
+        if !active && !bind_for_sculpt {
             return;
         }
         let Some(words) = read_words(blob_at, hdr.count) else { return };
@@ -559,7 +596,11 @@ fn apply_to_ped(
         // Blob was reallocated/reloaded by the title
         st.heads.remove(&blob_at);
         st.ours.remove(&blob_at);
+        clear_sculpt_mesh();
         return;
+    }
+    if bind_for_sculpt {
+        publish_sculpt_mesh(target_model, &h.pos, &h.lm, vals, warp, &sig);
     }
     if !active {
         if h.mine {
@@ -621,7 +662,7 @@ fn apply_to_ped(
         st.ours.remove(&blob_at);
         return drop_head(st, blob_at, "does not hold the title's words or ours");
     }
-    let deformed = fm::deform_vertices(&h.hdr, &h.orig, &h.pos, &h.lm, vals);
+    let deformed = fm::deform(&h.hdr, &h.orig, &h.pos, &h.lm, vals, warp);
     if put_words(h.at, &deformed) {
         h.mine = true;
         h.applied_sig = sig;
@@ -657,33 +698,44 @@ pub fn tick() {
         }
         st.quiet_until_ms = now.saturating_add(QUIET_MS);
         clear_cached_scans(&mut st);
+        clear_sculpt_mesh();
     }
     if switching || now < st.quiet_until_ms {
         return;
     }
 
     let menu_open = crate::preview_copy::WANT.load(std::sync::atomic::Ordering::Relaxed);
-    let debounce = if menu_open { Duration::from_millis(80) } else { Duration::from_millis(500) };
+    let (vals, vals_model, face_on, warp, sculpt_on, sculpt_dragging) = {
+        let g = fp::lock();
+        (g.values, g.model, g.enabled, g.warp.clone(), g.sculpt_on, g.sculpt_dragging)
+    };
+    let debounce = if menu_open && sculpt_dragging {
+        Duration::from_millis(30)
+    } else if menu_open {
+        Duration::from_millis(80)
+    } else {
+        Duration::from_millis(500)
+    };
     if st.last_write.is_some_and(|t| t.elapsed() < debounce) {
         return;
     }
     st.last_write = Some(Instant::now());
 
-    let (vals, vals_model, face_on) = {
-        let g = fp::lock();
-        (g.values, g.model, g.enabled)
-    };
     let copy_ped = crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Acquire);
     let target_ped = if menu_open { copy_ped } else { player_ped };
+    let bind_for_sculpt = menu_open && sculpt_on && copy_ped != 0;
+    if !bind_for_sculpt {
+        clear_sculpt_mesh();
+    }
     // the values are one model's (loaded by `face_sculpt` at start and on every model switch from that model's file):
     // never written onto another character's head, as after a Lucia <-> Jason switch with the menu closed
     if target_ped != 0 {
         if !face_on {
-            apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, 0, &fp::Values::default(), now); // switched off: what we wrote is put back
+            apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, 0, &fp::Values::default(), &[], false, now); // switched off: what we wrote is put back
         } else if let Some(target_model) = crate::face_sculpt::model_of(target_ped) {
             if fm::values_fit(vals_model, Some(target_model)) {
-                apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, target_model, &vals, now);
-            } else if fm::any_mesh_active(&vals) {
+                apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, target_model, &vals, &warp, bind_for_sculpt, now);
+            } else if fm::any_active(&vals, &warp) {
                 say_idle(&mut st, target_ped, target_model, "the sliders are set for another model");
             }
         }
@@ -691,6 +743,7 @@ pub fn tick() {
 }
 
 pub fn unload() {
+    clear_sculpt_mesh();
     if let Ok(mut st) = STATE.try_lock() {
         for h in st.heads.values_mut() {
             if h.mine && verdict(h) == fm::Held::Ours && put_words(h.at, &h.orig) {

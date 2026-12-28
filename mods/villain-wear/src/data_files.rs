@@ -205,7 +205,11 @@ pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String
         _ => return Err("the played lead is not known yet".into()),
     };
     let index = usize::from(lead == "jason");
+    crate::dress_gate::clear_lead(index);
     crate::pswap::settings::set_by_id(index, id.unwrap_or(lead))?;
+    if id.is_some() {
+        crate::pswap::wears::redress(index);
+    }
     crate::player_wear::forget_swapped_hair(index);
     Ok(lead)
 }

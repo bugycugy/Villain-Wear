@@ -9,7 +9,7 @@
 //! `step: [f32; 3]` at `+0x70`, and quantized 8-byte xyz vertices starting at `+0x80`
 //! (slot 0 = model Z 24-bit, slot 1 = model Y 24-bit, slot 2 = model X 16-bit).
 
-use crate::face::{MeshShape, Values, FACE_CTLS};
+use crate::face::{MeshShape, Values, WarpPt, FACE_CTLS, WARP_MAX, WARP_REACH};
 
 /// Stream table start signature of the protagonists' LOD0 head meshes.
 pub const FM_SIG_L0: u64 = 0x03d6_c426_0000_4042;
@@ -285,8 +285,94 @@ pub fn any_mesh_active(vals: &Values) -> bool {
     FACE_CTLS.iter().enumerate().any(|(i, c)| c.mesh.is_some() && vals.0[i] != 0.0)
 }
 
-/// Deforms all head vertices according to the active mesh sliders in `vals`, returning quantized 8-byte words.
+/// Gaussian width of one warp handle's pull, metres: a handle moves the face within about 6 cm of itself.
+pub const WARP_SIGMA: f64 = 0.03;
+/// Added to the handle matrix's diagonal so two handles close together still solve; a lone handle then reaches
+/// 1 / (1 + WARP_RIDGE) of its move (98 %).
+pub const WARP_RIDGE: f64 = 0.02;
+
+/// The free-form warp as one offset per vertex of the head, or None when no handle moves anything. Each handle is a
+/// Gaussian bump centred on its own vertex; the bumps' weights are solved so every handle's vertex lands on its move
+/// (a regularised radial-basis interpolation), so two handles side by side do not add up to more than either asked.
+/// Handles naming a vertex the head does not have, and handles at rest, are left out.
+pub fn warp_offsets(pos: &[[f64; 3]], warp: &[WarpPt]) -> Option<Vec<[f32; 3]>> {
+    let pts: Vec<(&WarpPt, [f64; 3])> =
+        warp.iter().filter(|w| (w.v as usize) < pos.len() && w.d != [0.0; 3]).take(WARP_MAX).map(|w| (w, pos[w.v as usize])).collect();
+    let n = pts.len();
+    if n == 0 {
+        return None;
+    }
+    let two_s2 = 2.0 * WARP_SIGMA * WARP_SIGMA;
+    let dist2 = |a: &[f64; 3], b: &[f64; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+    // K w = D with K the kernel matrix plus the ridge: symmetric positive definite, so Cholesky K = L L^T
+    let mut l = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = (-dist2(&pts[i].1, &pts[j].1) / two_s2).exp() + if i == j { WARP_RIDGE } else { 0.0 };
+            for t in 0..j {
+                sum -= l[i * n + t] * l[j * n + t];
+            }
+            if i == j {
+                if sum <= 1e-12 {
+                    return None;
+                }
+                l[i * n + i] = sum.sqrt();
+            } else {
+                l[i * n + j] = sum / l[j * n + j];
+            }
+        }
+    }
+    let mut w = vec![[0.0f64; 3]; n];
+    for axis in 0..3 {
+        let mut y = vec![0.0f64; n];
+        for i in 0..n {
+            let mut sum = f64::from(pts[i].0.d[axis]);
+            for t in 0..i {
+                sum -= l[i * n + t] * y[t];
+            }
+            y[i] = sum / l[i * n + i];
+        }
+        for i in (0..n).rev() {
+            let mut sum = y[i];
+            for t in i + 1..n {
+                sum -= l[t * n + i] * w[t][axis];
+            }
+            w[i][axis] = sum / l[i * n + i];
+        }
+    }
+    // past 32 sigma^2 a bump is under 1e-7 of itself: not worth its exp
+    let reach2 = 16.0 * two_s2;
+    let mut out = vec![[0.0f32; 3]; pos.len()];
+    for (o, p) in out.iter_mut().zip(pos) {
+        let mut d = [0.0f64; 3];
+        for (j, (_, a)) in pts.iter().enumerate() {
+            let r2 = dist2(p, a);
+            if r2 > reach2 {
+                continue;
+            }
+            let g = (-r2 / two_s2).exp();
+            for axis in 0..3 {
+                d[axis] += w[j][axis] * g;
+            }
+        }
+        *o = [d[0] as f32, d[1] as f32, d[2] as f32];
+    }
+    Some(out)
+}
+
+/// True if any mesh slider or non-zero warp handle is active.
+pub fn any_active(vals: &Values, warp: &[WarpPt]) -> bool {
+    any_mesh_active(vals) || warp.iter().any(|w| w.d != [0.0; 3])
+}
+
+/// Sliders only: `deform` with no warp.
 pub fn deform_vertices(hdr: &HeadHeader, orig_words: &[u64], orig_pos: &[[f64; 3]], lm: &Landmarks, vals: &Values) -> Vec<u64> {
+    deform(hdr, orig_words, orig_pos, lm, vals, &[])
+}
+
+/// Deforms all head vertices by the active mesh sliders in `vals` and the free-form `warp` handles (their moves add),
+/// returning quantized 8-byte words.
+pub fn deform(hdr: &HeadHeader, orig_words: &[u64], orig_pos: &[[f64; 3]], lm: &Landmarks, vals: &Values, warp: &[WarpPt]) -> Vec<u64> {
     let active: Vec<(MeshShape, f32)> = FACE_CTLS
         .iter()
         .enumerate()
@@ -296,13 +382,14 @@ pub fn deform_vertices(hdr: &HeadHeader, orig_words: &[u64], orig_pos: &[[f64; 3
             (v != 0.0).then_some((shape, v))
         })
         .collect();
-    if active.is_empty() {
+    let woff = warp_offsets(orig_pos, warp);
+    if active.is_empty() && woff.is_none() {
         return orig_words.to_vec();
     }
     let mut out = Vec::with_capacity(orig_pos.len());
     for (i, &p) in orig_pos.iter().enumerate() {
         let pf = [p[0] as f32, p[1] as f32, p[2] as f32];
-        let mut d = [0.0f32; 3];
+        let mut d = woff.as_ref().map_or([0.0f32; 3], |w| w[i]);
         for &(shape, v) in &active {
             add_field(shape, v, pf, lm, &mut d);
         }
@@ -315,6 +402,45 @@ pub fn deform_vertices(hdr: &HeadHeader, orig_words: &[u64], orig_pos: &[[f64; 3
     out
 }
 
+/// Deformed float positions in model space (sliders + free-form warp) for live picking & overlay handle projection.
+pub fn deformed_positions(orig_pos: &[[f64; 3]], lm: &Landmarks, vals: &Values, warp: &[WarpPt]) -> Vec<[f64; 3]> {
+    let active: Vec<(MeshShape, f32)> = FACE_CTLS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let shape = c.mesh?;
+            let v = vals.0[i];
+            (v != 0.0).then_some((shape, v))
+        })
+        .collect();
+    let woff = warp_offsets(orig_pos, warp);
+    if active.is_empty() && woff.is_none() {
+        return orig_pos.to_vec();
+    }
+    let mut out = Vec::with_capacity(orig_pos.len());
+    for (i, &p) in orig_pos.iter().enumerate() {
+        let pf = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let mut d = woff.as_ref().map_or([0.0f32; 3], |w| w[i]);
+        for &(shape, v) in &active {
+            add_field(shape, v, pf, lm, &mut d);
+        }
+        out.push([p[0] + d[0] as f64, p[1] + d[1] as f64, p[2] + d[2] as f64]);
+    }
+    out
+}
+
+/// Extracts mesh slider + warp values for change-detection.
+pub fn signature(vals: &Values, warp: &[WarpPt]) -> Vec<u32> {
+    let mut sig = mesh_signature(vals);
+    for w in warp.iter().filter(|w| w.d != [0.0; 3]).take(WARP_MAX) {
+        sig.push(w.v);
+        sig.push(w.d[0].to_bits());
+        sig.push(w.d[1].to_bits());
+        sig.push(w.d[2].to_bits());
+    }
+    sig
+}
+
 /// Extracts only the 17 mesh slider values for change-detection.
 pub fn mesh_signature(vals: &Values) -> Vec<u32> {
     FACE_CTLS
@@ -323,6 +449,253 @@ pub fn mesh_signature(vals: &Values) -> Vec<u32> {
         .filter(|(_, c)| c.mesh.is_some())
         .map(|(i, _)| vals.0[i].to_bits())
         .collect()
+}
+
+// ----------------------------------------------------------------------------- in-game Sims 4 sculpt projection & drag
+
+/// Live studio camera snapshot for projecting head vertices into normalized screen coordinates `[0..1, 0..1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CamBasis {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+    /// Viewport width / height.
+    pub aspect: f32,
+}
+
+/// Live head pose in world space, anchored directly to the ped's animated head/eye bones so picking & dots
+/// track idle sway, head turns, and every character's exact height with zero heading guesswork.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PedPose {
+    /// World position of the eye midpoint (`(FB_L_EYEBALL + FB_R_EYEBALL) * 0.5`), or estimated from `SKEL_HEAD`.
+    pub eye_mid: [f32; 3],
+    /// Unit vector pointing toward the character's left (`model +X`).
+    pub side: [f32; 3],
+    /// Unit vector pointing up (`model +Z`).
+    pub up: [f32; 3],
+    /// Unit vector pointing forward out of the face (`model -Y`).
+    pub fwd: [f32; 3],
+}
+
+impl PedPose {
+    /// Builds a live `PedPose` from world bone positions (`FB_L_EYEBALL`, `FB_R_EYEBALL`, `SKEL_HEAD`, `SKEL_NECK1`).
+    pub fn from_bones(el: [f32; 3], er: [f32; 3], head: [f32; 3], neck: [f32; 3]) -> Option<Self> {
+        let [side, up, fwd] = crate::face::head_frame(el, er, head, neck)?;
+        let eye_mid = [(el[0] + er[0]) * 0.5, (el[1] + er[1]) * 0.5, (el[2] + er[2]) * 0.5];
+        Some(Self { eye_mid, side, up, fwd })
+    }
+
+    /// Fallback pose from entity origin (`GET_ENTITY_COORDS`) + heading (radians, ped forward = `(-sin h, cos h)`).
+    pub fn from_entity(origin: [f32; 3], heading: f32, lm: &Landmarks) -> Self {
+        let (s, c) = heading.sin_cos();
+        let fwd = [-s, c, 0.0];
+        let side = [-c, -s, 0.0];
+        let up = [0.0, 0.0, 1.0];
+        let anchor = eye_anchor_model(lm);
+        let eye_mid = [
+            origin[0] + side[0] * anchor[0] - fwd[0] * anchor[1],
+            origin[1] + side[1] * anchor[0] - fwd[1] * anchor[1],
+            origin[2] + anchor[2],
+        ];
+        Self { eye_mid, side, up, fwd }
+    }
+}
+
+/// Approximate midpoint between the two eyes in ped-local head mesh space (`model -Y` forward, `+Z` up).
+#[inline]
+pub fn eye_anchor_model(lm: &Landmarks) -> [f32; 3] {
+    [0.0, lm.tip_y + 0.036, lm.tip_z + 0.032]
+}
+
+/// Approximate center of the skull in ped-local head mesh space (for front-hemisphere culling).
+#[inline]
+pub fn head_center_model(lm: &Landmarks) -> [f32; 3] {
+    [0.0, lm.tip_y + 0.115, lm.tip_z + 0.015]
+}
+
+/// Transforms a ped-local head vertex `(model faces -Y, +Z up, +X ped-left)` to GTA world space.
+#[inline]
+pub fn model_to_world(pose: &PedPose, lm: &Landmarks, p: [f64; 3]) -> [f32; 3] {
+    let a = eye_anchor_model(lm);
+    let dx = p[0] as f32 - a[0];
+    let dy = p[1] as f32 - a[1];
+    let dz = p[2] as f32 - a[2];
+    [
+        pose.eye_mid[0] + pose.side[0] * dx - pose.fwd[0] * dy + pose.up[0] * dz,
+        pose.eye_mid[1] + pose.side[1] * dx - pose.fwd[1] * dy + pose.up[1] * dz,
+        pose.eye_mid[2] + pose.side[2] * dx - pose.fwd[2] * dy + pose.up[2] * dz,
+    ]
+}
+
+/// Transforms a world-space displacement vector back into ped-local model space (exact inverse of `model_to_world`).
+#[inline]
+pub fn world_delta_to_model(pose: &PedPose, d: [f32; 3]) -> [f32; 3] {
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    [
+        dot3(d, pose.side),
+        -dot3(d, pose.fwd),
+        dot3(d, pose.up),
+    ]
+}
+
+/// Projects a world point to normalized screen `(sx, sy)` in `[0..1, 0..1]` and forward depth `t` (metres).
+pub fn project_world(cam: &CamBasis, world: [f32; 3]) -> Option<(f32, f32, f32)> {
+    if cam.aspect <= 1e-4 || !(5.0..=120.0).contains(&cam.fov_deg) {
+        return None;
+    }
+    let q = [world[0] - cam.pos[0], world[1] - cam.pos[1], world[2] - cam.pos[2]];
+    let t = q[0] * cam.forward[0] + q[1] * cam.forward[1] + q[2] * cam.forward[2];
+    if t <= 0.02 || !t.is_finite() {
+        return None;
+    }
+    let rx = q[0] * cam.right[0] + q[1] * cam.right[1] + q[2] * cam.right[2];
+    let uy = q[0] * cam.up[0] + q[1] * cam.up[1] + q[2] * cam.up[2];
+    let tan_y = (cam.fov_deg.to_radians() * 0.5).tan();
+    let tan_x = tan_y * cam.aspect;
+    let sx = 0.5 + (rx / (t * tan_x)) * 0.5;
+    let sy = 0.5 - (uy / (t * tan_y)) * 0.5;
+    (sx.is_finite() && sy.is_finite()).then_some((sx, sy, t))
+}
+
+/// Clamps a warp handle displacement to `WARP_REACH` (25 mm).
+pub fn clamp_warp(d: [f32; 3]) -> [f32; 3] {
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !len.is_finite() {
+        [0.0; 3]
+    } else if len > WARP_REACH {
+        let s = WARP_REACH / len;
+        [d[0] * s, d[1] * s, d[2] * s]
+    } else {
+        d
+    }
+}
+
+/// Converts normalized screen drag `(dmx, dmy)` + depth drag `d_depth` (metres toward camera) into a model-space delta.
+pub fn drag_delta_model(cam: &CamBasis, pose: &PedPose, depth_t: f32, dmx: f32, dmy: f32, d_depth: f32) -> [f32; 3] {
+    let tan_y = (cam.fov_deg.to_radians() * 0.5).tan();
+    let span_y = 2.0 * depth_t * tan_y;
+    let span_x = span_y * cam.aspect;
+    let dx_m = dmx * span_x;
+    let dy_m = -dmy * span_y;
+    let world = [
+        cam.right[0] * dx_m + cam.up[0] * dy_m - cam.forward[0] * d_depth,
+        cam.right[1] * dx_m + cam.up[1] * dy_m - cam.forward[1] * d_depth,
+        cam.right[2] * dx_m + cam.up[2] * dy_m - cam.forward[2] * d_depth,
+    ];
+    world_delta_to_model(pose, world)
+}
+
+/// Symmetry twin vertex across the head midline (`x = 0`), on the rest head positions; returns `v` on the midline.
+pub fn across_vertex(orig_pos: &[[f64; 3]], v: u32) -> u32 {
+    let Some(&p) = orig_pos.get(v as usize) else { return v };
+    if p[0].abs() < 0.0015 {
+        return v;
+    }
+    let target = [-p[0], p[1], p[2]];
+    let mut best = v;
+    let mut best_d2 = f64::INFINITY;
+    for (i, q) in orig_pos.iter().enumerate() {
+        let d2 = (q[0] - target[0]).powi(2) + (q[1] - target[1]).powi(2) + (q[2] - target[2]).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = i as u32;
+        }
+    }
+    best
+}
+
+/// Picks the handle or camera-facing front-hemisphere head vertex nearest to normalized screen point `(mx, my)`.
+/// Returns `(vertex_idx, depth_t, is_existing_handle)`.
+/// Back-of-head vertices (on the far hemisphere facing away from the camera) are culled so hovering the face never
+/// grabs points on the back of the head.
+pub fn pick_vertex(
+    deformed_pos: &[[f64; 3]],
+    lm: &Landmarks,
+    warp: &[WarpPt],
+    pose: &PedPose,
+    cam: &CamBasis,
+    mx: f32,
+    my: f32,
+) -> Option<(u32, f32, bool)> {
+    let aspect = cam.aspect.max(0.1);
+    let center = model_to_world(pose, lm, head_center_model(lm).map(f64::from));
+    let to_cam = [cam.pos[0] - center[0], cam.pos[1] - center[1], cam.pos[2] - center[2]];
+    let tc_len = (to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2]).sqrt().max(1e-4);
+    let to_cam = [to_cam[0] / tc_len, to_cam[1] / tc_len, to_cam[2] / tc_len];
+    let front_facing = |w: [f32; 3]| -> bool {
+        let v = [w[0] - center[0], w[1] - center[1], w[2] - center[2]];
+        v[0] * to_cam[0] + v[1] * to_cam[1] + v[2] * to_cam[2] > 0.005
+    };
+
+    let handle_r2 = 0.018f32 * 0.018f32;
+    let mut best_h: Option<(u32, f32, f32)> = None;
+    for w in warp.iter().filter(|w| w.d != [0.0; 3]) {
+        let Some(&p) = deformed_pos.get(w.v as usize) else { continue };
+        let wp = model_to_world(pose, lm, p);
+        if !front_facing(wp) {
+            continue;
+        }
+        let Some((sx, sy, t)) = project_world(cam, wp) else { continue };
+        let dx = (sx - mx) * aspect;
+        let dy = sy - my;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= handle_r2 && best_h.is_none_or(|b| d2 < b.2) {
+            best_h = Some((w.v, t, d2));
+        }
+    }
+    if let Some((v, t, _)) = best_h {
+        return Some((v, t, true));
+    }
+    let mesh_r2 = 0.020f32 * 0.020f32;
+    let mut best_v: Option<(u32, f32, f32)> = None;
+    for (i, &p) in deformed_pos.iter().enumerate() {
+        let wp = model_to_world(pose, lm, p);
+        if !front_facing(wp) {
+            continue;
+        }
+        let Some((sx, sy, t)) = project_world(cam, wp) else { continue };
+        let dx = (sx - mx) * aspect;
+        let dy = sy - my;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= mesh_r2 {
+            // Prefer closest-to-camera surface, breaking ties by screen proximity
+            let better = best_v.is_none_or(|b| t < b.1 - 0.008 || ((t - b.1).abs() <= 0.008 && d2 < b.2));
+            if better {
+                best_v = Some((i as u32, t, d2));
+            }
+        }
+    }
+    best_v.map(|(v, t, _)| (v, t, false))
+}
+
+/// Applies a drag delta `move_d` onto vertex `v` (and optional mirror `twin`) starting from `base` handles.
+pub fn apply_drag_handles(base: &[WarpPt], v: u32, twin: Option<u32>, move_d: [f32; 3]) -> Vec<WarpPt> {
+    let mut out = base.to_vec();
+    let get = |id: u32| base.iter().find(|p| p.v == id).map_or([0.0f32; 3], |p| p.d);
+    let set = |list: &mut Vec<WarpPt>, id: u32, d: [f32; 3]| {
+        if let Some(e) = list.iter_mut().find(|p| p.v == id) {
+            e.d = d;
+        } else if list.len() < WARP_MAX {
+            list.push(WarpPt { v: id, d });
+        }
+    };
+    let own = get(v);
+    let mut d = clamp_warp([own[0] + move_d[0], own[1] + move_d[1], own[2] + move_d[2]]);
+    if twin == Some(v) {
+        d[0] = 0.0; // midline vertex stays on the midline under mirror symmetry
+    }
+    set(&mut out, v, d);
+    if let Some(tw) = twin {
+        if tw != v {
+            let was = get(tw);
+            let td = clamp_warp([was[0] - move_d[0], was[1] + move_d[1], was[2] + move_d[2]]);
+            set(&mut out, tw, td);
+        }
+    }
+    out
 }
 
 /// What a head's position words hold right now, against the game's own words and the last words we wrote there.
@@ -438,5 +811,130 @@ mod tests {
         let body: Vec<[f64; 3]> = (0..2000).map(|i| [0.0, if i == 0 { -0.3 } else { 0.0 }, f64::from(i) * 0.001]).collect();
         assert!(detect_landmarks(&body).is_none());
         assert!(detect_landmarks(&sheet[..900]).is_none(), "too few vertices");
+    }
+
+    fn test_hdr() -> HeadHeader {
+        let mut b = [0u8; 0x80];
+        b[0..8].copy_from_slice(&FM_SIG_L0.to_le_bytes());
+        let s1 = (4864u32) << 8;
+        b[4..8].copy_from_slice(&s1.to_le_bytes());
+        let base = [-0.20f32, -0.20f32, -0.20f32];
+        let step = [1e-6f32, 1e-6f32, 1e-5f32];
+        for i in 0..3 {
+            b[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&base[i].to_le_bytes());
+            b[0x70 + i * 4..0x74 + i * 4].copy_from_slice(&step[i].to_le_bytes());
+        }
+        parse_header(&b).unwrap()
+    }
+
+    fn lms() -> Landmarks {
+        Landmarks { tip_y: -0.10, tip_z: 0.58, m_z: 0.50, mouth_z: 0.54, pog_z: 0.51, sub_z: 0.55 }
+    }
+
+    fn patch() -> Vec<[f64; 3]> {
+        (0..1200).map(|i| [f64::from(i % 40) * 0.01, f64::from(i / 40) * 0.01, 0.0]).collect()
+    }
+
+    #[test]
+    fn warp_with_no_handles_changes_nothing() {
+        let pos = patch();
+        assert!(warp_offsets(&pos, &[]).is_none());
+        assert!(warp_offsets(&pos, &[WarpPt { v: 5, d: [0.0; 3] }]).is_none(), "a handle at rest");
+        assert!(warp_offsets(&pos, &[WarpPt { v: 5000, d: [0.01, 0.0, 0.0] }]).is_none(), "a vertex the head lacks");
+        let hdr = test_hdr();
+        let words: Vec<u64> = pos.iter().map(|p| encode_pos(&hdr, p[0], p[1], p[2])).collect();
+        let lm = lms();
+        assert_eq!(deform(&hdr, &words, &pos, &lm, &Values::default(), &[]), words);
+    }
+
+    #[test]
+    fn one_handle_moves_its_vertex_and_fades_with_distance() {
+        let pos = patch();
+        let at = 15 * 40 + 20;
+        let off = warp_offsets(&pos, &[WarpPt { v: at as u32, d: [0.0, 0.0, 0.010] }]).unwrap();
+        let own = off[at][2];
+        assert!((own - 0.010 / (1.0 + WARP_RIDGE as f32)).abs() < 2e-4, "handle vertex reaches its move: {own}");
+        assert!(off[at][0].abs() < 1e-7 && off[at][1].abs() < 1e-7);
+        let row: Vec<f32> = (0..10).map(|k| off[at + k][2]).collect();
+        assert!(row.windows(2).all(|w| w[1] < w[0]), "fades with distance: {row:?}");
+        assert_eq!(off[0][2], 0.0);
+        assert!((off[at + 4][2] - off[at - 4][2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_handles_each_land_on_their_move() {
+        let pos = patch();
+        let (a, b) = (15 * 40 + 10, 15 * 40 + 14);
+        let off = warp_offsets(&pos, &[WarpPt { v: a as u32, d: [0.0, 0.0, 0.010] }, WarpPt { v: b as u32, d: [0.0, 0.0, -0.010] }]).unwrap();
+        assert!((off[a][2] - 0.010).abs() < 1.5e-3, "a: {}", off[a][2]);
+        assert!((off[b][2] + 0.010).abs() < 1.5e-3, "b: {}", off[b][2]);
+        assert!(off[a + 2][2].abs() < 0.003);
+        let off2 = warp_offsets(&pos, &[WarpPt { v: a as u32, d: [0.0, 0.0, 0.010] }, WarpPt { v: b as u32, d: [0.0, 0.0, 0.010] }]).unwrap();
+        assert!(off2[a + 2][2] < 0.0125 && off2[a + 2][2] > 0.008);
+    }
+
+    #[test]
+    fn warp_counts_as_active_and_changes_the_signature() {
+        let v = Values::default();
+        assert!(!any_active(&v, &[]));
+        assert!(!any_active(&v, &[WarpPt { v: 1, d: [0.0; 3] }]));
+        assert!(any_active(&v, &[WarpPt { v: 1, d: [0.001, 0.0, 0.0] }]));
+        let a = signature(&v, &[WarpPt { v: 1, d: [0.001, 0.0, 0.0] }]);
+        let b = signature(&v, &[WarpPt { v: 1, d: [0.002, 0.0, 0.0] }]);
+        let c = signature(&v, &[WarpPt { v: 2, d: [0.001, 0.0, 0.0] }]);
+        assert!(a != b && a != c && b != c && a != signature(&v, &[]));
+    }
+
+    #[test]
+    fn model_to_world_and_delta_round_trip_and_pick_prefers_front_surface() {
+        let lm = lms();
+        let pose = PedPose::from_entity([10.0, 20.0, 5.0], 1.1, &lm);
+        let p0 = [0.04, -0.10, 0.58];
+        let dm = [0.005f32, -0.003, 0.004];
+        let w0 = model_to_world(&pose, &lm, p0);
+        let w1 = model_to_world(&pose, &lm, [p0[0] + dm[0] as f64, p0[1] + dm[1] as f64, p0[2] + dm[2] as f64]);
+        let dw = [w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2]];
+        let back = world_delta_to_model(&pose, dw);
+        for k in 0..3 {
+            assert!((back[k] - dm[k]).abs() < 1e-5, "axis {k}: {} vs {}", back[k], dm[k]);
+        }
+
+        // Camera in front of ped at heading=0 (ped faces +Y, camera stands at +Y looking -Y)
+        let pose0 = PedPose::from_entity([0.0, 0.0, 0.0], 0.0, &lm);
+        let cam = CamBasis {
+            pos: [0.0, 0.60, 0.58],
+            right: [-1.0, 0.0, 0.0],
+            forward: [0.0, -1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_deg: 32.0,
+            aspect: 16.0 / 9.0,
+        };
+        let verts = vec![
+            [0.0, -0.10, 0.58], // v0: nose tip (front hemisphere)
+            [0.0, 0.10, 0.58],  // v1: back of skull (back hemisphere — must be culled!)
+            [0.05, -0.08, 0.58], // v2: left cheek
+            [-0.05, -0.08, 0.58], // v3: right cheek
+        ];
+        // Picking at screen center (0.5, 0.5) must hit front nose tip v0, never back of skull v1.
+        let hit = pick_vertex(&verts, &lm, &[], &pose0, &cam, 0.5, 0.5).unwrap();
+        assert_eq!(hit.0, 0);
+        assert!(!hit.2);
+        // Even if only back-of-head vertices exist, front-hemisphere culling refuses to grab the back of the head!
+        assert!(pick_vertex(&[[0.0, 0.10, 0.58]], &lm, &[], &pose0, &cam, 0.5, 0.5).is_none());
+        // Existing handle on v2 wins when clicking near v2.
+        let (sx2, sy2, _) = project_world(&cam, model_to_world(&pose0, &lm, verts[2])).unwrap();
+        let h_hit = pick_vertex(&verts, &lm, &[WarpPt { v: 2, d: [0.004, 0.0, 0.0] }], &pose0, &cam, sx2 + 0.002, sy2).unwrap();
+        assert_eq!(h_hit.0, 2);
+        assert!(h_hit.2);
+        // Symmetry twin & mirrored drag
+        assert_eq!(across_vertex(&verts, 0), 0);
+        assert_eq!(across_vertex(&verts, 2), 3);
+        let moved = apply_drag_handles(&[], 2, Some(3), [0.005, -0.002, 0.003]);
+        assert_eq!(moved.len(), 2);
+        assert_eq!(moved[0], WarpPt { v: 2, d: [0.005, -0.002, 0.003] });
+        assert_eq!(moved[1], WarpPt { v: 3, d: [-0.005, -0.002, 0.003] });
+        // Midline vertex stays x=0 under mirror symmetry
+        let mid = apply_drag_handles(&[], 0, Some(0), [0.008, -0.004, 0.002]);
+        assert_eq!(mid[0], WarpPt { v: 0, d: [0.0, -0.004, 0.002] });
     }
 }

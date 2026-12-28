@@ -30,6 +30,18 @@ static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static PATCHES: Mutex<Vec<crate::hook::Patch>> = Mutex::new(Vec::new());
 static FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Latest eased studio camera basis for in-game Sims 4 face sculpt projection (non-blocking `try_lock` from camera thread).
+static LIVE_CAM: Mutex<Option<cac_body_pure::face_mesh::CamBasis>> = Mutex::new(None);
+/// Latest preview-copy live head bone pose (or entity fallback) for Sims 4 face sculpt projection.
+static LIVE_POSE: Mutex<Option<crate::cam_frame::LiveHeadPose>> = Mutex::new(None);
+
+pub fn live_cam() -> Option<cac_body_pure::face_mesh::CamBasis> {
+    ON.load(Acquire).then(|| LIVE_CAM.try_lock().ok().and_then(|g| *g)).flatten()
+}
+
+pub(crate) fn live_pose() -> Option<crate::cam_frame::LiveHeadPose> {
+    ON.load(Acquire).then(|| LIVE_POSE.try_lock().ok().and_then(|g| *g)).flatten()
+}
 
 struct BusyGuard;
 
@@ -175,6 +187,18 @@ fn write_frame(m: &mut [f32]) {
     m[12] = t[0] + out[0] * d + r[0] * sd - ox;
     m[13] = t[1] + out[1] * d + r[1] * sd - oy;
     m[14] = t[2] + out[2] * d;
+    if let Ok(mut lc) = LIVE_CAM.try_lock() {
+        let aspect = f32::from_bits(STAGE_ASPECT.load(Relaxed));
+        let aspect = if aspect.is_finite() && aspect > 0.2 { aspect } else { 16.0 / 9.0 };
+        *lc = Some(cac_body_pure::face_mesh::CamBasis {
+            pos: [t[0] + out[0] * d + r[0] * sd, t[1] + out[1] * d + r[1] * sd, t[2] + out[2] * d],
+            right: r,
+            forward: f,
+            up: u,
+            fov_deg: fov,
+            aspect,
+        });
+    }
     m[20] = fov;
     // near plane from the eased distance (the user's zoom included): a close zoom is not clipped (owner 12-12: "bring the
     // camera very close and see high detail")
@@ -951,6 +975,11 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
                 let _ = crate::vise_link::invoke(SET_ENTITY_HEADING, &[h.0, h.1, u64::from(ped_heading.to_bits())]);
                 if let Ok(mut lp) = LAST_PED_HEAD.lock() {
                     *lp = Some((h, ped_heading));
+                }
+            }
+            if let Some(pose) = crate::cam_frame::head_pose(h, ped_heading) {
+                if let Ok(mut lp) = LIVE_POSE.try_lock() {
+                    *lp = Some(pose);
                 }
             }
         }

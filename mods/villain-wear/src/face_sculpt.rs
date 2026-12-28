@@ -1623,20 +1623,24 @@ pub(crate) fn model_of(ped: usize) -> Option<u64> {
 }
 
 fn load(model: u64) {
-    let (v, bad) = crate::beside(&fp::file_name(model)).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 64 * 1024).map_or((fp::Values::default(), 0), |t| fp::from_text(&t));
+    let text = crate::beside(&fp::file_name(model)).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 64 * 1024);
+    let (v, bad) = text.as_deref().map_or((fp::Values::default(), 0), fp::from_text);
+    let (warp, bad_warp) = text.as_deref().map_or((Vec::new(), 0), fp::warp_from_text);
+    let warp_n = warp.len();
     let mut g = fp::lock();
     g.model = model;
     g.values = v;
+    g.warp = warp;
     g.rev += 1;
     g.loaded_rev = g.rev;
     drop(g);
-    note_with("character", || format!("model={model:#x} refused_lines={bad}"));
+    note_with("character", || format!("model={model:#x} refused_lines={} warp_handles={warp_n}", bad + bad_warp));
 }
 
-fn save(model: u64, v: &fp::Values) {
+fn save(model: u64, v: &fp::Values, warp: &[fp::WarpPt]) {
     let Some(p) = crate::beside(&fp::file_name(model)) else { return };
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, fp::to_text(v)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+    if std::fs::write(&tmp, fp::to_text(v) + &fp::warp_to_text(warp)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
         note_with("saved", || format!("model={model:#x}"));
     }
 }
@@ -1699,8 +1703,11 @@ fn save_all(model: u64) {
         return;
     }
     if ENABLED.load(Relaxed) {
-        let v = fp::lock().values;
-        save(model, &v);
+        let (v, warp) = {
+            let g = fp::lock();
+            (g.values, g.warp.clone())
+        };
+        save(model, &v, &warp);
     }
     if JIGGLE_ON.load(Relaxed) {
         let v = jg::lock().values;

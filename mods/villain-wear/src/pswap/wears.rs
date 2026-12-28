@@ -266,7 +266,8 @@ static PREFETCH_KEY: [AtomicU64; settings::LEADS] = [const { AtomicU64::new(0) }
 /// what is already worn changes nothing, so it does not wait.
 pub fn dress_pending() -> bool {
     LEADS.iter().any(|lead| {
-        lead.dress_retry.load(Relaxed) > 0
+        REDRESS[lead.index].load(Relaxed)
+            || lead.dress_retry.load(Relaxed) > 0
             || lead.seen.try_lock().map_or(true, |seen| seen.is_some_and(|before| before != wanted(lead)))
     })
 }
@@ -716,6 +717,9 @@ impl Lead {
         self.retry_own.store(false, Relaxed);
         self.retry_seen_res.store(false, Relaxed);
         self.dress_retry.store(if dressed { 0 } else { DRESS_RETRY_TICKS }, Relaxed);
+        if dressed {
+            crate::player_wear::on_pswap_dress_done(self.index);
+        }
     }
 
     /// The look whose files the worn look needs: itself, or for the base skin the character's
@@ -842,6 +846,9 @@ impl Lead {
         self.retry_own.store(true, Relaxed);
         self.retry_seen_res.store(false, Relaxed);
         self.dress_retry.store(if dressed { 0 } else { DRESS_RETRY_TICKS }, Relaxed);
+        if dressed {
+            crate::player_wear::on_pswap_dress_done(self.index);
+        }
     }
 
     /// Has the game load the look's files for the lead's model if this session has not yet.
@@ -1690,12 +1697,20 @@ unsafe extern "win64" fn outfit_entered(regs: *mut Regs) {
     let lp = local_player();
     let lead_eye_active = !crate::eye_colour::is_global_scope() && crate::add_items::EYE_ON.load(Relaxed);
     // The cheap tests first; the read of the player's record only when they pass.
+    let is_same_model = mem::u64(lp as usize + 0x20) == record;
     let eye_eligible = lp >= 0x1_0000
         && (regs.rcx != lp || wearing || lead_eye_active)
-        && mem::u64(lp as usize + 0x20) == record;
+        && is_same_model;
     // the pause page's lead and the partner: the title's outfit does not know the hair, beard and make-up chosen in the
-    // menu. The played one gets them from `player_wear`; a cutscene's peds stay as the title dresses them.
-    let head = (lp >= 0x1_0000 && regs.rcx != lp && !wearing && !own_dress && !gate_addon_at(regs.rdx) && !crate::vise_link::cutscene_playing())
+    // menu. Never override unpaused same-model twins (salon/barber/store preview peds), or salon hair colour, makeup
+    // and eyelashes are stripped from the live preview.
+    let head = (lp >= 0x1_0000
+        && regs.rcx != lp
+        && should_apply_chosen_head(is_same_model, crate::title_pause::title_paused().is_some())
+        && !wearing
+        && !own_dress
+        && !gate_addon_at(regs.rdx)
+        && !crate::vise_link::cutscene_playing())
         .then(|| crate::player_wear::chosen_head(lead.key))
         .flatten();
     if let Some(look) = face_look(lead, regs.rdx, eye_eligible, head) {
@@ -1931,7 +1946,27 @@ pub(crate) fn gate_make_pending() {
             || cat.is_some_and(|c| crate::appearance_logic::is_person(c) && !crate::appearance_logic::is_grooming(c));
         let grooming = !anatomy
             && (cat.is_some_and(crate::appearance_logic::is_grooming)
-                || crate::catalog_category(item).is_some_and(|c| crate::probe_logic::is_tattoo_category(&c)));
+                || crate::catalog_category(item).is_some_and(|c| {
+                    crate::probe_logic::is_tattoo_category(&c)
+                        || matches!(
+                            c.as_str(),
+                            "Hairstyles"
+                                | "Hair Color"
+                                | "Facial Hair"
+                                | "Facial Hair & Brow Color"
+                                | "Brows"
+                                | "Eyebrows"
+                                | "Lashes"
+                                | "Makeup"
+                                | "Lipstick"
+                                | "Eyeshadow"
+                                | "Eyeliner"
+                                | "Blush"
+                                | "Fingernails"
+                                | "Toenails"
+                                | "Nails"
+                        )
+                }));
         let role = if anatomy {
             gl::Role::Person
         } else if grooming {
@@ -2021,12 +2056,27 @@ pub(crate) fn gate_make_pending() {
             }
         }
         let gl::Verdict::Replace(list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
+            if !lock_wear && game.iter().any(|g| g.kind == 0x83BC_550A) {
+                crate::player_wear::title_dyed_hair(played == 1);
+            }
             let game_clothes = clothes(&game);
             GATE_WORN_HASH[played].store(worn_hash_of(&game_clothes), Release);
             *GATE_WORN[played].lock().unwrap_or_else(|e| e.into_inner()) = Some(game_clothes.clone());
             record(0, game_clothes);
             continue;
         };
+        if !lock_wear {
+            // If the salon applied a new hair colour item or hair colour variant that stepped aside into `list`,
+            // turn off custom "Any colour" immediately so the salon's hair colour is visible live.
+            let hair_colour_updated = game.iter().any(|g| {
+                (g.kind == 0x83BC_550A || crate::appearance_logic::is_hair(g.kind))
+                    && list.iter().any(|&(li, lp)| li == g.item && lp == g.pack)
+                    && !worn.iter().any(|w| w.item == g.item && w.pack == g.pack)
+            });
+            if hair_colour_updated && game.iter().any(|g| g.kind == 0x83BC_550A) {
+                crate::player_wear::title_dyed_hair(played == 1);
+            }
+        }
         // the made look depends on the outfit asked and on what goes on with it
         let salt = list.iter().fold(0x811c_9dc5u32, |h, &(i, p)| (h ^ i ^ p.rotate_left(13)).wrapping_mul(0x0100_0193)) ^ filed ^ 0x5a5a_0021;
         let wkey = (id, salt);
@@ -2239,6 +2289,23 @@ pub(crate) fn item_is_brow(base: usize, item: u32) -> bool {
     cat_of(base, item) == Some(0x7C50_AD43)
 }
 
+pub(crate) fn item_is_lash(base: usize, item: u32) -> bool {
+    if crate::probe_logic::BASE_LASH_KITS.contains(&item) {
+        return true;
+    }
+    if base == 0 {
+        return false;
+    }
+    cat_of(base, item).is_some_and(crate::probe_logic::is_lash_slot)
+}
+
+/// Non-local-player peds (`regs.rcx != lp`) only receive `chosen_head` when they are the partner lead (different model
+/// from the played player) or the pause-screen clone (`title_paused`); unpaused same-model twins are salon/barber/shop
+/// preview peds whose live hair colour, makeup and eyelashes must never be stripped.
+fn should_apply_chosen_head(same_model_as_player: bool, title_paused: bool) -> bool {
+    !same_model_as_player || title_paused
+}
+
 /// Normalizes eye items in `whole` for a lead's look: swaps the played lead's eyes to their synthetic eye child when
 /// `eye_on`, swaps lingering synthetic eye children back to their stock parent when `!eyes` (partner / non-played ped
 /// must never carry the active player's shared private eye texture), and unconditionally restores `raw_eye` when a
@@ -2405,6 +2472,13 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         say(format_args!(
             "{}: restored missing base brows 0x{:08x} onto look {:08x}",
             lead.name, brow, key.0
+        ));
+    }
+    if let Some(lash) = crate::probe_logic::missing_lead_lashes(&item_ids, &|id| item_is_lash(base, id)) {
+        pieces.push((lash, crate::add_items_logic::DEFAULT_VAR));
+        say(format_args!(
+            "{}: restored missing base lashes 0x{:08x} onto look {:08x}",
+            lead.name, lash, key.0
         ));
     }
     if pieces == whole {
@@ -3689,6 +3763,7 @@ pub(crate) fn tick_now() {
                     RetryAction::Dress => {
                         if lead.dress_player(target_look, what) {
                             lead.dress_retry.store(0, Relaxed);
+                            crate::player_wear::on_pswap_dress_done(lead.index);
                         }
                     }
                     RetryAction::ReAsk => {
@@ -3699,11 +3774,6 @@ pub(crate) fn tick_now() {
             }
         }
         let key = settings::character(lead.index).key;
-        // Villain Wear asked for the look again (its Outfits card of the look already set, `redress`)
-        if !in_cutscene && REDRESS[lead.index].swap(false, Relaxed) && !settings::restore() && key != 0 && lead.wearing() {
-            say(format_args!("{} puts on {} look {} again (Villain Wear)", lead.name, settings::character(lead.index).name, settings::look(lead.index)));
-            lead.put_on();
-        }
         let now = wanted(lead);
         let before = {
             let Ok(mut seen) = lead.seen.try_lock() else { continue };
@@ -3712,8 +3782,14 @@ pub(crate) fn tick_now() {
         // What the run started with is no change.
         let Some(before) = before else { continue };
         if before == now {
+            // Villain Wear asked for the look again (its Outfits card or Models Apply of the character already set).
+            if !in_cutscene && REDRESS[lead.index].swap(false, Relaxed) && !settings::restore() && key != 0 && lead.wearing() {
+                say(format_args!("{} puts on {} look {} again (Villain Wear)", lead.name, settings::character(lead.index).name, settings::look(lead.index)));
+                lead.put_on();
+            }
             continue;
         }
+        REDRESS[lead.index].store(false, Relaxed);
         let who = settings::character(lead.index).name;
         if now.2 {
             if !before.2 {
@@ -3979,5 +4055,14 @@ mod gate_tests {
         let (pieces, restored) = normalize_face_eyes(&with_syn, false, false, LUCIA_EYE, &is_eye, &swap, &parent);
         assert_eq!(restored, None);
         assert!(pieces.contains(&(LUCIA_EYE, VAR)) && !pieces.iter().any(|p| p.0 == SYN_EYE));
+    }
+
+    #[test]
+    fn chosen_head_skips_unpaused_salon_shop_twin_but_keeps_partner_and_pause() {
+        assert!(!should_apply_chosen_head(true, false), "unpaused same-model salon/shop twin must keep live preview");
+        assert!(should_apply_chosen_head(true, true), "pause-screen lead clone keeps chosen head");
+        assert!(should_apply_chosen_head(false, false), "world partner ped keeps chosen head");
+        assert!(should_apply_chosen_head(false, true), "pause-screen partner keeps chosen head");
+        assert!(crate::appearance_logic::is_grooming(0x8397_3CBA), "blush must be Role::Grooming in dress_gate");
     }
 }

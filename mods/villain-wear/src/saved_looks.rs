@@ -108,6 +108,14 @@ fn haircol_lead_index(lead: Gender) -> usize {
     }
 }
 
+/// True when `lead` is currently playing as a swapped story character or another NPC model so a
+/// headless startup quick outfit must not overwrite that character's own hair-colour file.
+fn startup_haircol_blocked(lead: Gender) -> bool {
+    let pswap_lead = usize::from(lead == Gender::Male);
+    let swapped_pswap = crate::pswap::settings::character(pswap_lead).key != 0 && !crate::pswap::settings::restore();
+    swapped_pswap || crate::model_swap::playing_other()
+}
+
 pub fn looks_file(lead: Gender) -> &'static str {
     match lead {
         Gender::Male => LOOKS_JASON,
@@ -685,8 +693,13 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
             }
             if app.is_none() {
                 // put on the player (startup outfit, Put on now): an outfit saved without a hair colour leaves the
-                // hair alone (owner 12-17: it wiped the menu's colour at every load); one with a colour is worn too
-                if cac_body_pure::haircol::spec_any(&spec) && (hc.leads[idx].kept != spec || hc.leads[idx].worn != spec) {
+                // hair alone (owner 12-17: it wiped the menu's colour at every load); one with a colour is worn too —
+                // except when the lead is currently swapped to another character/model so the lead's startup hair
+                // dye never leaks into that character's own hair-colour file.
+                if !startup_haircol_blocked(lead)
+                    && cac_body_pure::haircol::spec_any(&spec)
+                    && (hc.leads[idx].kept != spec || hc.leads[idx].worn != spec)
+                {
                     hc.leads[idx].kept = spec;
                     hc.leads[idx].worn = spec;
                     hc.trial = None;

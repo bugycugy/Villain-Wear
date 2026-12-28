@@ -180,6 +180,75 @@ impl Values {
     }
 }
 
+/// One handle of the free-form warp: vertex `v` of the character's own head (the mesh LOD0 the sculpt moves) moved by
+/// `d` metres in the head's model space. The head around it follows smoothly (`face_mesh::warp_offsets`); the sliders
+/// keep working underneath, the two add.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarpPt {
+    pub v: u32,
+    pub d: [f32; 3],
+}
+
+/// One projected handle/hover marker drawn on the in-game Face tab overlay (normalized viewport coordinates `[0..1]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SculptDot {
+    pub sx: f32,
+    pub sy: f32,
+    /// `0` = saved handle, `1` = hovered/active handle, `2` = hovered face surface point.
+    pub kind: u8,
+}
+
+/// Most handles one head holds (the solve grows with the cube of this).
+pub const WARP_MAX: usize = 96;
+/// Longest move of one handle, metres: past this the lips and lids fold through the teeth and eyeballs.
+pub const WARP_REACH: f32 = 0.025;
+
+/// `warp <vertex> <dx> <dy> <dz>` lines, the moves in millimetres, one line per handle. Goes in the face file
+/// after the `face` lines.
+pub fn warp_to_text(w: &[WarpPt]) -> String {
+    let mut s = String::new();
+    for p in w.iter().filter(|p| p.d != [0.0; 3]).take(WARP_MAX) {
+        s.push_str(&format!("warp {} {:.2} {:.2} {:.2}\n", p.v, p.d[0] * 1000.0, p.d[1] * 1000.0, p.d[2] * 1000.0));
+    }
+    s
+}
+
+/// Reads the `warp` lines; every other line is someone else's and not counted. A bad number, a stray word, or a handle
+/// past `WARP_MAX` is counted and skipped; a vertex named twice keeps its last move; a move longer than `WARP_REACH` is
+/// shortened to it.
+pub fn warp_from_text(text: &str) -> (Vec<WarpPt>, usize) {
+    let mut out: Vec<WarpPt> = Vec::new();
+    let mut bad = 0;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let mut it = line.split_whitespace();
+        if it.next() != Some("warp") {
+            continue;
+        }
+        let v = it.next().and_then(|x| x.parse::<u32>().ok());
+        let mm: Vec<f32> = it.by_ref().take(3).filter_map(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite()).collect();
+        let (Some(v), 3, None) = (v, mm.len(), it.next()) else {
+            bad += 1;
+            continue;
+        };
+        let mut d = [mm[0] / 1000.0, mm[1] / 1000.0, mm[2] / 1000.0];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > WARP_REACH {
+            for x in &mut d {
+                *x *= WARP_REACH / len;
+            }
+        }
+        if let Some(e) = out.iter_mut().find(|e| e.v == v) {
+            e.d = d;
+        } else if out.len() < WARP_MAX {
+            out.push(WarpPt { v, d });
+        } else {
+            bad += 1;
+        }
+    }
+    (out, bad)
+}
+
 /// The file of a character's face (beside the DLL), one per model key.
 pub fn file_name(model: u64) -> String {
     format!("villain-wear-face-{model:016x}.txt")
@@ -202,7 +271,7 @@ pub fn from_text(text: &str) -> (Values, usize) {
     let mut bad = 0;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with("warp ") {
             continue;
         }
         let mut it = line.split_whitespace();
@@ -452,9 +521,32 @@ pub struct FaceShared {
     pub rev: u64,
     /// Bumped when values were loaded from a file.
     pub loaded_rev: u64,
+    /// The free-form warp: handles dragged on the head (see `WarpPt`). Empty when the face is only sliders.
+    pub warp: Vec<WarpPt>,
+    /// In-game Sims 4 style direct face sculpt mode on the Face tab.
+    pub sculpt_on: bool,
+    /// Symmetry across the midline (`x = 0`) when dragging face sculpt handles.
+    pub sculpt_mirror: bool,
+    /// True while a direct face sculpt drag is actively moving a handle (lowers mesh write debounce).
+    pub sculpt_dragging: bool,
+    /// Projected handle/hover dots for the Face tab viewport overlay (published by host).
+    pub sculpt_dots: Vec<SculptDot>,
 }
 
-static FACE: Mutex<FaceShared> = Mutex::new(FaceShared { enabled: false, ready: false, reason: String::new(), model: 0, values: Values([0.0; N]), rev: 0, loaded_rev: 0 });
+static FACE: Mutex<FaceShared> = Mutex::new(FaceShared {
+    enabled: false,
+    ready: false,
+    reason: String::new(),
+    model: 0,
+    values: Values([0.0; N]),
+    rev: 0,
+    loaded_rev: 0,
+    warp: Vec::new(),
+    sculpt_on: false,
+    sculpt_mirror: true,
+    sculpt_dragging: false,
+    sculpt_dots: Vec::new(),
+});
 
 pub fn lock() -> MutexGuard<'static, FaceShared> {
     FACE.lock().unwrap_or_else(|e| e.into_inner())
@@ -473,11 +565,54 @@ pub fn ui_set(i: usize, v: f32) -> bool {
     ok
 }
 
-/// UI: every control back to the character's own (0).
+/// UI: replaces the free-form warp handle list. Only while enabled.
+pub fn ui_warp_set(mut pts: Vec<WarpPt>) -> bool {
+    let mut g = lock();
+    if !g.enabled {
+        return false;
+    }
+    pts.retain(|p| p.d.iter().all(|x| x.is_finite()) && p.d.iter().any(|x| x.abs() > 5e-6));
+    pts.truncate(WARP_MAX);
+    if g.warp == pts {
+        return false;
+    }
+    g.warp = pts;
+    g.rev += 1;
+    true
+}
+
+/// UI: clears only the free-form warp handles (keeps sliders).
+pub fn ui_warp_clear() -> bool {
+    let mut g = lock();
+    if !g.enabled || g.warp.is_empty() {
+        return false;
+    }
+    g.warp.clear();
+    g.rev += 1;
+    true
+}
+
+/// UI: toggles in-game direct face sculpt mode.
+pub fn ui_sculpt_set(on: bool) {
+    let mut g = lock();
+    g.sculpt_on = on;
+    if !on {
+        g.sculpt_dragging = false;
+        g.sculpt_dots.clear();
+    }
+}
+
+/// UI: toggles mirror symmetry for direct face sculpt mode.
+pub fn ui_sculpt_mirror_set(mirror: bool) {
+    lock().sculpt_mirror = mirror;
+}
+
+/// UI: every control and warp handle back to the character's own (0).
 pub fn ui_reset_all() {
     let mut g = lock();
-    if g.enabled && g.values.any() {
+    if g.enabled && (g.values.any() || !g.warp.is_empty()) {
         g.values = Values::default();
+        g.warp.clear();
         g.rev += 1;
     }
 }

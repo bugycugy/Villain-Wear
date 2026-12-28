@@ -138,7 +138,40 @@ impl App {
         if !self.overlay {
             self.draw_stage(g);
         }
+        self.draw_face_sculpt_dots(g);
         self.draw_stage_labels(g);
+    }
+
+    /// Projected Sims 4 direct-sculpt handle dots over the 3D face (Face tab, Direct Sculpt ON).
+    fn draw_face_sculpt_dots(&self, g: &mut Gfx) {
+        if self.face_sculpt_rect_px().is_none() {
+            return;
+        }
+        let dots = {
+            let s = cac_body_pure::face::lock();
+            if !s.sculpt_on || s.sculpt_dots.is_empty() {
+                return;
+            }
+            s.sculpt_dots.clone()
+        };
+        let inv_s = 1.0 / g.s.max(0.01);
+        let (w, h) = (g.cv.w as f32 * inv_s, g.cv.h as f32 * inv_s);
+        for d in dots {
+            let (x, y) = (d.sx * w, d.sy * h);
+            match d.kind {
+                1 => {
+                    g.circle(x, y, 8.0, CHAMPAGNE_HI.faded(0.50));
+                    g.ring(x, y, 8.0, 2.5, IVORY);
+                }
+                2 => {
+                    g.ring(x, y, 7.0, 2.0, IVORY.faded(0.90));
+                }
+                _ => {
+                    g.circle(x, y, 6.0, CHAMPAGNE.faded(0.45));
+                    g.ring(x, y, 6.0, 2.0, CHAMPAGNE);
+                }
+            }
+        }
     }
 
     /// The stand-in figure on its backdrop (prototype only: in the game the centre stays clear).

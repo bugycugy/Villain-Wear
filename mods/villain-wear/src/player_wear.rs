@@ -174,6 +174,16 @@ static KEPT_FRESH: [AtomicBool; 2] = [AtomicBool::new(true), AtomicBool::new(tru
 static KEPT_NEXT_MS: AtomicU64 = AtomicU64::new(0);
 /// The look and variants `put_kept_on` asked for, for the next `live_worn` dress.
 static KEPT_DRESS: Mutex<Option<(Vec<u32>, Vec<(u32, u32)>)>> = Mutex::new(None);
+/// Live outfit captured before a Protagonist Swap menu trial (`pswap_trial_begin`), per lead (`0` Lucia, `1` Jason),
+/// so closing with "Just exit" or Reset restores what the player actually wore before trying another character instead
+/// of leaving them in `pswap::wears::take_off()`'s vanilla default look.
+static PRE_TRIAL_LOOK: Mutex<[Option<(u64, Vec<(u32, u32)>)>; 2]> = Mutex::new([None, None]);
+/// Timestamp (ms) when `pswap_trial_closed` reverted lead `i` and is waiting for `pswap` to finish `take_off`/`put_on`
+/// before re-applying the pre-trial / kept look (0 = not waiting).
+static PSWAP_REVERT_WAIT_MS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Set once `pswap` finishes dressing the reverted lead (or immediately if no `pswap` redress is needed).
+static PSWAP_REVERT_DUE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+const PSWAP_REVERT_WAIT_TIMEOUT_MS: u64 = 5_000;
 /// The look the loaded save put on the player (the player's ped, its pieces), read once per load on the first tick the
 /// player is there and before any dress of Villain Wear's: what the Looks tab's Full reset loads (owner 12-20: a chaos
 /// save's looks followed a player into their story save). Due from the start (the session's first load) and at each load;
@@ -959,6 +969,69 @@ pub fn on_save_load() {
     KEPT_DONE.store(0, Relaxed);
     KEPT_TRIES.store(0, Relaxed);
     KEPT_DRESSES.store(0, Relaxed);
+    clear_pswap_trial();
+}
+
+/// UI thread (`pswap_trial_begin`): snapshots the currently played lead's live worn items before a menu character
+/// trial modifies Protagonist Swap settings, so "Just exit" / Reset can restore their exact pre-menu outfit.
+pub(crate) fn note_pswap_trial_begin() {
+    let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
+    if !is_story_lead_model(model) {
+        return;
+    }
+    let idx = lead_index(model);
+    let key = hair_key(model);
+    let Some(worn) = live_worn_items() else { return };
+    // Preserve saved variants from `KEPT` where available, defaulting to `DEFAULT_PACK`.
+    let kept_vars: Vec<(u32, u32)> = with_kept(|l| l.iter().find(|k| k.key == key).map(|k| k.pieces.clone())).unwrap_or_default();
+    let mut pieces: Vec<(u32, u32)> = Vec::new();
+    for item in worn {
+        let plain = plain_item(item);
+        if is_kept_piece(plain) && !wrong_gender_facial_hair(plain, key) && !pieces.iter().any(|p| p.0 == plain) {
+            let var = kept_vars.iter().find(|p| p.0 == plain).map_or(pl::DEFAULT_PACK, |p| p.1);
+            pieces.push((plain, var));
+        }
+    }
+    if let Ok(mut pre) = PRE_TRIAL_LOOK.lock() {
+        pre[idx] = Some((key, pieces));
+    }
+}
+
+/// UI thread (Wear committed, or save load): drops any pending pre-trial restore snapshot.
+pub(crate) fn clear_pswap_trial() {
+    for i in 0..2 {
+        PSWAP_REVERT_WAIT_MS[i].store(0, Release);
+        PSWAP_REVERT_DUE[i].store(false, Release);
+    }
+    if let Ok(mut pre) = PRE_TRIAL_LOOK.lock() {
+        *pre = [None, None];
+    }
+}
+
+/// UI thread (`pswap_trial_closed`): marks lead `lead` (`0` Lucia, `1` Jason) to restore its pre-trial / kept look once
+/// `pswap` finishes reverting the ped (`wait_for_pswap_dress`), or immediately when `pswap` has no redress to run.
+pub(crate) fn note_pswap_trial_reverted(lead: usize, wait_for_pswap_dress: bool) {
+    if lead >= 2 {
+        return;
+    }
+    if wait_for_pswap_dress {
+        let now = crate::preview_copy::now_ms().max(1);
+        PSWAP_REVERT_WAIT_MS[lead].store(now, Release);
+        PSWAP_REVERT_DUE[lead].store(false, Release);
+    } else {
+        PSWAP_REVERT_WAIT_MS[lead].store(0, Release);
+        PSWAP_REVERT_DUE[lead].store(true, Release);
+    }
+    KEPT_NEXT_MS.store(0, Relaxed);
+}
+
+/// Game thread (`pswap::wears` after `take_off`/`put_on` dresses `lead`): releases the revert wait so `kept_look_tick`
+/// immediately re-applies the lead's pre-trial / kept outfit over the game's default look.
+pub(crate) fn on_pswap_dress_done(lead: usize) {
+    if lead < 2 && PSWAP_REVERT_WAIT_MS[lead].swap(0, AcqRel) != 0 {
+        PSWAP_REVERT_DUE[lead].store(true, Release);
+        KEPT_NEXT_MS.store(0, Relaxed);
+    }
 }
 
 /// The look the loaded save gave the played character (Full reset). Waits for the lock (held only for a swap): a
@@ -1098,6 +1171,16 @@ fn kept_look_tick() {
         return;
     }
     let now = crate::preview_copy::now_ms();
+    let male = model == cac_core::JASON_KEY;
+    let lead_idx = usize::from(male);
+    let wait_since = PSWAP_REVERT_WAIT_MS[lead_idx].load(Acquire);
+    if wait_since != 0 {
+        if now.saturating_sub(wait_since) < PSWAP_REVERT_WAIT_TIMEOUT_MS {
+            return; // wait for pswap::take_off/put_on to finish before checking or restoring outfit
+        }
+        PSWAP_REVERT_WAIT_MS[lead_idx].store(0, Release);
+        PSWAP_REVERT_DUE[lead_idx].store(true, Release);
+    }
     if now < KEPT_NEXT_MS.load(Relaxed) {
         return;
     }
@@ -1106,6 +1189,27 @@ fn kept_look_tick() {
     if blocked(me).is_some() {
         return;
     }
+    if PSWAP_REVERT_DUE[lead_idx].swap(false, AcqRel) {
+        let b = base();
+        let Some(slots) = pl::read_player(&crate::live::ProcMem, b).meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|w| w.0).filter(|w| !w.is_empty()) else {
+            PSWAP_REVERT_DUE[lead_idx].store(true, Release);
+            return;
+        };
+        let worn: Vec<u32> = slots.iter().map(|s| s.item).collect();
+        let pre = PRE_TRIAL_LOOK.lock().ok().and_then(|mut p| p[lead_idx].take()).filter(|(k, _)| *k == key).map(|(_, pieces)| pieces);
+        let fallback = with_kept(|l| l.iter().find(|k| k.key == key).map(|k| k.pieces.clone()));
+        if let Some(mut pieces) = pre.or(fallback) {
+            pieces.retain(|p| !crate::story_body_logic::lucias_brows_or_lashes(p.0) && !wrong_gender_facial_hair(p.0, key));
+            if let Ok(mut w) = KEPT_WATCH.lock() {
+                *w = None;
+            }
+            LIVE_HAIR_DONE.store(0, Relaxed);
+            if put_kept_on(&worn, &pieces, false, "pswap_trial_revert") {
+                KEPT_DONE.store(key, Relaxed);
+                return;
+            }
+        }
+    }
     let Some(mut look) = with_kept(|l| l.iter().find(|k| k.key == key).cloned()) else {
         KEPT_DONE.store(key, Relaxed);
         return;
@@ -1113,7 +1217,6 @@ fn kept_look_tick() {
     let b = base();
     let Some(slots) = pl::read_player(&crate::live::ProcMem, b).meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|w| w.0).filter(|w| !w.is_empty()) else { return };
     let worn: Vec<u32> = slots.iter().map(|s| s.item).collect();
-    let male = model == cac_core::JASON_KEY;
     // never a choice of the player's (`story_body_logic::right_face`) and self-heal wrong-gender beards on Lucia
     let prev_len = look.pieces.len();
     look.pieces.retain(|p| !crate::story_body_logic::lucias_brows_or_lashes(p.0) && !wrong_gender_facial_hair(p.0, key));
@@ -1208,9 +1311,18 @@ fn kept_look_tick() {
     }
 }
 
-/// The title gave the lead another hair colour: the menu's own colour over it goes.
-fn title_dyed_hair(male: bool) {
-    if cac_body_pure::haircol::title_coloured(usize::from(male)) {
+/// Lead index into `cac_body_pure::haircol` (`JASON = 0`, `LUCIA = 1` — opposite of `usize::from(male)`).
+fn haircol_lead(male: bool) -> usize {
+    if male {
+        cac_body_pure::haircol::JASON
+    } else {
+        cac_body_pure::haircol::LUCIA
+    }
+}
+
+/// The title gave the lead another hair colour (salon/mirror): the menu's custom "Any colour" no longer covers it.
+pub(crate) fn title_dyed_hair(male: bool) {
+    if cac_body_pure::haircol::title_coloured(haircol_lead(male)) {
         emit("player_wear_hair_colour_ingame", &[("lead", if male { "Jason" } else { "Lucia" }.into())]);
     }
 }
@@ -2623,5 +2735,30 @@ mod tests {
         assert!(!dress_partner_target(false, false, Some(Kind::Me)));
         assert!(!dress_partner_target(true, false, Some(Kind::Partner)), "live_eye/hair/kept always dress player");
         assert!(!dress_partner_target(false, true, Some(Kind::Partner)), "undress always dresses player");
+    }
+
+    #[test]
+    fn title_dyed_hair_clears_matching_haircol_lead() {
+        use cac_body_pure::haircol as hc;
+        assert_eq!(haircol_lead(true), hc::JASON);
+        assert_eq!(haircol_lead(false), hc::LUCIA);
+        {
+            let mut g = hc::lock();
+            g.leads[hc::JASON].worn[0].on = true;
+            g.leads[hc::JASON].kept[0].on = true;
+            g.leads[hc::LUCIA].worn[0].on = true;
+            g.leads[hc::LUCIA].kept[0].on = true;
+        }
+        title_dyed_hair(false); // Lucia salon dye must turn off LUCIA (1), never JASON (0)
+        {
+            let g = hc::lock();
+            assert!(!g.leads[hc::LUCIA].worn[0].on, "Lucia custom hair colour must turn off");
+            assert!(g.leads[hc::JASON].worn[0].on, "Jason custom hair colour must stay untouched");
+        }
+        title_dyed_hair(true);
+        {
+            let g = hc::lock();
+            assert!(!g.leads[hc::JASON].worn[0].on, "Jason custom hair colour must turn off");
+        }
     }
 }

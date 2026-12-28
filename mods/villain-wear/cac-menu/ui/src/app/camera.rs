@@ -122,6 +122,23 @@ impl App {
         ((c.x + c.w / 2.0) * self.scale, (c.y + c.h * 0.4) * self.scale)
     }
 
+    /// Live Sims 4 face-sculpt stage rect in canvas pixels (centre column above the camera bar, Face tab only,
+    /// while no browser/panel/modal covers the stage).
+    pub fn face_sculpt_rect_px(&self) -> Option<Rect> {
+        if self.tab != Tab::Face
+            || self.mb_open
+            || self.panel_open
+            || self.wear_confirm.is_some()
+            || self.target_confirm.is_some()
+        {
+            return None;
+        }
+        let c = self.geo.centre;
+        let cam_top = camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min);
+        let h = (cam_top - c.y).max(0.0);
+        (c.w > 1.0 && h > 1.0).then(|| Rect::new(c.x * self.scale, c.y * self.scale, c.w * self.scale, h * self.scale))
+    }
+
     /// Where the studio panel is docked: the right-hand browser panel plus the right third of the centre stage. The
     /// left two thirds of the centre stay clear, so the character (the game's own, in the overlay) and its middle
     /// column stay visible while the panel is open.
