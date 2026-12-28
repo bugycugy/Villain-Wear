@@ -1162,7 +1162,7 @@ impl App {
         let model = &self.models[m];
         let t = self.hover_t(idx);
         let r = Rect::new(r0.x, r0.y - 3.0 * t, r0.w, r0.h);
-        let fits = self.fits(m);
+        let fits = self.can_try_or_wear(m);
         let (equipped, previewing, loading) = self.model_state(m);
         let fade = if fits { 1.0 } else { 0.42 };
         if t > 0.02 {
@@ -1828,26 +1828,26 @@ impl App {
             g.text_in("No saved looks yet", Rect::new(r.x, r.y + 76.0, r.w, 32.0), T_BODY + 2.0, Weight::Semibold, MIST, Align::Center);
             g.text_in("Save up to 16 looks for each character.", Rect::new(r.x, r.y + 114.0, r.w, 28.0), T_CAPTION + 1.0, Weight::Regular, MIST_DIM, Align::Center);
             if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::New) {
-                self.button(g, *r, "Save new look", Icon::Save, self.can_save(), self.hit == Hit::LookBtn(LookAct::New), true);
+                self.button(g, *r, "Save new look", Icon::Save, self.can_save(), self.hit == Hit::Ctl(Ctl::LookBtn(LookAct::New)), true);
                 self.focus_ring(g, Ctl::LookBtn(LookAct::New), *r, RADIUS);
             }
             #[cfg(feature = "testkit")]
             {
                 if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::PhotoSpot) {
-                    self.button(g, *r, "Set photo spot", Icon::Looks, true, self.hit == Hit::LookBtn(LookAct::PhotoSpot), false);
+                    self.button(g, *r, "Set photo spot", Icon::Looks, true, self.hit == Hit::Ctl(Ctl::LookBtn(LookAct::PhotoSpot)), false);
                     self.focus_ring(g, Ctl::LookBtn(LookAct::PhotoSpot), *r, RADIUS);
                 }
             }
             for (a, label) in [(LookAct::Export, "Export"), (LookAct::Import, "Import"), (LookAct::BugReport, "Bug report"), (LookAct::FullReset, "Full reset"), (LookAct::Wardrobe, "To wardrobe")] {
                 if let Some((_, r)) = self.geo.look_btns.iter().find(|(b, _)| *b == a) {
                     let on = a != LookAct::FullReset || self.has_save_look();
-                    self.button(g, *r, label, Icon::Looks, on, self.hit == Hit::LookBtn(a), false);
+                    self.button(g, *r, label, Icon::Looks, on, self.hit == Hit::Ctl(Ctl::LookBtn(a)), false);
                     self.focus_ring(g, Ctl::LookBtn(a), *r, RADIUS);
                 }
             }
             for &(a, r) in &self.geo.look_btns {
                 if let LookAct::WardSlot(i) = a {
-                    self.ward_slot_button(g, r, i, self.hit == Hit::LookBtn(a));
+                    self.ward_slot_button(g, r, i, self.hit == Hit::Ctl(Ctl::LookBtn(a)));
                     self.focus_ring(g, Ctl::LookBtn(a), r, RADIUS);
                 }
             }
@@ -1881,7 +1881,7 @@ impl App {
         }
         let full = self.saved.len() >= crate::app::MAX_LOOKS_PER_LEAD;
         for (a, r) in &self.geo.look_btns {
-            let hover = self.hit == Hit::LookBtn(*a);
+            let hover = self.hit == Hit::Ctl(Ctl::LookBtn(*a));
             match a {
                 LookAct::Apply => self.button(g, *r, "Apply", Icon::Check, true, hover, true),
                 LookAct::Overwrite => self.button(g, *r, "Update", Icon::Save, self.can_save(), hover, false),

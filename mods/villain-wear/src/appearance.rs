@@ -298,6 +298,11 @@ pub fn story_picked(lucia: bool, model: u64, name: &str) {
     // 12-13 (owner): with `wardrobe = always` the game re-dressed the lead in its own outfits seconds after Apply; the
     // game's wardrobe is held off for this lead (this session) until the owner switches it on in the menu again
     crate::pswap::settings::hold_pick(lead.index());
+    let target = crate::preview_copy::TARGET_MODEL.load(Relaxed);
+    let edited = if target != 0 { target } else { PLAYED.load(Relaxed) };
+    if Lead::of_model(edited) == Some(lead) {
+        pl::OVER_APPEARANCE.store(true, Relaxed);
+    }
     emit("appearance_pick", &[("lead", lead.name().into()), ("model", pl::hex64(model)), ("name", name.into()), ("via", "protagonist_swap".into())]);
     // owner 12-13: the menu's stand-in shows the new character at once (it kept the old look until the menu closed)
     crate::coll_dress::mark_player_pairs_stale();
@@ -339,6 +344,11 @@ pub fn shed_now(worn: &[(u32, u32)]) -> Vec<u32> {
 pub fn story_dropped(lucia: bool) {
     let lead = if lucia { Lead::Lucia } else { Lead::Jason };
     clear_pick(if lucia { "lucia" } else { "jason" });
+    let target = crate::preview_copy::TARGET_MODEL.load(Relaxed);
+    let edited = if target != 0 { target } else { PLAYED.load(Relaxed) };
+    if Lead::of_model(edited) == Some(lead) {
+        pl::OVER_APPEARANCE.store(false, Relaxed);
+    }
     emit("appearance_dropped", &[("lead", lead.name().into())]);
 }
 
@@ -586,7 +596,15 @@ pub(crate) fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String
                 return Err("INSERT_OUTFIT_COLLECTION_ITEM refused by VISE".into());
             }
             Some(r) if (r[0] & 1) != 0 => {}
-            Some(_) => refused += 1,
+            Some(_) => {
+                if *var != pl::DEFAULT_PACK
+                    && invoke(nat::INSERT_OUTFIT_COLLECTION_ITEM, &[u64::from(c), pl::coll_pair(*item, pl::DEFAULT_PACK)])
+                        .is_some_and(|r| (r[0] & 1) != 0)
+                {
+                    continue;
+                }
+                refused += 1;
+            }
         }
     }
     if refused >= pairs.len() {
@@ -696,6 +714,7 @@ pub fn tick() {
         && now < l.next
         && !ASK_WEAR.load(Acquire)
         && !ASK_RESTORE.load(Acquire)
+        && !ASK_STAND_DOWN.load(Acquire)
         && !WORN_OVER.lock().is_ok_and(|w| w.is_some())
     {
         return;
@@ -754,7 +773,7 @@ pub fn tick() {
         l.job = restore_begin(cfg, l, lead, &me, h, false, "restore_original", now);
         return;
     }
-    if block.is_none_or(|w| w == "menu_open") {
+    if !OVER_ONLY.load(Acquire) && block.is_none_or(|w| w == "menu_open") {
         copy_check(cfg, l, lead, now);
     }
     if l.job.is_some() {
@@ -845,6 +864,14 @@ fn took_over(cfg: &Config, l: &mut Live, pairs: &[(u32, u32)]) {
     emit("appearance_over", &[("lead", lead.name().into()), ("kept", "true".into()), ("pieces", n.to_string()), ("own_hair", own_hair.to_string())]);
 }
 
+fn sync_over_appearance(cfg: &Config, l: &Live) {
+    let target = crate::preview_copy::TARGET_MODEL.load(Relaxed);
+    let edited = if target != 0 { target } else { PLAYED.load(Relaxed) };
+    let over = Lead::of_model(edited)
+        .is_some_and(|el| (wearing(cfg, l, el) && !l.file.leads[el.index()].expect.is_empty()) || crate::pswap::wears::lead_wears_other(el.index()));
+    pl::OVER_APPEARANCE.store(over, Relaxed);
+}
+
 fn stand_down_now(cfg: &Config, l: &mut Live) {
     let Some(lead) = Lead::of_model(PLAYED.load(Relaxed)) else { return };
     let Some(spec) = cfg.get(lead).map(|s| s.text()) else { return };
@@ -857,6 +884,7 @@ fn stand_down_now(cfg: &Config, l: &mut Live) {
     l.watch[i] = al::Watch::default();
     l.guard[i].disarm();
     clear_held_outfit(lead);
+    sync_over_appearance(cfg, l);
     emit("appearance_stand_down", &[("lead", lead.name().into())]);
 }
 
@@ -967,9 +995,21 @@ fn restore_begin(cfg: &Config, l: &mut Live, lead: Lead, me: &Me, h: H, guard: b
     let i = lead.index();
     let st = &l.file.leads[i];
     let worn_items = me.worn.as_deref().map(items).unwrap_or_default();
-    let (pairs, source) = if !st.before.is_empty() {
+    let (mut pairs, source) = if !st.before.is_empty() {
         (st.before.clone(), "before_the_look")
-    } else if let Some(p) = me.worn.as_deref().and_then(|w| al::residual_pairs(lead, w, &st.brought, &st.expect)) {
+    } else if let Some(p) = {
+        // Capture real (item, variant) pairs via COPY_PED_OUTFIT_TO_COLLECTION (falling back to DEFAULT_PACK
+        // rather than `me.worn`'s category slot hashes!) before filtering with `residual_pairs`.
+        let live_pairs = capture(h).or_else(|| {
+            me.worn.as_deref().map(|w| {
+                w.iter()
+                    .filter(|&&(item, _)| item != 0)
+                    .map(|&(item, _)| (item, pl::DEFAULT_PACK))
+                    .collect()
+            })
+        });
+        live_pairs.as_deref().and_then(|w| al::residual_pairs(lead, w, &st.brought, &st.expect))
+    } {
         // no snapshot was ever taken (the look went on over a save that already held it): the player's current clothes
         // minus the look's own pieces, not the story record's default outfit
         (p, "worn_minus_look")
@@ -979,6 +1019,19 @@ fn restore_begin(cfg: &Config, l: &mut Live, lead: Lead, me: &Me, h: H, guard: b
         fail(cfg, l, lead, Kind::Restore { guard }, &format!("{}'s own outfit before the look is not known (no snapshot, no story outfit with their own body)", lead.name()));
         return None;
     };
+    // Never restore runtime-only synthetic eye children (`0xfffb00c0+`) or the other lead's eye mesh onto this lead.
+    let (own_eye, wrong_eye) = match lead {
+        Lead::Jason => (0x9035_5d25u32, 0x9b09_8d4eu32),
+        Lead::Lucia => (0x9b09_8d4eu32, 0x9035_5d25u32),
+    };
+    for pair in &mut pairs {
+        if crate::add_items_logic::is_eye_child(pair.0) {
+            let parent = crate::add_items_logic::parent_of_added_child(pair.0).unwrap_or(own_eye);
+            pair.0 = if parent == wrong_eye { own_eye } else { parent };
+        } else if pair.0 == wrong_eye {
+            pair.0 = own_eye;
+        }
+    }
     emit("appearance_restore", &[("lead", lead.name().into()), ("source", source.into()), ("pieces", pairs.len().to_string()), ("why", why.into())]);
     // the watcher stops first: the look is not put back while it comes off
     if let Some(spec) = cfg.get(lead).map(|s| s.text()) {

@@ -135,13 +135,16 @@ fn facts(item: u32, mtype: Option<u8>) -> wl::Facts {
         Ok(pl::Lookup::Found(r)) => Some(r),
         _ => None,
     });
+    let slot = rec.and_then(|r| crate::mem::u32(r + 0x18));
+    let wearable_catalog = crate::catalog_category(item)
+        .is_some_and(|c| crate::undress_logic::is_clothing(&c) || matches!(c.as_str(), "Animal Suits" | "Scarves"));
     wl::Facts {
         ours,
+        is_body: crate::player_wear::is_body_piece(item),
         in_catalog: crate::player_wear::in_catalog(item),
+        wearable_catalog,
         fits_body: rec.is_some(),
-        // GUESS: Modmee's `p->cat>30` is its own catalogue category; the title's item record category (+0x18, as
-        // player_wear.rs item_cat) is the nearest thing this build reads, with the same bound
-        category: rec.and_then(|r| crate::mem::u32(r + 0x18)),
+        slot,
     }
 }
 

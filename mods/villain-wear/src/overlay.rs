@@ -820,11 +820,6 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             // (the single !presenter.is_open() && was_open cleanup below runs on this frame, including target::reset_on_close)
             presenter.close();
         }
-        if !presenter.is_open() && presenter.app_mut().take_model_revert() {
-            // closed without wearing a Random character: back to the model the menu was opened with
-            put_back_character();
-            log("model: random character not worn, switching back");
-        }
         crate::capture::test_ui_tick(presenter.app_mut());
         let key_toggle = SINK.take_toggle();
         let suite_toggle = crate::capture::test_menu_toggle(presenter.is_open());
@@ -925,7 +920,14 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 pick_it.map(|(_, it)| it.category.as_str())
             });
             let cat = hovered.or_else(|| app.current_category());
-            let force_whole = menu_camera_forces_whole(app.tab, app.model_browser_open());
+            let model_browser_open = app.model_browser_open();
+            static LAST_MB_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if model_browser_open && !LAST_MB_OPEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::section_cam::reset_view_orbit();
+            } else if !model_browser_open {
+                LAST_MB_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            let force_whole = menu_camera_forces_whole(app.tab, model_browser_open);
             let v = if force_whole {
                 facing = 0.0;
                 crate::section_cam::View::Whole
@@ -1030,6 +1032,11 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             presenter.is_open() && matches!(cur_cat, Some("Grills" | "Grillz Color")),
             std::sync::atomic::Ordering::Relaxed,
         );
+        // Freeze the preview copy into a statue-still mirror pose on the Face tab so sculpting targets never drift.
+        crate::anim_play::FACE_TAB.store(
+            presenter.is_open() && presenter.app().tab == cac_ui::app::Tab::Face,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // while the card capture works (owner idle) its view; any owner input gives the section back the same tick.
         // The menu hears only of the owner's own section changes (card_capture off: exactly as before).
         let owner_view = view;
@@ -1051,12 +1058,16 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             if let Some(b) = presenter.app_mut().take_colourways_now() {
                 commit_colourways(b, last_cw_lead);
             }
+            if let Some(m) = presenter.app_mut().take_mat_overrides() {
+                crate::mat_override::commit(&m);
+            }
             crate::capture::ui_tick(false, false);
             if was_open {
                 cac_core::hotkey_cfg::with_live(|l| l.cancel());
                 hooks::on_close();
                 // the studio closed itself (watchdog, window, renderer gone)
                 crate::eye_colour::menu_closed();
+                crate::skin_tone::menu_closed();
                 crate::addon_host::panels_menu_closed();
                 pswap_trial_closed();
                 hover_pick_clear();
@@ -1068,6 +1079,12 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 if let Ok(mut pv) = MODEL_PREVIEW.lock() {
                     *pv = None; // the close already put the target back to Me
                 }
+            }
+            if presenter.app_mut().take_model_revert() {
+                // Run after pswap_trial_closed() so PSWAP_TRIAL_PUT_BACK prevents switch_back_look() from wiping
+                // a pre-menu swapped character (e.g. Cal) on "Just exit".
+                put_back_character();
+                log("model: random character not worn, switching back");
             }
             cam_keys.clear();
             arrows_held = [false; 4];
@@ -1213,9 +1230,16 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         }
         (pad_prev, lt_prev, rt_prev) = (pad.buttons, pad.lt, pad.rt);
         // while the section camera draws, the right stick turns the character/pitch, triggers zoom (RT in, LT out),
-        // and the left stick moves the physical camera left/right in the world and up/down in height
+        // and the left stick moves the physical camera left/right in the world and up/down in height — but never
+        // behind modals, the model browser, search focus, or mid-Face Sculpt drag.
         let section = crate::section_cam::active();
-        if section {
+        let cam_sticks_ok = section
+            && !presenter.app().wear_confirm_open()
+            && presenter.app().target_confirm_open().is_none()
+            && !presenter.app().model_browser_open()
+            && !search_focused
+            && !face_sculpt_drag.active();
+        if cam_sticks_ok {
             let s = dt as f32 / 1000.0;
             crate::section_cam::orbit(-stick.0 * 2.2 * s, stick.1 * 1.4 * s, (-trig * 1.6 * s).exp());
             if left.0 != 0.0 {
@@ -1800,21 +1824,35 @@ fn target_ops(app: &mut App) {
                 if let Some(g) = edited_lead() {
                     crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
                 }
+                // Explicit restore commits the restore: do not let close-without-Wear revert back to the old character.
+                if let Ok(mut t) = PSWAP_TRIAL.lock() {
+                    *t = None;
+                }
+                crate::player_wear::clear_pswap_trial();
+                // the last pick belonged to the look just dropped: a later bump (the Eyes tab) must not show it again
+                crate::probe_logic::cancel_takeover_keeps();
                 if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
                     match crate::protag_swap_dress(None) {
                         Ok(lead) => {
                             clear_appearance_pick(lead);
                             crate::appearance::story_dropped(lead == "lucia");
-                            crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+                            crate::coll_dress::mark_player_pairs_stale();
+                            // If pswap queued an async take_off, let pswap's dress completion trigger the rebase
+                            // instead of rebasing onto the still-swapped outfit mid-flight.
+                            if !crate::pswap::wears::dress_pending() {
+                                crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+                            }
                             log(&format!("target: restore look: {lead} back to own look (Protagonist Swap)"));
+                            app.show_notice("Restoring your character's original look...", Tone::Good);
                         }
                         Err(e) => log(&format!("target: restore look: Protagonist Swap not reset: {e}")),
                     }
-                }
-                // the last pick belonged to the look just dropped: a later bump (the Eyes tab) must not show it again
-                crate::probe_logic::cancel_takeover_keeps();
-                // the appearance look is the played lead's: only theirs is restored from here
-                if !partner {
+                    if !partner && !crate::model_swap::playing_other() && !crate::pswap::wears::dress_pending() && crate::player_wear::request_mixed_body_repair() {
+                        app.show_notice("Restoring your character's original body and outfit...", Tone::Good);
+                    }
+                } else if !partner {
+                    // Only run the standalone appearance restorer when Protagonist Swap is not handling the lead;
+                    // running both simultaneously raced Jason's default look against stale `before_the_look` snapshots.
                     crate::appearance::request_restore();
                     if !crate::model_swap::playing_other() && crate::player_wear::request_mixed_body_repair() {
                         app.show_notice("Restoring your character's original body and outfit...", Tone::Good);
@@ -1917,43 +1955,49 @@ fn hover_pick_clear() {
     }
 }
 
-/// Active Sims 4 direct-sculpt handle drag state (UI thread, Face tab).
-struct ActiveFaceDrag {
-    v: u32,
-    twin: Option<u32>,
-    base: Vec<cac_body_pure::face::WarpPt>,
+/// Active Sims 4 anatomical zone drag state (UI thread, Face tab).
+struct ActiveZoneDrag {
+    map: cac_body_pure::face_mesh::ZoneDragMap,
+    base: cac_body_pure::face::Values,
     from_mx: f32,
     from_my: f32,
-    depth_t: f32,
-    wheel_depth: f32,
+    wheel_steps: f32,
 }
 
 #[derive(Default)]
 struct FaceSculptDrag {
-    drag: Option<ActiveFaceDrag>,
+    drag: Option<ActiveZoneDrag>,
     prev_left_down: bool,
 }
 
 impl FaceSculptDrag {
+    fn active(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn clear(&mut self) {
         self.drag = None;
         self.prev_left_down = false;
         let mut g = cac_body_pure::face::lock();
         g.sculpt_dragging = false;
         g.sculpt_dots.clear();
+        g.sculpt_guide = None;
     }
 
-    /// Processes direct face sculpt hover/drag/remove on the clear stage before camera orbit sees `pointer`.
-    /// Returns `true` when overlay handle dots changed and the canvas should redraw.
+    /// Processes Sims 4 direct face sculpt hover/drag/reset on the clear stage before camera orbit sees `pointer`.
+    /// Returns `true` when overlay reticle/badge changed and the canvas should redraw.
     fn step(&mut self, app: &cac_ui::app::App, pointer: &mut cac_render::cursor::PointerFrame, shift_held: bool) -> bool {
         use cac_body_pure::{face as fp, face_mesh as fm};
         let rect = app.face_sculpt_rect_px();
-        let (sculpt_on, mirror, model, warp) = {
+        let (sculpt_on, model, cur_values) = {
             let g = fp::lock();
-            (g.sculpt_on && g.enabled && g.ready, g.sculpt_mirror, g.model, g.warp.clone())
+            (g.sculpt_on && g.enabled && g.ready, g.model, g.values)
         };
         if !sculpt_on || rect.is_none() {
-            let had = self.drag.is_some() || !fp::lock().sculpt_dots.is_empty();
+            let had = self.drag.is_some() || {
+                let g = fp::lock();
+                !g.sculpt_dots.is_empty() || g.sculpt_guide.is_some()
+            };
             if had {
                 self.clear();
             } else {
@@ -1981,95 +2025,110 @@ impl FaceSculptDrag {
         let pos = pointer.pos;
         let in_stage = pos.is_some_and(|(x, y)| rect.contains(x, y));
         let norm = pos.map(|(x, y)| (x / cw, y / ch));
+        let body_size = cac_body_pure::shared::lock().ov.size.unwrap_or(1.0);
 
-        let mut dots_out: Option<Vec<fp::SculptDot>> = None;
-        let _ = crate::face_mesh::with_sculpt_mesh(|mesh_model, lm, orig, deformed| {
+        let mut guide_out: Option<Option<fp::SculptGuide>> = None;
+        let _ = crate::face_mesh::with_sculpt_mesh_ext(|mesh_model, lm, _orig, deformed, normals| {
             if mesh_model != model || deformed.is_empty() {
+                guide_out = Some(None);
                 return;
             }
             let pose = pose.resolve(lm);
-            let mut active_v: Option<u32> = None;
-            let mut hover_mesh_v: Option<u32> = None;
-            let mut latest_warp = warp.clone();
-
             if let Some(d) = self.drag.as_mut() {
-                active_v = Some(d.v);
                 if pointer.wheel != 0.0 {
-                    d.wheel_depth = (d.wheel_depth - pointer.wheel * 0.0025).clamp(-fp::WARP_REACH, fp::WARP_REACH);
+                    d.wheel_steps -= pointer.wheel;
                     pointer.wheel = 0.0;
                 }
-                if let Some((mx, my)) = norm {
-                    let (dmx, dmy, d_depth) = if shift_held {
-                        (0.0, 0.0, d.wheel_depth + (d.from_my - my) * 0.14)
-                    } else {
-                        (mx - d.from_mx, my - d.from_my, d.wheel_depth)
-                    };
-                    let move_d = fm::drag_delta_model(&cam, &pose, d.depth_t, dmx, dmy, d_depth);
-                    latest_warp = fm::apply_drag_handles(&d.base, d.v, d.twin, move_d);
-                    fp::ui_warp_set(latest_warp.clone());
+                let (sx, sy) = norm.unwrap_or((d.from_mx, d.from_my));
+                let (next_vals, readout) = fm::apply_zone_drag(
+                    &d.base,
+                    &d.map,
+                    sx - d.from_mx,
+                    sy - d.from_my,
+                    d.wheel_steps,
+                    shift_held,
+                );
+                for i in 0..fp::N {
+                    if (next_vals.0[i] - cur_values.0[i]).abs() > 1e-6 {
+                        fp::ui_set(i, next_vals.0[i]);
+                    }
                 }
+                let mut guide = fp::SculptGuide {
+                    sx,
+                    sy,
+                    zone: d.map.zone.label(),
+                    axes: d.map.axes,
+                    dragging: true,
+                    profile: d.map.profile,
+                    dirs: d.map.dirs(),
+                    readout: [0; 48],
+                    readout_len: 0,
+                };
+                guide.set_readout(&readout);
+                guide_out = Some(Some(guide));
                 pointer.left_down = false;
                 pointer.click = false;
             } else if in_stage {
                 if let Some((mx, my)) = norm {
-                    if let Some((v, depth_t, is_handle)) = fm::pick_vertex(deformed, lm, &latest_warp, &pose, &cam, mx, my) {
-                        if is_handle {
-                            active_v = Some(v);
+                    if let Some((v, _, _)) = fm::pick_vertex_with_normals(deformed, normals, lm, &[], &pose, &cam, mx, my, body_size) {
+                        if let Some(&p) = deformed.get(v as usize) {
+                            let p32 = [p[0] as f32, p[1] as f32, p[2] as f32];
+                            let zone = fm::classify_face_zone(p32, lm);
+                            let map = fm::zone_drag_map(zone, p32, lm, &pose, &cam, body_size);
+                            if pointer.right_click {
+                                for &k in zone.reset_keys() {
+                                    if let Some(idx) = fp::find(k) {
+                                        fp::ui_set(idx, 0.0);
+                                    }
+                                }
+                                pointer.right_click = false;
+                            } else if pointer.click || (left_down && !was_down) {
+                                self.drag = Some(ActiveZoneDrag {
+                                    map,
+                                    base: cur_values,
+                                    from_mx: mx,
+                                    from_my: my,
+                                    wheel_steps: 0.0,
+                                });
+                                fp::lock().sculpt_dragging = true;
+                                pointer.click = false;
+                                pointer.left_down = false;
+                            }
+                            let guide = fp::SculptGuide {
+                                sx: mx,
+                                sy: my,
+                                zone: map.zone.label(),
+                                axes: map.axes,
+                                dragging: self.drag.is_some(),
+                                profile: map.profile,
+                                dirs: map.dirs(),
+                                readout: [0; 48],
+                                readout_len: 0,
+                            };
+                            guide_out = Some(Some(guide));
                         } else {
-                            hover_mesh_v = Some(v);
+                            guide_out = Some(None);
                         }
-                        if pointer.right_click && is_handle {
-                            let twin = mirror.then(|| fm::across_vertex(orig, v));
-                            latest_warp.retain(|p| p.v != v && Some(p.v) != twin);
-                            fp::ui_warp_set(latest_warp.clone());
-                            pointer.right_click = false;
-                            active_v = None;
-                        } else if pointer.click || (left_down && !was_down) {
-                            let twin = mirror.then(|| fm::across_vertex(orig, v));
-                            self.drag = Some(ActiveFaceDrag {
-                                v,
-                                twin,
-                                base: latest_warp.clone(),
-                                from_mx: mx,
-                                from_my: my,
-                                depth_t,
-                                wheel_depth: 0.0,
-                            });
-                            fp::lock().sculpt_dragging = true;
-                            active_v = Some(v);
-                            hover_mesh_v = None;
-                            pointer.click = false;
-                            pointer.left_down = false;
-                        }
+                    } else {
+                        guide_out = Some(None);
                     }
+                } else {
+                    guide_out = Some(None);
                 }
+            } else {
+                guide_out = Some(None);
             }
-
-            let mut dots = Vec::with_capacity(latest_warp.len() + 1);
-            for w in &latest_warp {
-                let Some(&p) = deformed.get(w.v as usize) else { continue };
-                let Some((sx, sy, _)) = fm::project_world(&cam, fm::model_to_world(&pose, lm, p)) else { continue };
-                let kind = if active_v == Some(w.v) { 1 } else { 0 };
-                dots.push(fp::SculptDot { sx, sy, kind });
-            }
-            if let Some(hv) = hover_mesh_v {
-                if let Some(&p) = deformed.get(hv as usize) {
-                    if let Some((sx, sy, _)) = fm::project_world(&cam, fm::model_to_world(&pose, lm, p)) {
-                        dots.push(fp::SculptDot { sx, sy, kind: 2 });
-                    }
-                }
-            }
-            dots_out = Some(dots);
         });
-
-        if let Some(dots) = dots_out {
-            let mut g = fp::lock();
-            if g.sculpt_dots != dots {
-                g.sculpt_dots = dots;
-                return true;
+        let mut g = fp::lock();
+        let mut changed = !g.sculpt_dots.is_empty();
+        g.sculpt_dots.clear();
+        if let Some(next_guide) = guide_out {
+            if g.sculpt_guide != next_guide {
+                g.sculpt_guide = next_guide;
+                changed = true;
             }
         }
-        false
+        changed
     }
 }
 
@@ -2105,6 +2164,8 @@ fn pswap_trial_closed() {
         let changed = cur_state[lead] != (new_key, new_look) || cur_restore != new_restore;
         crate::player_wear::note_pswap_trial_reverted(lead, changed);
     }
+    crate::pswap::wears::invalidate_face_caches();
+    crate::preview_copy::invalidate_parked();
     crate::coll_dress::mark_player_pairs_stale();
     crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
     PSWAP_TRIAL_PUT_BACK.store(true, Relaxed);
@@ -2130,11 +2191,32 @@ pub(crate) fn body_of_key(key: u64) -> Option<Gender> {
 
 /// The lead can wear the person of `key` the Protagonist Swap way: same body, and a look of their own. The lead stays
 /// the lead, so their weapons, their items and the player's clothes keep working; a model change has none of them.
+/// Safe on the UI thread: reads the script-thread cache / static roster without invoking game functions off-thread.
 fn lead_can_wear(key: u64, lead_body: Option<Gender>) -> bool {
     crate::PROTAG_SWAP_LOADED.load(std::sync::atomic::Ordering::Relaxed)
         && matches!(lead_body, Some(Gender::Female | Gender::Male))
         && body_of_key(key) == lead_body
-        && crate::guard::guarded(|| crate::pswap::wears::looks_of(key)).ok().flatten().is_some_and(|l| l.2 > 0)
+        && crate::pswap::wears::looks_of_cached(key)
+            .map(|n| n > 0)
+            .unwrap_or_else(|| {
+                crate::STORY_CAST.get().is_some_and(|c| c.id_of(key).is_some())
+                    || crate::pswap::roster::ALL.iter().any(|c| c.2 == key)
+            })
+}
+
+/// Save/load teardown: clears pending trials and model preview handles from the previous session.
+pub(crate) fn on_save_load() {
+    if let Ok(mut t) = PSWAP_TRIAL.lock() {
+        *t = None;
+    }
+    PSWAP_TRIAL_PUT_BACK.store(false, Relaxed);
+    if let Ok(mut pv) = MODEL_PREVIEW.lock() {
+        *pv = None;
+    }
+    if let Ok(mut sa) = STAND_ASKED.lock() {
+        *sa = None;
+    }
+    OPEN_MODEL.store(0, Relaxed);
 }
 
 /// Puts the person of `key` on the edited lead (`lead_can_wear`). `goes_back`: the person played now comes off for it.
@@ -2294,6 +2376,10 @@ fn switch_back_look() {
     if let Some(g) = edited_lead() {
         crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
     }
+    if let Ok(mut t) = PSWAP_TRIAL.lock() {
+        *t = None;
+    }
+    crate::player_wear::clear_pswap_trial();
     if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
         match crate::protag_swap_dress(None) {
             Ok(lead) => {
@@ -2401,12 +2487,22 @@ fn model_ops(app: &mut App) {
                     continue;
                 }
                 ApplyRoute::RestoreOwnLead => {
+                    if let Some(g) = edited_lead() {
+                        crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
+                    }
+                    if let Ok(mut t) = PSWAP_TRIAL.lock() {
+                        *t = None;
+                    }
+                    crate::player_wear::clear_pswap_trial();
                     if pswap {
                         match crate::protag_swap_dress(None) {
                             Ok(lead) => {
                                 clear_appearance_pick(lead);
+                                crate::appearance::story_dropped(lead == "lucia");
                                 crate::coll_dress::mark_player_pairs_stale();
-                                crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+                                if !crate::pswap::wears::dress_pending() {
+                                    crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+                                }
                                 if playing_other {
                                     crate::model_swap::ask(crate::model_swap::Ask::SwitchBack);
                                 }

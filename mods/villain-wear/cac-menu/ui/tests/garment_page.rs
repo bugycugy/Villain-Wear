@@ -48,12 +48,20 @@ fn set(sources: usize, status: Status) {
 fn garment_studio_page() {
     // off: not on the rail, and the rail still ends with Settings
     gs::lock().enabled = false;
+    cac_core::menu_settings::ui_set(cac_core::menu_settings::SHOW_GARMENT_STUDIO, 0.0);
     let (app, _) = app_at(1920, 1080, 1.0);
     assert!(!app.tab_shown(Tab::Garment));
     assert_eq!(TABS.last().map(|t| t.0), Some(Tab::Settings));
     assert!(TABS.iter().position(|t| t.0 == Tab::Garment) < TABS.iter().position(|t| t.0 == Tab::Settings));
 
-    // on: reachable by mouse, lists the files, a pick and Make leave one request
+    // backend enabled but experimental toggle off: still hidden on the rail
+    set(3, Status::Idle);
+    let (app_hidden, _) = app_at(1920, 1080, 1.0);
+    assert!(!app_hidden.tab_shown(Tab::Garment));
+    drop(app_hidden);
+
+    // on + experimental setting enabled: reachable by mouse, lists the files, a pick and Make leave one request
+    cac_core::menu_settings::ui_set(cac_core::menu_settings::SHOW_GARMENT_STUDIO, 1.0);
     set(3, Status::Idle);
     let (mut app, mut cv) = app_at(1920, 1080, 1.0);
     assert!(app.tab_shown(Tab::Garment));
@@ -124,4 +132,5 @@ fn garment_studio_page() {
         }
     }
     gs::lock().enabled = false;
+    cac_core::menu_settings::ui_set(cac_core::menu_settings::SHOW_GARMENT_STUDIO, 0.0);
 }

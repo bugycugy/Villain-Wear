@@ -47,7 +47,7 @@ fn settings_is_last_on_the_rail_and_changes_apply_live() {
     // Experimental sliders is the page's last row; Fur hostility sits in the Furry section
     let general = (0..ms::DEFS.len())
         .filter(|i| !(NPC..=ms::WILDLIFE_RADIUS).contains(i) && !(ms::RANDOM_HAIR..=ms::RANDOM_COVERING).contains(i) && *i != ms::RANDOM_ACCESSORIES)
-        .filter(|&i| i != ms::EXPERIMENTAL_SLIDERS && i != ms::FUR_ANGER)
+        .filter(|&i| i != ms::EXPERIMENTAL_SLIDERS && i != ms::SHOW_GARMENT_STUDIO && i != ms::FUR_ANGER)
         .filter(|i| !ms::is_character_option(*i) && (*i != ms::NSFW || cac_core::addon::is_present()))
         .count();
     for _ in 0..general {

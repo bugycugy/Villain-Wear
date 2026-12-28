@@ -8,8 +8,9 @@
 //! (owner 12-12 run 9205). `invoke(hash, args)` calls the verified 1.0.2.1 native handlers from
 //! `profiles/natives.1.0.2.1.json` directly.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::time::{Duration, Instant};
 
 use crate::hook::{self, Regs};
 
@@ -202,12 +203,57 @@ fn title_tls_block_for_thread(thread: usize) -> Option<usize> {
     None
 }
 
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicU32 = AtomicU32::new(0);
+static PATCH: Mutex<Option<hook::Patch>> = Mutex::new(None);
+
+struct BusyGuard;
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, AcqRel);
+    }
+}
+
 unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
-    let thread = unsafe { (*regs).rcx as usize };
-    let base = crate::script_host::base();
-    let frame = if base == 0 { 0 } else { unsafe { ((base + FRAME_NUMBER) as *const u32).read_volatile() } };
-    // The interpreter hook sees every script entry; the result (more threads wanted) is not needed here.
-    let _ = crate::script_host::step(thread, frame, title_tls_block_for_thread);
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    BUSY.fetch_add(1, AcqRel);
+    let _busy = BusyGuard;
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let thread = unsafe { (*regs).rcx as usize };
+        let base = crate::script_host::base();
+        let frame = if base == 0 { 0 } else { unsafe { ((base + FRAME_NUMBER) as *const u32).read_volatile() } };
+        // The interpreter hook sees every script entry; the result (more threads wanted) is not needed here.
+        let _ = crate::script_host::step(thread, frame, title_tls_block_for_thread);
+    }));
+}
+
+/// Loader-lock safe atomic shutdown flag (called from DllMain `DLL_PROCESS_DETACH`).
+pub(crate) fn mark_unloading() {
+    UNLOADING.store(true, Release);
+    crate::script_host::set_attached(false);
+}
+
+/// Unhooks the script interpreter entry and drains any in-flight `on_interpret` callbacks (never call under Loader Lock).
+pub(crate) fn unload() {
+    UNLOADING.store(true, Release);
+    crate::script_host::set_attached(false);
+    let undo = PATCH.try_lock().ok().and_then(|p| p.as_ref().map(hook::undo));
+    if let Some(u) = undo {
+        if hook::write_live(&[u]).is_ok() {
+            if let Ok(mut p) = PATCH.try_lock() {
+                *p = None;
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while BUSY.load(Acquire) != 0 && Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -331,8 +377,15 @@ pub fn install_native_host(game: usize) {
     crate::log(&format!("vise_link: interpreter entry after {} ms: {case} (VISE {vise:?})", started.elapsed().as_millis()));
 
     match hook::hook_entry_chainable(entry, &SCRIPT_INTERPRET_HEAD, on_interpret, "vw_script_interpret") {
-        Ok((patch, chained)) => match hook::write_live(&[patch]) {
+        Ok((patch, chained)) => match hook::write_live(std::slice::from_ref(&patch)) {
             Ok(_) => {
+                if UNLOADING.load(Acquire) {
+                    let _ = hook::write_live(&[hook::undo(&patch)]);
+                    return;
+                }
+                if let Ok(mut slot) = PATCH.lock() {
+                    *slot = Some(patch);
+                }
                 crate::script_host::set_attached(true);
                 crate::log(&format!(
                     "vise_link: native script host active{} ({count} natives from {source})",

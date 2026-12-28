@@ -96,10 +96,13 @@ impl ControlsApi for DllControls {
                 return false;
             }
             let same = crate::pswap::settings::look(s.lead) == idx;
+            crate::pswap::wears::invalidate_face_caches();
+            crate::preview_copy::invalidate_parked();
             crate::pswap::settings::set_look(s.lead, idx);
             if same {
                 crate::pswap::wears::redress(s.lead);
             }
+            crate::coll_dress::mark_player_pairs_stale();
             crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
             return false;
         }
@@ -118,9 +121,16 @@ impl ControlsApi for DllControls {
     }
 
     fn save_outfit(&mut self) -> Result<usize, String> {
-        let Some(pieces) = crate::player_wear::published_pairs().filter(|p| !p.is_empty()) else {
+        let Some(raw_pieces) = crate::player_wear::published_pairs().filter(|p| !p.is_empty()) else {
             return Err("character look is not ready yet".into());
         };
+        let mut pieces = Vec::with_capacity(raw_pieces.len());
+        for p in raw_pieces {
+            let Some(item) = crate::saved_looks::normalize_saved_id(p.item) else { continue };
+            if !pieces.iter().any(|e: &cac_core::Piece| e.item == item) {
+                pieces.push(cac_core::Piece { item, pack: p.pack });
+            }
+        }
         let lead = active_lead_gender();
         let cw = crate::saved_looks::current_colourways();
         let mat = crate::saved_looks::current_mat_overrides();

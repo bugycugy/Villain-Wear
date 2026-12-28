@@ -504,7 +504,7 @@ impl App {
             self.note(cac_core::unavailable::NOTE, Tone::Warn);
             return;
         }
-        if !self.fits(m) {
+        if !self.can_try_or_wear(m) {
             self.note("Not compatible with this body", Tone::Warn);
             return;
         }
@@ -1084,7 +1084,7 @@ impl App {
         let raw_target = self.target_piece();
         let unloaded = raw_target.is_some_and(|p| self.unavailable.contains(&p.item));
         let unwearable_note = raw_target.and_then(|p| self.model_of_piece(p)).filter(|&m| models::is_unwearable_card(&self.models[m])).and_then(|m| self.models[m].note.clone());
-        let target = raw_target.filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.fits(m)));
+        let target = raw_target.filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.can_try_or_wear(m)));
         let why = if let Some(n) = unwearable_note.as_deref() { n } else if unloaded { cac_core::unavailable::NOTE } else { "Not compatible with this body" };
         if raw_target.is_some_and(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item)) && target.is_none() && self.note.as_ref().is_none_or(|n| n.0 != why) {
             self.note(why, Tone::Warn);

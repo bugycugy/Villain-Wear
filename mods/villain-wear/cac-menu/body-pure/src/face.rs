@@ -198,6 +198,57 @@ pub struct SculptDot {
     pub kind: u8,
 }
 
+/// In-game Direct Face Sculpt interaction style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SculptMode {
+    /// Sims 4 CAS style anatomical zone drag: hover/pull Jaw, Chin, Cheeks, Nose, Lips, Eyes, Ears, Head directly
+    /// (front view adjusts width/height; turning sideways adjusts forward/depth; drives the real face sliders live).
+    #[default]
+    Zones,
+    /// Free-form 3D vertex handle warp (`villain.fit` style).
+    Freeform,
+}
+
+/// Active Sims 4 zone reticle & floating tooltip published by the host for the Face tab viewport overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SculptGuide {
+    /// Normalized viewport position `[0..1, 0..1]` of the hovered/active zone anchor.
+    pub sx: f32,
+    pub sy: f32,
+    /// Anatomical zone name (e.g. `"Jaw"`, `"Nose Tip"`, `"Cheekbones"`, `"Lips"`, `"Eyes"`).
+    pub zone: &'static str,
+    /// Short active-axes hint (e.g. `"Width / Length"`, `"Forward / Height"`).
+    pub axes: &'static str,
+    /// True while left mouse button is actively dragging this zone.
+    pub dragging: bool,
+    /// True when the camera is turned to a side/profile view (drives depth/projection controls).
+    pub profile: bool,
+    /// Directional arrow flags: bit 0 = horizontal drag, bit 1 = vertical drag, bit 2 = scroll wheel / size.
+    pub dirs: u8,
+    /// Live formatted slider readout during drag (UTF-8 slice in `0..readout_len`).
+    pub readout: [u8; 48],
+    pub readout_len: u8,
+}
+
+impl SculptGuide {
+    pub fn set_readout(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(self.readout.len());
+        // Truncate cleanly on a UTF-8 char boundary.
+        let mut end = n;
+        while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+            end -= 1;
+        }
+        self.readout[..end].copy_from_slice(&bytes[..end]);
+        self.readout_len = end as u8;
+    }
+
+    pub fn readout_str(&self) -> &str {
+        let n = (self.readout_len as usize).min(self.readout.len());
+        std::str::from_utf8(&self.readout[..n]).unwrap_or("")
+    }
+}
+
 /// Most handles one head holds (the solve grows with the cube of this).
 pub const WARP_MAX: usize = 96;
 /// Longest move of one handle, metres: past this the lips and lids fold through the teeth and eyeballs.
@@ -525,12 +576,16 @@ pub struct FaceShared {
     pub warp: Vec<WarpPt>,
     /// In-game Sims 4 style direct face sculpt mode on the Face tab.
     pub sculpt_on: bool,
-    /// Symmetry across the midline (`x = 0`) when dragging face sculpt handles.
+    /// Direct sculpt style: Sims 4 anatomical zones (default) vs Freeform vertex warp.
+    pub sculpt_mode: SculptMode,
+    /// Symmetry across the midline (`x = 0`) when dragging freeform face sculpt handles.
     pub sculpt_mirror: bool,
-    /// True while a direct face sculpt drag is actively moving a handle (lowers mesh write debounce).
+    /// True while a direct face sculpt drag is actively moving a handle/zone (lowers mesh write debounce).
     pub sculpt_dragging: bool,
-    /// Projected handle/hover dots for the Face tab viewport overlay (published by host).
+    /// Projected handle/hover dots for Freeform mode (published by host).
     pub sculpt_dots: Vec<SculptDot>,
+    /// Active Sims 4 zone reticle & badge for Zones mode (published by host).
+    pub sculpt_guide: Option<SculptGuide>,
 }
 
 static FACE: Mutex<FaceShared> = Mutex::new(FaceShared {
@@ -543,9 +598,11 @@ static FACE: Mutex<FaceShared> = Mutex::new(FaceShared {
     loaded_rev: 0,
     warp: Vec::new(),
     sculpt_on: false,
+    sculpt_mode: SculptMode::Zones,
     sculpt_mirror: true,
     sculpt_dragging: false,
     sculpt_dots: Vec::new(),
+    sculpt_guide: None,
 });
 
 pub fn lock() -> MutexGuard<'static, FaceShared> {
@@ -599,6 +656,18 @@ pub fn ui_sculpt_set(on: bool) {
     if !on {
         g.sculpt_dragging = false;
         g.sculpt_dots.clear();
+        g.sculpt_guide = None;
+    }
+}
+
+/// UI: switches Direct Face Sculpt between Sims 4 anatomical zones and Freeform vertex warp.
+pub fn ui_sculpt_mode_set(mode: SculptMode) {
+    let mut g = lock();
+    if g.sculpt_mode != mode {
+        g.sculpt_mode = mode;
+        g.sculpt_dragging = false;
+        g.sculpt_dots.clear();
+        g.sculpt_guide = None;
     }
 }
 

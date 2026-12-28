@@ -337,11 +337,11 @@ fn chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str, 
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let thunk = alloc_sealed(entry, &entry_thunk(before, prologue, entry + prologue.len(), refuse))?;
         let mut jump = vec![0xE9];
         jump.extend(rel32(entry + 5, thunk)?);
@@ -360,17 +360,17 @@ pub fn hook_entry_rbx_chainable(entry: usize, prologue: &[u8], before: BeforeRbx
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let code = with_rbx_arg(before_thunk(before as usize, prologue, entry + prologue.len(), false))?;
         let thunk = alloc_sealed(entry, &code)?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let code = with_rbx_arg(before_thunk(before as usize, &[], det.target, false))?;
@@ -385,16 +385,16 @@ pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Bef
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let thunk = alloc_sealed(entry, &before_thunk(before as usize, prologue, entry + prologue.len(), true))?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let thunk = alloc_sealed(entry, &before_thunk(before as usize, &[], det.target, true))?;
@@ -525,17 +525,17 @@ pub fn hook_entry_after_chainable(
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let code = after_stub(0, after as usize, prologue, entry + prologue.len());
         let thunk = alloc_sealed(entry, &code)?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let code = after_stub(0, after as usize, &[], det.target);

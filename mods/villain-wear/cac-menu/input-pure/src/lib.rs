@@ -619,6 +619,7 @@ pub struct InputSink {
     scanning: AtomicBool,
     scan_prev: [AtomicU64; 4],
     pad_buttons: AtomicU32,
+    pad_pressed: AtomicU32,
     pad_triggers: AtomicU32,
     pad_left: AtomicU32,
     pad_right: AtomicU32,
@@ -658,6 +659,7 @@ impl InputSink {
             scanning: AtomicBool::new(false),
             scan_prev: [const { AtomicU64::new(0) }; 4],
             pad_buttons: AtomicU32::new(0),
+            pad_pressed: AtomicU32::new(0),
             pad_triggers: AtomicU32::new(0),
             pad_left: AtomicU32::new(0),
             pad_right: AtomicU32::new(0),
@@ -858,7 +860,9 @@ impl InputSink {
     }
 
     pub fn set_pad(&self, s: xinput::PadState) {
-        self.pad_buttons.store(s.buttons as u32, Relaxed);
+        let cur = s.buttons as u32;
+        let prev = self.pad_buttons.swap(cur, AcqRel);
+        self.pad_pressed.fetch_or(cur & !prev, AcqRel);
         self.pad_triggers.store(s.lt as u32 | (s.rt as u32) << 8, Relaxed);
         self.pad_left.store(s.lx as u16 as u32 | (s.ly as u16 as u32) << 16, Relaxed);
         self.pad_right.store(s.rx as u16 as u32 | (s.ry as u16 as u32) << 16, Relaxed);
@@ -884,9 +888,9 @@ impl InputSink {
         self.sdl_pressed.fetch_or(mask & !before, AcqRel);
     }
 
-    /// The SDL presses since the last call, as XInput button bits.
+    /// The SDL and XInput pad presses since the last call, as XInput button bits.
     pub fn take_sdl_presses(&self) -> u16 {
-        sdl_to_xinput(self.sdl_pressed.swap(0, AcqRel))
+        sdl_to_xinput(self.sdl_pressed.swap(0, AcqRel)) | (self.pad_pressed.swap(0, AcqRel) as u16)
     }
 
     pub fn set_sdl_axis(&self, index: i32, value: i16) {

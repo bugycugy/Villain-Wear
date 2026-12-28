@@ -394,8 +394,9 @@ pub const RESTORE_PER_TICK: usize = 16;
 /// A new copy is dressed as the player before the first preview, for at most this many ticks (owner 12-10 r17p:
 /// "default jason gets loaded still": the base went on 6 a tick and only between previews, so it never caught up).
 pub const DRESS_TICKS: u16 = 24;
-/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway.
-pub const REBASE_TIMEOUT_MS: u64 = 1500;
+/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway
+/// (matches `pswap::wears::DRESS_RETRY_TICKS = 300` at 60 fps so preview never snapshots pre-swap World Jason).
+pub const REBASE_TIMEOUT_MS: u64 = 5000;
 /// Refusals of one base piece before it is given up (about 15 s at the takeover's 500 ms tick).
 pub const RESTORE_REFUSALS: u8 = 30;
 /// Ticks a base piece may take to load before it is given up (about 15 s at the takeover's 500 ms tick).

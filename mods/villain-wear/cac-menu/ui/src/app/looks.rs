@@ -376,16 +376,9 @@ impl App {
     /// A random hair colour on the copy (kept with Keep like any hair colour).
     pub(super) fn random_hair_colour(&mut self) {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let rnd = |k: u64, n: u64| cac_core::wardrobe_reset::random_index(n as usize, seed ^ k).unwrap_or(0) as i32;
-        // one of the title's hair colours (the hair panel's deck); a free colour only when the palette is not loaded
-        let deck: Vec<[u8; 3]> = self.fur_palettes.hair_deck().into_iter().flat_map(|(_, v)| v).map(|s| s.mid).collect();
-        let hair = match deck.get(rnd(10, deck.len().max(1) as u64) as usize) {
-            Some(c) => {
-                let (h, s, v) = cac_body_pure::haircol::hsv(c[0], c[1], c[2]);
-                cac_body_pure::haircol::HairCol { h, s, v, ..Default::default() }
-            }
-            None => cac_body_pure::haircol::HairCol { h: rnd(11, 360), s: 25 + rnd(12, 70), v: 20 + rnd(13, 75), ..Default::default() },
-        };
+        let swatches = cac_body_pure::haircol::SALON_SWATCHES;
+        let idx = cac_core::wardrobe_reset::random_index(swatches.len(), seed ^ 10).unwrap_or(0);
+        let hair = swatches[idx].to_haircol();
         let _ = cac_body_pure::haircol::ui_try(0, hair);
     }
 
@@ -678,6 +671,15 @@ impl App {
         // the catalog knows each hairstyle's body; the game's own answer is asked once a session, so one early no hid a
         // good hairstyle until the next start (dexter, Frosty 12-23)
         model.gender.fits(body) && (hair || !model.items.iter().all(|i| self.refused.contains(i)))
+    }
+
+    /// True when the card can be previewed or worn on the current body. Turning off `Fits my body` unlocks
+    /// cross-gender hairstyles and facial hair even without the optional hair remesh pack (`villain-wear-meshpatch`),
+    /// while incompatible garments stay blocked.
+    pub(crate) fn can_try_or_wear(&self, m: usize) -> bool {
+        self.fits(m)
+            || (!self.fits_body
+                && matches!(self.models[m].category.as_str(), "Hairstyles" | "Facial Hair"))
     }
 
     /// The items the game refused for the loaded body (replaces the previous set; the grid rebuilds).

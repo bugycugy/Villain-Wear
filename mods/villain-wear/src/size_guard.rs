@@ -74,6 +74,16 @@ pub(crate) fn forget(ped: usize) {
     }
 }
 
+/// Save/load teardown: forget any watched ped pointer from the previous session.
+pub(crate) fn on_save_load() {
+    if WATCHED.swap(0, AcqRel) != 0 {
+        FLOOR_GEN.fetch_add(1, AcqRel);
+    }
+    if let Ok(mut last) = LAST.try_lock() {
+        last.clear();
+    }
+}
+
 pub(crate) fn watched(ped: usize) -> bool {
     ped != 0 && WATCHED.load(Acquire) == ped
 }

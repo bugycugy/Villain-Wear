@@ -1374,6 +1374,7 @@ pub fn tick() {
         }
     }
     let mut others_strands: Option<Option<HashSet<usize>>> = None;
+    let mut wrote_hair_strand = false;
     for sc in &strand_found {
         let c = &sc.cand;
         if !has_active_row_for(d, c.kind, c.n, fc_live, any_mr1) {
@@ -1478,6 +1479,8 @@ pub fn tick() {
         } else if ml::is_fursuit_tail_row(row) {
             let sh = ml::tail_shift(chest);
             (c.body, ml::shift_strand_payload(&lp.payload, row.n, sh))
+        } else if ml::is_fr1_to_mr1_hair_row(row) {
+            (c.body, ml::clear_fr1_to_mr1_hair_strands(&lp.payload, row.n))
         } else {
             match ml::plan(row, &cfg, &lp.payload, None, c.body) {
                 Ok(x) => x,
@@ -1515,12 +1518,19 @@ pub fn tick() {
                 st.strand_note_said = true;
                 crate::log("mesh_patch_strand: wrote strand points via mem::write_bytes (GPU twin notified); if strand sim cached rest points at equip, toggle the item once to rebuild");
             }
-            if !ml::is_hair_row(row) {
+            if ml::is_hair_row(row) {
+                wrote_hair_strand = true;
+            } else {
                 st.items.applied(&format!("{:08x}", sc.item), c.at, now);
             }
             st.ours.push(Ours { block: c.at, at, row: i, is_mix: false, orig, put: bytes, missing_since: None, model: 0, held: true });
             apply_strand_mix(d, st, &vmas, c.at, &again, i, sc.item);
         }
+    }
+    // Hair strand sim caches rest points when the item equips; bump the preview copy once after patching so the
+    // retargeted scalp fit shows right away inside the menu without needing close/reopen.
+    if wrote_hair_strand && crate::preview_copy::WANT.load(Relaxed) {
+        crate::probe_logic::bump_takeover_pick();
     }
     if shared_n == 0 {
         st.shared_left = 0;

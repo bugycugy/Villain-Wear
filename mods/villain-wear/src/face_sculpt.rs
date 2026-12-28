@@ -926,7 +926,9 @@ unsafe extern "win64" fn pose_cb(skel: usize) {
         let res = crate::guard::guarded(|| apply(set.skel, set.extra_slot, &mut body));
         drop(body);
         if let Err(f) = res {
-            let _ = LIVE.compare_exchange(p, std::ptr::null_mut(), AcqRel, Relaxed);
+            if LIVE.compare_exchange(p, std::ptr::null_mut(), AcqRel, Relaxed).is_ok() {
+                retire_ptr(p, crate::preview_copy::now_ms());
+            }
             if FAULTS.fetch_add(1, Relaxed) == 0 {
                 FAULT_CODE.store(f.code, Relaxed);
                 FAULT_ADDR.store(f.address, Relaxed);
@@ -943,7 +945,9 @@ unsafe extern "win64" fn pose_cb(skel: usize) {
                 let res = crate::guard::guarded(|| apply(set.skel, set.extra_slot, &mut body));
                 drop(body);
                 if let Err(f) = res {
-                    let _ = slot.compare_exchange(ep, std::ptr::null_mut(), AcqRel, Relaxed);
+                    if slot.compare_exchange(ep, std::ptr::null_mut(), AcqRel, Relaxed).is_ok() {
+                        retire_ptr(ep, crate::preview_copy::now_ms());
+                    }
                     if FAULTS.fetch_add(1, Relaxed) == 0 {
                         FAULT_CODE.store(f.code, Relaxed);
                         FAULT_ADDR.store(f.address, Relaxed);
@@ -1731,6 +1735,49 @@ pub fn place_early(game: usize) {
         // Join PengVIn's detour chain early when available; on Windows / non-chain hosts, defer S_POSE_JOB & S_COPY_JOB
         // until height actually differs from 1.0 so Kerosene's own height hooks always see original prologues.
         install_hl_hooks_chain_only(game);
+    }
+}
+
+/// Save-load teardown: detaches `LIVE` and `EXTRA` bindings (safely retiring old pointers), zeroes
+/// hip-lift skeleton/owner latches, clears `HL` frame tracking, and resets script-thread ped state so
+/// callbacks never dereference pre-load skeleton pointers across a save reload.
+pub(crate) fn on_save_load() {
+    let now = crate::preview_copy::now_ms();
+    HL_SKEL.store(0, Release);
+    HL_OWNER.store(0, Release);
+    HL_SEATED.store(false, Relaxed);
+    HIP_LIFT.store(0, Release);
+    HIP_RAISE.store(0, Release);
+    HL_NOW.store(0, Release);
+    STALE.store(false, Relaxed);
+    if let Some(mut hl) = HL.try_lock_spins(4096) {
+        hl.clear_all();
+    }
+    let old_live = LIVE.swap(std::ptr::null_mut(), AcqRel);
+    retire_ptr(old_live, now);
+    unpublish_all_extra(now);
+    if let Ok(mut guard) = ST.try_lock() {
+        if let Some(st) = guard.as_mut() {
+            st.ped = 0;
+            st.model = 0;
+            st.skel = 0;
+            st.bound_rev = u64::MAX;
+            st.next_check = 0;
+            st.dirty_at = None;
+            st.proof_at = None;
+            st.had_copy = false;
+            st.partial = None;
+            st.trim = cf::FeetTrim::default();
+            st.trim_ped = 0;
+            st.hip_probe_ped = 0;
+            st.hip_probe_next = 0;
+            st.hip_probe_seated = false;
+            for x in &mut st.extras {
+                *x = ExtraSlot::default();
+            }
+            st.next_extra_scan = 0;
+            st.model_cache.clear();
+        }
     }
 }
 

@@ -127,8 +127,10 @@ impl App {
             return false;
         }
         // owner 12-13: clothing without a game capture (the blank white mesh renders) mostly does not draw on the
-        // character; hidden until retested. "Show unnamed" shows them again.
-        if self.tab == Tab::Clothing && !models::is_reset_card(m) && !models::is_outfit_category(&m.category) && crate::capture_cache::has_capture(&m.items) == Some(false) {
+        // character; hidden until retested. "Show unnamed" shows them again. Custom Garment Studio kits
+        // (0xFFFB_5000..=0xFFFB_53FF) never appear in shipped cards.pack and stay visible.
+        let is_garment_kit = m.items.iter().any(|&x| (0xFFFB_5000..=0xFFFB_53FF).contains(&x));
+        if self.tab == Tab::Clothing && !is_garment_kit && !models::is_reset_card(m) && !models::is_outfit_category(&m.category) && crate::capture_cache::has_capture(&m.items) == Some(false) {
             return true;
         }
         !m.items.is_empty() && !self.hidden.is_empty() && m.items.iter().all(|&x| self.bare_hidden(x) || self.hidden.contains(&x))
@@ -398,23 +400,28 @@ impl App {
         g.chips_clip = Rect::new(x0, y, iw, cy + CHIP_H - y);
         g.chips_total_w = iw;
         y = cy + CHIP_H + 10.0;
-        // toggles and count
+        // toggles and count (wrap toggles onto a second row when the panel is too narrow)
         let mut tx0 = x0;
+        let mut ty = y;
         if Self::dye_tab(self.tab) && crate::garment_dye_panel::enabled() {
             let label = if self.garment_dye_shown() { "< Back" } else { "Garment Dye" };
             let bw = (tx.measure(label, Weight::Semibold, T_CAPTION + 2.0) + if self.garment_dye_shown() { 36.0 } else { 54.0 }).max(116.0);
-            g.garment_dye_btn = Some(Rect::new(tx0, y, bw, 38.0));
+            g.garment_dye_btn = Some(Rect::new(tx0, ty, bw, 38.0));
             tx0 += bw + 8.0;
         }
         // the fourth, "Show unavailable", only on a tab that holds a card the game does not load (owner 12-11)
         let n_toggles = if self.area().is_some_and(|a| self.area_has_unavailable(a)) { 4 } else { 3 };
         for label in &TOGGLE_LABELS[..n_toggles] {
             let tw = tx.measure(label, Weight::Regular, T_CAPTION + 2.0) + 64.0;
-            g.toggles.push(Rect::new(tx0, y, tw, 38.0));
+            if tx0 > x0 && tx0 + tw > x0 + iw {
+                tx0 = x0;
+                ty += 46.0;
+            }
+            g.toggles.push(Rect::new(tx0, ty, tw, 38.0));
             tx0 += tw + 8.0;
         }
-        g.count = Rect::new(tx0, y, x0 + iw - tx0, 38.0);
-        y += 38.0 + 10.0;
+        g.count = Rect::new(tx0, ty, (x0 + iw - tx0).max(0.0), 38.0);
+        y = ty + 38.0 + 10.0;
         // wearing now
         let area = self.area().unwrap();
         // the edited character's own pieces: the host's record when it has one (owner 12-12: after Edit Jason the
@@ -510,16 +517,19 @@ impl App {
             }
             if shown < worn.len() || self.wear_all {
                 // not everything fits: the rest is one tap away through the "In this look" filter
-                let last = y + (row.min(rows - 1)) as f32 * 58.0;
-                let r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
-                // only when something is cut off: a fully shown list keeps every chip (the button then reads "Show less")
+                let mut last = y + (row.min(rows - 1)) as f32 * 58.0;
+                let mut r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
                 if shown < worn.len() {
                     g.wear.retain(|(_, rr)| !(rr.y > last - 8.0 && rr.right() > r.x - 10.0));
+                } else if g.wear.iter().any(|(_, rr)| rr.y > last - 8.0 && rr.right() > r.x - 10.0) {
+                    // All chips shown and the last row reaches "Show less": place "Show less" on its own line below.
+                    row = (row + 1).min(rows);
+                    last = y + row as f32 * 58.0;
+                    r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
                 }
                 g.wear_more = Some((worn.len() - g.wear.len(), r));
-                row = row.min(rows - 1);
             }
-            y += 58.0 * (row.min(rows - 1) + 1) as f32 + 6.0;
+            y += 58.0 * (row.min(rows) + 1) as f32 + 6.0;
         }
         // grid and the variation strip; with garment renders the note about them sits under the grid, in its own band
         let swatch_mode = self.category.as_deref().is_some_and(models::is_swatch_category);
@@ -907,7 +917,7 @@ impl App {
             }
         }
         if self.area().is_some() {
-            let tall = |r: &Rect| Rect::new(r.x, r.y - (56.0 - r.h).max(0.0) / 2.0, r.w, r.h.max(56.0));
+            let tall = |r: &Rect| Rect::new(r.x, r.y - ((48.0 - r.h).max(0.0) / 2.0).min(5.0), r.w, (r.h + 10.0).min(48.0).max(r.h));
             if g.garment_dye_btn.is_some_and(|r| r.contains(x, y)) {
                 return Hit::GarmentDyeBtn;
             }
@@ -935,14 +945,14 @@ impl App {
                     return Hit::Toggle(i);
                 }
             }
+            if g.wear_more.is_some_and(|(_, r)| r.contains(x, y)) {
+                return Hit::WearMore;
+            }
             for (p, r) in &g.wear {
                 // owner 12-13: the whole chip: hovering it previews the look without the piece, a click takes it off
                 if r.contains(x, y) {
                     return Hit::Wear(*p);
                 }
-            }
-            if g.wear_more.is_some_and(|(_, r)| r.contains(x, y)) {
-                return Hit::WearMore;
             }
             for r in &g.empty_btns {
                 if r.contains(x, y) {

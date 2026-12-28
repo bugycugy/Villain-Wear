@@ -76,7 +76,9 @@ pub const CARDS_PER_ROW: usize = 27;
 /// Keep Wear look locked instead of letting missions, trunk, wardrobe, mirror, salon & stores update it (off by
 /// default: Wear items still stay through cutscenes, while normal in-game changes update properly).
 pub const KEEP_WEAR_LOOK: usize = 28;
-pub const COUNT: usize = 29;
+/// Show the experimental Garment Studio tab on the left rail (off by default to keep the menu clean for regular users).
+pub const SHOW_GARMENT_STUDIO: usize = 29;
+pub const COUNT: usize = 30;
 /// A lead's fighting moves with the character's body: theirs own, the other lead's, or the character's.
 const MOVES: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Own", "Other lead's", "Character's"] };
 
@@ -125,6 +127,7 @@ pub const DEFS: [Def; COUNT] = [
     Def { key: "random_accessories", label: "Random look: accessories", help: "Always keep: worn accessories stay (random ones if none). Never change: left alone", kind: RULE, default: 0.0 },
     Def { key: "cards_per_row", label: "Cards per row", help: "Fewer, larger cards or more, smaller ones", kind: PER_ROW, default: 4.0 },
     Def { key: "keep_wear_look", label: "Keep Wear look", help: "Off (default): stays through cutscenes; missions, trunk, wardrobe, mirror, salon & stores update", kind: Kind::Toggle, default: 0.0 },
+    Def { key: "show_garment_studio", label: "Garment Studio (experimental)", help: "Show the Garment Studio tab on the left rail to import and fit custom 3D garments", kind: Kind::Toggle, default: 0.0 },
 ];
 
 /// What a Random look does with one group of categories.
@@ -488,11 +491,11 @@ mod tests {
         let v = Values::default();
         assert!(!v.on(NPC) && !v.on(POLICE) && !v.on(WILDLIFE));
         assert_eq!((v.get(NPC_RADIUS), v.get(POLICE_RADIUS), v.get(WILDLIFE_RADIUS)), (20.0, 30.0, 15.0));
-        // on by default: everything but fur hostility, the mask vignette, NSFW content, the experimental sliders, and Keep Wear look
+        // on by default: everything but fur hostility, the mask vignette, NSFW content, the experimental sliders, Keep Wear look, and Garment Studio
         for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| d.kind == Kind::Toggle) {
             assert_eq!(
                 v.on(i),
-                ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS, KEEP_WEAR_LOOK].contains(&i),
+                ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS, KEEP_WEAR_LOOK, SHOW_GARMENT_STUDIO].contains(&i),
                 "{}",
                 d.key
             );

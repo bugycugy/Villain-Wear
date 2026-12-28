@@ -299,7 +299,11 @@ impl App {
             // what is worn now is where Reset goes back to (owner 12-17)
             self.start = self.view.committed.clone();
             // the kept hair colour goes on the lead's own ped (a colour tried and not kept yet is kept first)
-            let lead = cac_body_pure::haircol::lock().edit_lead;
+            let lead = cac_body_pure::haircol::lock().edit_lead.or(Some(if self.body == Gender::Female {
+                cac_body_pure::haircol::LUCIA
+            } else {
+                cac_body_pure::haircol::JASON
+            }));
             if let Some(l) = lead {
                 cac_body_pure::haircol::ui_keep();
                 cac_body_pure::haircol::commit_wear(l);
@@ -357,6 +361,8 @@ impl App {
         if self.wear_on_close {
             self.wear_on_close = false;
             self.wear_confirm = None;
+            self.full_reset = false;
+            cac_body_pure::garment_rgb::lock().trials = Some(false);
             return true;
         }
         if self.mb_confirm.is_some() {
@@ -481,12 +487,16 @@ impl App {
                 }
             }
         }
+        let worn_all: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
         if let Some(lead) = self.colourway_lead.or_else(|| cac_core::colourway::Lead::of_body(self.body)) {
-            let worn: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
             look.colourways =
-                self.colourways.of_lead(lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn, *i)).collect();
+                self.colourways.of_lead(lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i)).collect();
         }
-        look.mat_overrides = self.mat_overrides.entries().collect();
+        look.mat_overrides = self
+            .mat_overrides
+            .entries()
+            .filter(|(i, _, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i))
+            .collect();
         Some(look)
     }
 

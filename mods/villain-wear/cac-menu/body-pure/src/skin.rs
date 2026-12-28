@@ -91,7 +91,8 @@ pub struct Track {
 }
 
 impl Track {
-    pub fn step(&mut self, want: i32, read: Option<f32>) -> Act {
+    /// Steps a tracker on an arbitrary native range `0.0..=max` (1.0 for wetness, 100.0 for `PED::SET_PED_SWEAT`).
+    pub fn step_scaled(&mut self, want: i32, read: Option<f32>, max: f32) -> Act {
         let read = read.filter(|r| r.is_finite());
         if want > 0 {
             if !self.on {
@@ -101,7 +102,7 @@ impl Track {
                 }
                 self.on = true;
             }
-            Act::Put(want.clamp(1, 100) as f32 / 100.0)
+            Act::Put((want.clamp(1, 100) as f32 * max) / 100.0)
         } else if self.on {
             self.on = false;
             if self.known { Act::Restore(self.base) } else { Act::Restore(0.0) }
@@ -113,9 +114,29 @@ impl Track {
             Act::Idle
         }
     }
-    /// The base as a percent for the slider text (-1 unknown).
+    /// Wetness step (`0.0..=1.0`).
+    pub fn step(&mut self, want: i32, read: Option<f32>) -> Act {
+        self.step_scaled(want, read, 1.0)
+    }
+    /// Sweat step (`PED::SET_PED_SWEAT` takes `0.0..=100.0`, NOT `0.0..=1.0`).
+    pub fn step_sweat(&mut self, want: i32, read: Option<f32>) -> Act {
+        self.step_scaled(want, read, 100.0)
+    }
+    /// The base as a percent for the slider text (-1 unknown) given native range `0.0..=max`.
+    pub fn own_pct_of(&self, max: f32) -> i32 {
+        if self.known && max > 0.0 {
+            (self.base * (100.0 / max)).round().clamp(0.0, 100.0) as i32
+        } else {
+            -1
+        }
+    }
+    /// The base wetness (0..1) as a percent for the slider text (-1 unknown).
     pub fn own_pct(&self) -> i32 {
-        if self.known { (self.base * 100.0).round().clamp(0.0, 100.0) as i32 } else { -1 }
+        self.own_pct_of(1.0)
+    }
+    /// The base sweat (`0..100` from `_GET_PED_SWEAT`) directly as a percent (-1 unknown).
+    pub fn own_sweat_pct(&self) -> i32 {
+        self.own_pct_of(100.0)
     }
 }
 
@@ -410,6 +431,21 @@ mod tests {
         assert_eq!(u.step(0, None), Act::Restore(0.0));
         assert_eq!(u.step(500, None), Act::Put(1.0));
         assert_eq!(Track::default().step(0, Some(f32::NAN)), Act::Idle);
+    }
+
+    #[test]
+    fn sweat_track_uses_0_to_100_native_scale() {
+        let mut s = Track::default();
+        assert_eq!(s.step_sweat(0, Some(25.0)), Act::Idle);
+        assert_eq!(s.own_sweat_pct(), 25);
+        assert_eq!(s.step_sweat(60, Some(25.0)), Act::Put(60.0));
+        // Reading back our own 60.0 while active does not clobber base 25.0
+        assert_eq!(s.step_sweat(60, Some(60.0)), Act::Put(60.0));
+        assert_eq!(s.own_sweat_pct(), 25);
+        assert_eq!(s.step_sweat(0, Some(60.0)), Act::Restore(25.0));
+        assert_eq!(s.step_sweat(0, Some(25.0)), Act::Idle);
+        assert_eq!(s.step_sweat(500, None), Act::Put(100.0));
+        assert_eq!(Track::default().own_sweat_pct(), -1);
     }
 
     #[test]

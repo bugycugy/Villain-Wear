@@ -8,6 +8,7 @@ pub const AUTHOR_CREDIT: &str = "Villain Wear by Villain (Villain-GH) <https://g
 pub static AUTHOR_CREDIT_BYTES: &[u8] = b"Villain Wear by Villain (Villain-GH) <https://github.com/Villain-GH> - GPL-3.0-or-later\0";
 
 mod hotkeys;
+mod eye_save_guard;
 mod platform;
 mod perf_log;
 mod data_files;
@@ -418,6 +419,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
 
     let data_dir = DATA_DIR.get().map(PathBuf::as_path);
     voice_mod::init(mod_dir(), data_dir);
+    eye_save_guard::ensure_installed(game);
     startup::configure_features(game, &cfg, frame_hook_on, false, parse_builtin_swap(&cfg), data_dir);
 
     if frame_hook_on && frame::code_ready(game) {
@@ -507,6 +509,7 @@ impl NativeMod for VillainWearMod {
         STOP.store(true, Ordering::Release);
         render::dxgi_hook::uninstall();
         capture::shutdown();
+        fur_larp::shutdown();
         vise_link::shutdown();
         addon_events::shutdown();
         addon_host::unload();
@@ -519,6 +522,7 @@ impl NativeMod for VillainWearMod {
         testkit::fur_probe::unload();
         pack_hold::unload();
         add_items::unload();
+        eye_save_guard::unload();
         face_mesh::unload();
         face_sculpt::unload();
         hair_hit::unload();
@@ -766,24 +770,29 @@ mod makeup_catalog_tests {
 
 #[cfg(test)]
 mod unload_parity_tests {
-    /// 12-19 audit: the PengVIn shutdown skipped mesh_patch/add_items/pack_hold/world_freeze/preview_copy unloads the
-    /// Windows detach path runs, so a Linux unload left patched strand/vertex bytes and a detached twin record in the
-    /// title. Every `<module>::unload()` the Windows detach calls must also be called by the Linux shutdown (or be
-    /// listed here as a platform-only module).
+    /// Linux `VillainWearMod::shutdown()` runs outside any OS loader lock and must cleanly restore every hook and patch
+    /// module (including every module Windows touches in `DLL_PROCESS_DETACH`).
+    /// Windows `DLL_PROCESS_DETACH` runs under the Win32 OS Loader Lock, so it must stay loader-lock safe (atomic
+    /// shutdown flags only — never invoking `hook::write_live` / `SuspendThread` or game engine locks inside `DllMain`).
     #[test]
     fn linux_shutdown_unloads_every_module_the_windows_detach_unloads() {
-        // iris_native, tex_native: the Windows engine texture backends (Linux draws through PengVIn's texture_override)
         const WINDOWS_ONLY: &[&str] = &["iris_native", "tex_native"];
+        const LINUX_FULL_UNLOADS: &[&str] = &[
+            "addon_host", "mat_override", "pack_hold", "add_items", "eye_save_guard", "face_mesh",
+            "face_sculpt", "hair_hit", "grillz", "mesh_patch", "garment_rgb", "frame", "pswap",
+            "section_cam", "item_alias", "item_tables", "fur_copies", "skin_tone", "lead_inventory",
+            "tattoo_stack", "world_freeze", "preview_copy", "truekeys_compat",
+        ];
         let unloads = |src: &str| -> Vec<String> {
             src.lines()
                 .map(str::trim)
-                // mat_override::shutdown() stops its worker and then calls its own unload()
                 .filter_map(|l| l.strip_suffix("::unload();").or_else(|| l.strip_suffix("::shutdown();").filter(|m| *m == "mat_override")))
                 .map(|m| m.rsplit("::").next().unwrap_or(m).to_string())
                 .collect()
         };
         let win = include_str!("../windows/src/lib.rs");
         let detach = &win[win.find("DLL_PROCESS_DETACH").expect("windows detach path")..];
+        let detach = &detach[..detach.find("\n    }\n").expect("end of detach")];
         let linux = include_str!("lib.rs");
         let shutdown = &linux[linux.find("fn shutdown(&self)").expect("linux shutdown")..];
         let shutdown = &shutdown[..shutdown.find("\n    }\n").expect("end of shutdown")];
@@ -795,8 +804,14 @@ mod unload_parity_tests {
             }
             assert!(linux_list.contains(m), "Linux shutdown does not call {m}::unload() (Windows detach does)");
         }
-        for m in &linux_list {
-            assert!(win_list.contains(m), "Windows detach does not call {m}::unload() (Linux shutdown does)");
+        for m in LINUX_FULL_UNLOADS {
+            assert!(linux_list.iter().any(|x| x == m), "Linux shutdown missing {m}::unload()");
+        }
+        for unsafe_in_loader_lock in ["pswap", "section_cam", "face_sculpt", "frame", "iris_native", "tex_native"] {
+            assert!(
+                !win_list.iter().any(|x| x == unsafe_in_loader_lock),
+                "Windows DLL_PROCESS_DETACH must not call {unsafe_in_loader_lock}::unload() under Loader Lock"
+            );
         }
     }
 }

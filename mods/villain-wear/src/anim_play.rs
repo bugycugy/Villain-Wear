@@ -237,6 +237,17 @@ fn nails_pose() -> Option<Clip> {
     on.then(|| if crate::probe_logic::edited_body() == Some(cac_core::Gender::Male) { STILL_MALE } else { STILL_FEMALE })
 }
 
+/// Face Sculpt tab still pose (owner 12-28: "Make him stay perfectly still in the face sculpt tab"):
+/// locks the preview copy in the frozen standing mirror pose (`STILL_MALE` / `STILL_FEMALE` at `POSE_START`)
+/// so the head and body do not sway or shift while sculpting facial zones.
+pub static FACE_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn face_pose() -> Option<Clip> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = NAILS_POSE_ON.load(Relaxed) && FACE_TAB.load(Relaxed);
+    on.then(|| if crate::probe_logic::edited_body() == Some(cac_core::Gender::Male) { STILL_MALE } else { STILL_FEMALE })
+}
+
 /// The makeup pose (owner 12-11: the copy "randomly jostling around" in the makeup view): while the Makeup category is
 /// open (`MAKEUP_TAB`), the copy holds a mirror pose instead of the tab's animation, the same way as the nail pose.
 /// Women: "Mirror Oversink Lipstick" scenario base clip; men: "Mirror Tall" (men have no lipstick scenario). Clips from
@@ -361,9 +372,9 @@ fn grillz_mouth_release(present: Option<H>) {
     }
 }
 
-/// A held pose (nail, capture still, grillz or makeup) is wanted on the copy now.
+/// A held pose (nail, capture still, face sculpt, grillz or makeup) is wanted on the copy now.
 pub fn pose_wanted() -> bool {
-    nails_pose().or_else(capture_still_pose).or_else(grillz_pose).or_else(makeup_pose).is_some()
+    nails_pose().or_else(capture_still_pose).or_else(face_pose).or_else(grillz_pose).or_else(makeup_pose).is_some()
 }
 
 /// The Face view's hold clears the copy's tasks only when no held pose is wanted: CLEAR_PED_TASKS_IMMEDIATELY also
@@ -377,7 +388,7 @@ pub fn face_hold_clears_tasks(pose_wanted: bool) -> bool {
 /// Prevents `section_cam::HOLD` from latching onto old bone positions before `STILL_FEMALE` or `NAILS_FEMALE` loads
 /// and blends onto the active ped.
 pub fn pose_settled(h: H) -> bool {
-    let Some(want) = nails_pose().or_else(capture_still_pose).or_else(grillz_pose).or_else(makeup_pose) else {
+    let Some(want) = nails_pose().or_else(capture_still_pose).or_else(face_pose).or_else(grillz_pose).or_else(makeup_pose) else {
         return true;
     };
     let Ok(last) = LAST_PED.try_lock() else { return true };
@@ -397,7 +408,7 @@ pub fn tick(h: H, now: u64) {
         s.host = Host::Ready;
         s.want.and_then(|i| s.entries.get(i).map(|e| e.clip_ref()))
     };
-    let want = nails_pose().or_else(capture_still_pose).or_else(grillz_pose).or_else(makeup_pose).or(want);
+    let want = nails_pose().or_else(capture_still_pose).or_else(face_pose).or_else(grillz_pose).or_else(makeup_pose).or(want);
     let Ok(mut m) = MACHINE.try_lock() else { return };
     if let Ok(mut last) = LAST_PED.try_lock() {
         if *last != Some(h) {

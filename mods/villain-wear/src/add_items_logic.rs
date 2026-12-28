@@ -1199,8 +1199,8 @@ pub fn fur_card_of(id: u32) -> u32 {
     LIVE_FUR.try_read().ok().and_then(|l| l.iter().find(|f| f.id == id).map(|f| f.item)).unwrap_or(id)
 }
 
-/// Maps any synthetic child id we created (colourway child, female fur twin, body twin child) back to its
-/// underlying catalog item id, walking up to 4 hops (e.g. colourway -> female fur twin -> catalog item).
+/// Maps any synthetic child id we created (colourway child, female fur twin, eye child, skin child, body twin child)
+/// back to its underlying catalog item id, walking up to 4 hops (e.g. colourway -> female fur twin -> catalog item).
 pub fn base_card_of(mut id: u32) -> u32 {
     for _ in 0..4 {
         if !is_ours(id) {
@@ -1210,6 +1210,10 @@ pub fn base_card_of(mut id: u32) -> u32 {
             LIVE_COLOURWAYS.try_read().ok().and_then(|l| l.iter().find(|c| c.id == Some(id)).map(|c| c.parent)).unwrap_or(id)
         } else if is_fur_child(id) {
             LIVE_FUR.try_read().ok().and_then(|l| l.iter().find(|f| f.id == id).map(|f| f.item)).unwrap_or(id)
+        } else if is_eye_child(id) {
+            LIVE_EYES.try_read().ok().and_then(|l| l.iter().find(|e| e.id == Some(id)).map(|e| e.parent)).unwrap_or(id)
+        } else if is_skin_child(id) {
+            LIVE_SKINS.try_read().ok().and_then(|l| l.iter().find(|s| s.id == Some(id)).map(|s| s.key.base)).unwrap_or(id)
         } else {
             LIVE_TWINS.try_read().ok().map_or(id, |l| card_item_of(id, &l))
         };
@@ -2316,5 +2320,19 @@ mod tests {
         assert!(restore_due(&[1, 2, 3, 4], &[1, 2, 3, 4]));
         assert!(!restore_due(&[9, 2, 3, 4], &[1, 2, 3, 4]));
         assert!(!restore_due(&[], &[]));
+    }
+
+    #[test]
+    fn base_card_of_unwraps_eye_and_skin_children() {
+        let eye_id = EYE_LAST;
+        let skin_id = SKIN_LAST;
+        let skin_key = SkinKey { base: 0x3333_4444, var: DEFAULT_VAR, drawable: 0x1111, colour: 0x2222, normal: 0, h4c: 0 };
+        LIVE_EYES.write().unwrap().push(LiveEye { parent: 0x9035_5d25, id: Some(eye_id) });
+        LIVE_SKINS.write().unwrap().push(LiveSkin { key: skin_key, id: Some(skin_id) });
+        assert_eq!(base_card_of(eye_id), 0x9035_5d25);
+        assert_eq!(base_card_of(skin_id), 0x3333_4444);
+        assert_eq!(base_card_of(0x9b09_8d4e), 0x9b09_8d4e);
+        LIVE_EYES.write().unwrap().retain(|e| e.id != Some(eye_id));
+        LIVE_SKINS.write().unwrap().retain(|s| s.id != Some(skin_id));
     }
 }

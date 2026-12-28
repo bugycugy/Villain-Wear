@@ -17,6 +17,14 @@ pub const STACKING_CATEGORIES: [&str; 9] = [
     PEOPLES_PIECES,
 ];
 
+/// Makeup subcategories that still replace their own category in `slot_group` while remaining exempt from
+/// `slot_losers` so makeup items sharing an engine slot never evict `BASE_LASH_KITS` / `BASE_BROW_KITS` or each other.
+pub const MAKEUP_SUBCATEGORIES: [&str; 4] = ["Lipstick", "Eyeshadow", "Eyeliner", "Blush"];
+
+pub fn is_makeup_category(cat: &str) -> bool {
+    cat == "Makeup" || MAKEUP_SUBCATEGORIES.contains(&cat)
+}
+
 /// A tattoo category: "Tattoos" or a placed "<Area> Tattoos" (core `Catalog::set_tattoo_zones`).
 pub fn is_tattoo_category(cat: &str) -> bool {
     cat == "Tattoos" || cat.ends_with(" Tattoos")

@@ -165,8 +165,11 @@ pub fn unload() {
 
 /// The value of the thread's TEB slot at `offset` (gs:[offset]).
 pub(crate) fn teb(offset: usize) -> u64 {
+    if !crate::platform::on_game_thread() {
+        return 0;
+    }
     let v: u64;
-    // SAFETY: reads the thread environment block through gs, always mapped on Windows x64.
+    // SAFETY: reads the thread environment block through gs, mapped on game threads.
     unsafe {
         match offset {
             0x30 => std::arch::asm!("mov {}, gs:[0x30]", out(reg) v, options(nostack, readonly, preserves_flags)),

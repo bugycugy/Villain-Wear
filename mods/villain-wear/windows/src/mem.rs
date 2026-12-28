@@ -295,20 +295,33 @@ pub fn is_readable(address: usize, len: usize) -> bool {
     if address < 0x1_0000 || len == 0 {
         return false;
     }
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
     let Some((_, hi, r, _)) = vma_of(address) else {
         return false;
     };
-    r && address.saturating_add(len) <= hi
+    r && end <= hi
 }
 
 pub fn is_writable(address: usize, len: usize) -> bool {
     if address < 0x1_0000 || len == 0 {
         return false;
     }
-    let Some((_, hi, _, w)) = vma_of(address) else {
+    let Some(end) = address.checked_add(len) else {
         return false;
     };
-    w && address.saturating_add(len) <= hi
+    let mut cur = address;
+    while cur < end {
+        let Some((_, hi, _, w)) = vma_of(cur) else {
+            return false;
+        };
+        if !w || hi <= cur {
+            return false;
+        }
+        cur = hi.min(end);
+    }
+    true
 }
 
 pub fn write_bytes(address: usize, data: &[u8]) -> bool {
@@ -331,27 +344,9 @@ pub fn write_bytes(address: usize, data: &[u8]) -> bool {
     ok != 0 && written == data.len()
 }
 
-pub fn write_bytes_in(vmas: &Vmas, address: usize, data: &[u8]) -> bool {
-    if data.is_empty() {
-        return true;
-    }
-    let Some((_, hi, _, w)) = vmas.of(address) else {
-        return false;
-    };
-    if !w || address.saturating_add(data.len()) > hi {
-        return false;
-    }
-    let mut written = 0;
-    let ok = unsafe {
-        WriteProcessMemory(
-            GetCurrentProcess(),
-            address as *mut c_void,
-            data.as_ptr().cast(),
-            data.len(),
-            &mut written,
-        )
-    };
-    ok != 0 && written == data.len()
+pub fn write_bytes_in(_vmas: &Vmas, address: usize, data: &[u8]) -> bool {
+    // Always verify live VirtualQuery writability on the target range rather than trusting the 1 s cached `w` bit.
+    write_bytes(address, data)
 }
 
 pub fn current_tid() -> u32 {
@@ -390,10 +385,18 @@ pub fn mapped_ranges() -> Vec<(usize, usize)> {
 
 /// Commits `len` zeroed read-write bytes at exactly `at`, failing (and committing nothing) when anything is there.
 pub fn alloc_fixed_rw(at: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     // SAFETY: a fresh anonymous commit at an address nothing owns (the call fails otherwise).
     let p = unsafe { VirtualAlloc(at as *const c_void, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    p as usize == at
+    if p.is_null() {
+        return false;
+    }
+    if p as usize != at {
+        // SAFETY: VirtualAlloc rounded `at` down to an allocation granularity boundary; release the misaligned block.
+        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        return false;
+    }
+    true
 }
 
 /// Makes `len` bytes at `at` (inside a block of ours) inaccessible, as a guard.

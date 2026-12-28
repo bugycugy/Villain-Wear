@@ -203,12 +203,12 @@ fn find_ped_head_blob(ped: usize) -> Option<(usize, HeadHeader)> {
         return Some(hit);
     }
     // another character's head has its own vertex count, so another signature: the most detailed blob of the face piece
-    // that is shaped like a face
+    // that passes Modmee `head_box` bounds and landmark detection (rejecting beards/hair/accessories)
     let mut best: Option<(usize, HeadHeader)> = None;
     let _ = walk_roots_until(&pieces.face_roots, &readable, |p| {
         if let Some(hdr) = header_at(p).filter(|h| h.count <= OTHER_HEAD_MAX && best.is_none_or(|b| h.count > b.1.count)) {
             let pos: Option<Vec<[f64; 3]>> = read_words(p, hdr.count).map(|w| w.iter().map(|&q| fm::decode_pos(&hdr, q)).collect());
-            if pos.is_some_and(|pos| fm::detect_landmarks(&pos).is_some()) {
+            if pos.is_some_and(|pos| fm::is_head_box(&pos) && fm::detect_landmarks(&pos).is_some()) {
                 best = Some((p, hdr));
             }
         }
@@ -218,17 +218,36 @@ fn find_ped_head_blob(ped: usize) -> Option<(usize, HeadHeader)> {
 }
 
 /// Checks whether `ped` reaches `target_head` through its `FACE_SLOT` model (or all pieces when no `FACE_SLOT` entry
-/// exists).
-fn ped_uses_head(ped: usize, target_head: usize, readable: &impl Fn(usize) -> bool) -> bool {
+/// exists), memoizing per-root results in `root_cache` so checking all live NPCs in the pool stays sub-millisecond.
+fn ped_uses_head_cached(
+    ped: usize,
+    target_head: usize,
+    readable: &impl Fn(usize) -> bool,
+    root_cache: &mut HashMap<usize, bool>,
+) -> bool {
     let Some(pieces) = read_ped_pieces(ped) else {
         return false;
     };
-    let check = |p: usize| (p == target_head).then_some(());
-    if !pieces.face_roots.is_empty() {
-        walk_roots_until(&pieces.face_roots, readable, check).is_some()
+    let roots = if !pieces.face_roots.is_empty() {
+        pieces.face_roots
     } else {
-        walk_roots_until(&pieces.all_roots(), readable, check).is_some()
+        pieces.all_roots()
+    };
+    let check = |p: usize| (p == target_head).then_some(());
+    for root in roots {
+        if let Some(&hit) = root_cache.get(&root) {
+            if hit {
+                return true;
+            }
+            continue;
+        }
+        let hit = walk_roots_until(&[root], readable, check).is_some();
+        root_cache.insert(root, hit);
+        if hit {
+            return true;
+        }
     }
+    false
 }
 
 /// The words into the head (memory only). The renderer is told separately (`refresh`), so a renderer that is not ready
@@ -256,11 +275,31 @@ fn read_words(blob_at: usize, count: usize) -> Option<Vec<u64>> {
     Some(out)
 }
 
+fn read_normals(blob_at: usize, hdr: &HeadHeader) -> Option<Vec<[f32; 3]>> {
+    // Verified octahedral 4-byte normal stream (slot 2, format 0x25; Modmee `gs_drawable.hpp` / `garment/src/drawable.rs`).
+    let pos_end = 0x80usize.checked_add(hdr.count.checked_mul(8)?)?;
+    if hdr.normal_fmt != 0x25 || hdr.normal_off < pos_end {
+        return None;
+    }
+    let byte_len = hdr.count.checked_mul(4)?;
+    let mut raw = vec![0u8; byte_len];
+    if !mem::bytes(blob_at.checked_add(hdr.normal_off)?, &mut raw) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hdr.count);
+    for ch in raw.chunks_exact(4) {
+        let w = u32::from_le_bytes(ch.try_into().unwrap());
+        out.push(fm::decode_octa_normal(w)?);
+    }
+    Some(out)
+}
+
 struct SculptMesh {
     model: u64,
     lm: Landmarks,
     orig: Vec<[f64; 3]>,
     deformed: Vec<[f64; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
     sig: Vec<u32>,
 }
 
@@ -274,7 +313,25 @@ pub(crate) fn with_sculpt_mesh<R>(f: impl FnOnce(u64, &Landmarks, &[[f64; 3]], &
     Some(f(m.model, &m.lm, &m.orig, &m.deformed))
 }
 
-fn publish_sculpt_mesh(model: u64, orig: &[[f64; 3]], lm: &Landmarks, vals: &fp::Values, warp: &[fp::WarpPt], sig: &[u32]) {
+/// Extended variant of [`with_sculpt_mesh`] that also exposes verified octahedral per-vertex normals when present.
+#[allow(dead_code)]
+pub(crate) fn with_sculpt_mesh_ext<R>(
+    f: impl FnOnce(u64, &Landmarks, &[[f64; 3]], &[[f64; 3]], Option<&[[f32; 3]]>) -> R,
+) -> Option<R> {
+    let g = SCULPT_MESH.try_lock().ok()?;
+    let m = g.as_ref()?;
+    Some(f(m.model, &m.lm, &m.orig, &m.deformed, m.normals.as_deref()))
+}
+
+fn publish_sculpt_mesh(
+    model: u64,
+    orig: &[[f64; 3]],
+    normals: Option<&[[f32; 3]]>,
+    lm: &Landmarks,
+    vals: &fp::Values,
+    warp: &[fp::WarpPt],
+    sig: &[u32],
+) {
     if let Ok(mut g) = SCULPT_MESH.try_lock() {
         if let Some(m) = g.as_ref() {
             if m.model == model && m.orig.len() == orig.len() && m.sig == sig {
@@ -282,7 +339,14 @@ fn publish_sculpt_mesh(model: u64, orig: &[[f64; 3]], lm: &Landmarks, vals: &fp:
             }
         }
         let deformed = fm::deformed_positions(orig, lm, vals, warp);
-        *g = Some(SculptMesh { model, lm: *lm, orig: orig.to_vec(), deformed, sig: sig.to_vec() });
+        *g = Some(SculptMesh {
+            model,
+            lm: *lm,
+            orig: orig.to_vec(),
+            deformed,
+            normals: normals.map(|n| n.to_vec()),
+            sig: sig.to_vec(),
+        });
     }
 }
 
@@ -297,6 +361,7 @@ struct CachedHead {
     hdr: HeadHeader,
     orig: Vec<u64>,
     pos: Vec<[f64; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
     lm: Landmarks,
     applied_sig: Vec<u32>,
     mine: bool,
@@ -448,6 +513,48 @@ fn clear_cached_scans(st: &mut State) {
     st.last_shared_check_ms = 0;
 }
 
+const JASON_MODEL: u64 = 0xfbf1_dae4_1545_b75d;
+const LUCIA_MODEL: u64 = 0x6b13_b6b4_3f95_9856;
+
+fn allow_same_lead_clones(model: u64) -> bool {
+    match model {
+        LUCIA_MODEL => !crate::pswap::wears::lead_wears_other(0),
+        JASON_MODEL => !crate::pswap::wears::lead_wears_other(1),
+        _ => false,
+    }
+}
+
+/// Filters live world peds down to non-player NPCs that must be checked for head-blob sharing.
+/// Crucially, checks ALL live NPCs regardless of model key (`m != model` included), because
+/// same-sex MetaPed NPCs can share the exact same LOD0 head vertex blob across different model keys.
+/// Only skips our own peds (`target_ped`, `player_ped`, `copy_ped`, `parlor`, `is_our_ped`) and
+/// same-lead mirror/cutscene clones when playing an unswapped stock lead.
+#[allow(clippy::too_many_arguments)]
+fn shared_head_candidates(
+    live_peds: &[(usize, u64)],
+    target_ped: usize,
+    player_ped: usize,
+    copy_ped: usize,
+    parlor: usize,
+    model: u64,
+    allow_lead_clones: bool,
+    mut is_our: impl FnMut(usize) -> bool,
+) -> Vec<(usize, u64)> {
+    live_peds
+        .iter()
+        .copied()
+        .filter(|&(p, m)| {
+            p != 0
+                && p != target_ped
+                && p != player_ped
+                && p != copy_ped
+                && p != parlor
+                && !is_our(p)
+                && !(allow_lead_clones && m == model)
+        })
+        .collect()
+}
+
 fn head_is_shared(
     st: &mut State,
     base: usize,
@@ -471,35 +578,49 @@ fn head_is_shared(
     }
     let parlor = crate::preview_copy::PARLOR_PED.load(std::sync::atomic::Ordering::Acquire);
     let live_peds = crate::preview_copy::live_peds_with_models(base);
-    let candidates: Vec<usize> = live_peds
-        .into_iter()
-        .filter_map(|(p, m)| {
-            (p != 0
-                && m == model
-                && p != target_ped
-                && p != player_ped
-                && p != copy_ped
-                && p != parlor
-                && !crate::preview_copy::is_our_ped(p))
-            .then_some(p)
-        })
-        .collect();
-    let shared = if candidates.is_empty() {
-        false
+    let candidates = shared_head_candidates(
+        &live_peds,
+        target_ped,
+        player_ped,
+        copy_ped,
+        parlor,
+        model,
+        allow_same_lead_clones(model),
+        crate::preview_copy::is_our_ped,
+    );
+    let shared_with: Option<u64> = if candidates.is_empty() {
+        None
     } else if let Some(readable) = make_readable() {
-        candidates.into_iter().any(|p| ped_uses_head(p, head, &readable))
+        let mut root_cache: HashMap<usize, bool> = HashMap::with_capacity(candidates.len().min(64));
+        candidates
+            .into_iter()
+            .find(|&(p, _)| ped_uses_head_cached(p, head, &readable, &mut root_cache))
+            .map(|(_, m)| m)
     } else {
-        true
+        Some(0)
     };
+    let shared = shared_with.is_some();
     let was_shared = st.shared_cache;
     st.last_shared_check_ms = now;
     st.shared_cache = Some((head, shared));
     if shared && was_shared != Some((head, true)) {
+        let other = shared_with.unwrap_or(0);
         crate::log(&format!(
-            "face_mesh: head at {head:#x} is shared with another live NPC (model {model:#x}) - mesh edits paused"
+            "face_mesh: head at {head:#x} is shared with another live NPC (target={model:#x}, npc={other:#x}) - mesh edits paused"
         ));
     }
     shared
+}
+
+fn restore_other_heads(st: &mut State, keep_blob: Option<usize>) {
+    let to_restore: Vec<usize> = st
+        .heads
+        .iter()
+        .filter_map(|(&at, h)| (h.mine && Some(at) != keep_blob).then_some(at))
+        .collect();
+    for at in to_restore {
+        restore_shared_head(st, at);
+    }
 }
 
 fn restore_shared_head(st: &mut State, blob_at: usize) {
@@ -557,11 +678,13 @@ fn apply_to_ped(
     }
     let sig = fm::signature(vals, warp);
     let Some((blob_at, hdr)) = head_of(st, target_ped) else {
+        restore_other_heads(st, None);
         if active || bind_for_sculpt {
             say_idle(st, target_ped, target_model, "no head found that can be shaped");
         }
         return;
     };
+    restore_other_heads(st, Some(blob_at));
 
     // Ensure original vertex snapshot is cached
     if !st.heads.contains_key(&blob_at) {
@@ -582,12 +705,22 @@ fn apply_to_ped(
         let Some(lm) = fm::detect_landmarks(&pos) else {
             return say_idle(st, target_ped, target_model, "its head is not shaped as expected");
         };
+        let normals = read_normals(blob_at, &hdr);
+        let nrm8 = (hdr.normal_off >= 0x80)
+            .then(|| blob_at.checked_add(hdr.normal_off).and_then(mem::u64))
+            .flatten()
+            .unwrap_or(0);
         st.said = None;
         let whose = if is_l0_head_blob(blob_at).is_some() { "a lead's" } else { "another character's" };
-        crate::log(&format!("face_mesh: bound {whose} LOD0 head at {blob_at:#x} ({} verts)", hdr.count));
+        crate::log(&format!(
+            "face_mesh: bound {whose} LOD0 head at {blob_at:#x} ({} verts, axis_mode={}, normals={}, nrm8={nrm8:#018x})",
+            hdr.count,
+            hdr.axis_mode,
+            normals.is_some()
+        ));
         st.heads.insert(
             blob_at,
-            CachedHead { at: blob_at, hdr, orig, pos, lm, applied_sig: Vec::new(), mine, probe: Vec::new(), last, refresh_due: false },
+            CachedHead { at: blob_at, hdr, orig, pos, normals, lm, applied_sig: Vec::new(), mine, probe: Vec::new(), last, refresh_due: false },
         );
     }
 
@@ -600,7 +733,7 @@ fn apply_to_ped(
         return;
     }
     if bind_for_sculpt {
-        publish_sculpt_mesh(target_model, &h.pos, &h.lm, vals, warp, &sig);
+        publish_sculpt_mesh(target_model, &h.pos, h.normals.as_deref(), &h.lm, vals, warp, &sig);
     }
     if !active {
         if h.mine {
@@ -710,7 +843,7 @@ pub fn tick() {
         (g.values, g.model, g.enabled, g.warp.clone(), g.sculpt_on, g.sculpt_dragging)
     };
     let debounce = if menu_open && sculpt_dragging {
-        Duration::from_millis(30)
+        Duration::from_millis(16)
     } else if menu_open {
         Duration::from_millis(80)
     } else {
@@ -722,8 +855,9 @@ pub fn tick() {
     st.last_write = Some(Instant::now());
 
     let copy_ped = crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Acquire);
-    let target_ped = if menu_open { copy_ped } else { player_ped };
-    let bind_for_sculpt = menu_open && sculpt_on && copy_ped != 0;
+    // Fall back to live target ped when copy_ped == 0 instead of immediately wiping SCULPT_MESH.
+    let target_ped = if menu_open && copy_ped != 0 { copy_ped } else { player_ped };
+    let bind_for_sculpt = menu_open && sculpt_on && target_ped != 0;
     if !bind_for_sculpt {
         clear_sculpt_mesh();
     }
@@ -768,5 +902,32 @@ mod tests {
         assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x2222, false));
         assert!(!quiet_trigger(1_100, 1_000, 0x1111, 0, false));
         assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x1111, true));
+    }
+
+    #[test]
+    fn shared_head_candidates_includes_other_model_npcs_and_respects_lead_clones() {
+        let live = vec![
+            (0x100, JASON_MODEL),      // player
+            (0x200, JASON_MODEL),      // preview copy
+            (0x300, JASON_MODEL),      // parlor ped
+            (0x400, JASON_MODEL),      // spawned/our ped
+            (0x500, JASON_MODEL),      // same-lead mirror/cutscene clone
+            (0x600, 0x78b2_6fde_4636_0cd8), // Cal / another male NPC model
+            (0x700, 0x1234_5678_9abc_def0), // ambient male street NPC
+        ];
+        // Unswapped Jason: mirror clone (0x500) skipped, ALL other-model NPCs (0x600, 0x700) MUST be checked.
+        let unswapped = shared_head_candidates(&live, 0x200, 0x100, 0x200, 0x300, JASON_MODEL, true, |p| p == 0x400);
+        assert_eq!(unswapped, vec![(0x600, 0x78b2_6fde_4636_0cd8), (0x700, 0x1234_5678_9abc_def0)]);
+
+        // Swapped lead (allow_lead_clones = false): even same-model peds (0x500) plus all other NPCs are checked.
+        let swapped = shared_head_candidates(&live, 0x200, 0x100, 0x200, 0x300, JASON_MODEL, false, |p| p == 0x400);
+        assert_eq!(
+            swapped,
+            vec![
+                (0x500, JASON_MODEL),
+                (0x600, 0x78b2_6fde_4636_0cd8),
+                (0x700, 0x1234_5678_9abc_def0),
+            ]
+        );
     }
 }

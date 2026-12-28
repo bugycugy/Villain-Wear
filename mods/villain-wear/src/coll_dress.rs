@@ -329,8 +329,63 @@ pub fn post_vars(seq: u32, ped: usize, look: &[u32], vars: &[(u32, u32)]) {
     }
 }
 
+const JASON_HEAD_ITEM: u32 = 0x1ffa_54dc;
+const LUCIA_HEAD_ITEM: u32 = 0x144e_6ee3;
+const JASON_EYE_ITEM: u32 = 0x9035_5d25;
+const LUCIA_EYE_ITEM: u32 = 0x9b09_8d4e;
+
+fn stock_eye_of(item: u32) -> u32 {
+    if crate::add_items_logic::is_eye_child(item) {
+        crate::add_items_logic::parent_of_added_child(item).unwrap_or(item)
+    } else {
+        item
+    }
+}
+
+/// Heals cross-lead eyes, restores a missing lead eye ONLY when that lead's own head is present (never onto an NPC
+/// head), and strips stray Jason/Lucia eyes (or their synthetic eye children) from an NPC head when swapped.
+fn fix_lead_eyes(l: &mut Vec<u32>, lead_wears_other: bool, check_missing_eye: bool, item_is_eye: &dyn Fn(u32) -> bool) {
+    let has_jason_head = l.contains(&JASON_HEAD_ITEM);
+    let has_lucia_head = l.contains(&LUCIA_HEAD_ITEM);
+    let lead_head_eye_pair = match (has_jason_head, has_lucia_head) {
+        (true, false) => Some((JASON_EYE_ITEM, LUCIA_EYE_ITEM)),
+        (false, true) => Some((LUCIA_EYE_ITEM, JASON_EYE_ITEM)),
+        _ => None,
+    };
+    if let Some((own_eye, wrong_eye)) = lead_head_eye_pair {
+        for item in l.iter_mut() {
+            if stock_eye_of(*item) == wrong_eye {
+                *item = own_eye;
+            }
+        }
+        if check_missing_eye && l.len() >= 15 && !l.iter().any(|&i| item_is_eye(i)) {
+            l.push(own_eye);
+        }
+    } else if lead_wears_other && !has_jason_head && !has_lucia_head {
+        // NPC head: never push lead eyes onto an NPC, and strip any stray Jason/Lucia eye (or synthetic child).
+        l.retain(|&i| {
+            let stock = stock_eye_of(i);
+            stock != JASON_EYE_ITEM && stock != LUCIA_EYE_ITEM
+        });
+    }
+}
+
 /// The look with the chest and hips covered (`probe_logic::modest`): no look the copy shows is nude.
+/// Uses the menu globals (`TARGET_MODEL`, `edited_body`, `foreign_catalog`, `LEAD_HAIR`); closed-menu callers such as
+/// `player_wear::start` should call [`covered_for`] with the target ped's own resolved attributes.
 pub(crate) fn covered(look: &[u32]) -> Vec<u32> {
+    let body = match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
+        0 => PLAYER_MODEL.load(Relaxed),
+        m => m,
+    };
+    let male = pl::edited_body() == Some(cac_core::Gender::Male);
+    let foreign_catalog = crate::model_swap::foreign_catalog();
+    let own = pl::LEAD_HAIR.load(Relaxed);
+    covered_for(look, body, male, foreign_catalog, (own != 0).then_some(own))
+}
+
+/// Target-explicit version of [`covered`] so headless/closed-menu wears never read stale menu globals.
+pub(crate) fn covered_for(look: &[u32], body_model: u64, male: bool, foreign_catalog: bool, lead_hair: Option<u32>) -> Vec<u32> {
     let mut l = look.to_vec();
     // a card capture dresses every piece as it is: its pictures are what teaches the guard what does not draw (owner 12-16)
     if crate::capture::is_on() {
@@ -339,9 +394,8 @@ pub(crate) fn covered(look: &[u32]) -> Vec<u32> {
     // a model that can't wear player clothing (an NPC's own outfits) gets no player underwear: it pushes the outfit's
     // own top out of its slot (owner 12-16). Only once the title left pieces of its outfit off (`under_npc`) does it
     // get the underwear, under everything.
-    if crate::model_swap::foreign_catalog() {
+    if foreign_catalog {
         if under_npc(false) && !cac_core::addon::is_loaded() {
-            let male = pl::edited_body() == Some(cac_core::Gender::Male);
             let (bra, briefs, boxers) = pl::MODEST_FALLBACK;
             let under: &[u32] = if male { &[boxers] } else { &[bra, briefs] };
             for &u in under.iter().rev() {
@@ -353,25 +407,28 @@ pub(crate) fn covered(look: &[u32]) -> Vec<u32> {
         return l;
     }
     // pieces the game never draws on this body would take a slot and show skin: they stay out
-    let body = match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
-        0 => PLAYER_MODEL.load(Relaxed),
-        m => m,
-    };
-    let mut bad = crate::unwearable::unwearable_on(body);
+    let mut bad = crate::unwearable::unwearable_on(body_model);
     bad.extend(pl::undrawn_items());
-    let male = pl::edited_body() == Some(cac_core::Gender::Male);
     let info = |i: u32| crate::catalog().and_then(|c| c.get(i)).map(|it| (it.category.clone(), it.name.clone()));
     let had_hair = l.iter().any(|&i| info(i).is_some_and(|(c, _)| c == "Hairstyles"));
-    pl::modest(&mut l, male, &|i| bad.contains(&i), &info);
-    // a look with no eye item (a save dropped the runtime-only eye child) leaves empty sockets: the lead's own eye
-    // goes on (owner 12-17: no eyes on menu open)
-    let base = crate::preview_copy::base();
-    if base != 0 && l.len() >= 15 && !l.iter().any(|&i| crate::pswap::wears::item_is_eye(base, i)) {
-        l.push(if male { 0x9035_5d25 } else { 0x9b09_8d4e });
+    let lead_wears_other = crate::pswap::wears::lead_wears_other(usize::from(male));
+    // Bypass `pl::modest()` whenever wearing a swapped NPC (including cross-gender swaps where `outfits_logic::swap()`
+    // is active on either lead): NPC tops/bottoms are uncatalogued, so `modest()` would falsely insert player underwear
+    // over them (e.g. Cal in boxers).
+    let bypass_modest = foreign_catalog || lead_wears_other || crate::outfits_logic::swap().is_some();
+    if !bypass_modest {
+        pl::modest(&mut l, male, &|i| bad.contains(&i), &info);
     }
+    // Heal cross-lead eyes, restore missing eyes ONLY when a lead's own head is present, and strip stray lead eyes on
+    // swapped NPC heads so eyes match `pswap::wears::face_look` on the live ped.
+    let base = crate::preview_copy::base();
+    fix_lead_eyes(&mut l, lead_wears_other, base != 0, &|i| crate::pswap::wears::item_is_eye(base, i));
     if base != 0 {
         if let Some(brow) = pl::missing_lead_brows(&l, &|i| crate::pswap::wears::item_is_brow(base, i)) {
             l.push(brow);
+        }
+        if let Some(lash) = pl::missing_lead_lashes(&l, &|i| crate::pswap::wears::item_is_lash(base, i)) {
+            l.push(lash);
         }
     }
     // and the brows and lashes that belong to the head, when a stored outfit has Lucia's
@@ -380,9 +437,12 @@ pub(crate) fn covered(look: &[u32]) -> Vec<u32> {
         l = face.into_iter().map(|p| p.0).collect();
     }
     // a hairstyle that does not draw here went out with the rest: the lead keeps their own hair, never bald
-    let own = pl::LEAD_HAIR.load(Relaxed);
-    if had_hair && own != 0 && !bad.contains(&own) && !l.iter().any(|&i| info(i).is_some_and(|(c, _)| c == "Hairstyles")) {
-        l.push(own);
+    if had_hair {
+        if let Some(own) = lead_hair.filter(|&h| h != 0 && !bad.contains(&h)) {
+            if !l.iter().any(|&i| info(i).is_some_and(|(c, _)| c == "Hairstyles")) {
+                l.push(own);
+            }
+        }
     }
     l
 }
@@ -1048,5 +1108,56 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
             emit("coll_apply_false", &kv);
             answer(seq, DressAnswer::Failed("FORCE_APPLY_OUTFIT_FROM_COLL returned false".into()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fix_lead_eyes_uses_real_lucia_head_and_never_stamps_lead_eyes_onto_npcs() {
+        const NPC_HEAD: u32 = 0xda41_b1ae;
+        const NPC_EYE: u32 = 0x9342_c964;
+        let is_eye = |i: u32| matches!(i, JASON_EYE_ITEM | LUCIA_EYE_ITEM | NPC_EYE);
+
+        // 1. Lucia's real head (0x144e6ee3) with Jason's eye -> swaps to Lucia's eye.
+        let mut lucia_wrong: Vec<u32> = (1..=16).collect();
+        lucia_wrong.push(LUCIA_HEAD_ITEM);
+        lucia_wrong.push(JASON_EYE_ITEM);
+        fix_lead_eyes(&mut lucia_wrong, false, true, &is_eye);
+        assert!(lucia_wrong.contains(&LUCIA_EYE_ITEM));
+        assert!(!lucia_wrong.contains(&JASON_EYE_ITEM));
+
+        // 2. Lucia's real head missing eyes -> restores Lucia's eye.
+        let mut lucia_no_eye: Vec<u32> = (1..=16).collect();
+        lucia_no_eye.push(LUCIA_HEAD_ITEM);
+        fix_lead_eyes(&mut lucia_no_eye, false, true, &is_eye);
+        assert!(lucia_no_eye.contains(&LUCIA_EYE_ITEM));
+
+        // 3. NPC head missing eyes -> NEVER pushes Jason or Lucia eyes onto NPC head.
+        let mut npc_no_eye: Vec<u32> = (1..=16).collect();
+        npc_no_eye.push(NPC_HEAD);
+        fix_lead_eyes(&mut npc_no_eye, true, true, &is_eye);
+        assert!(!npc_no_eye.contains(&JASON_EYE_ITEM));
+        assert!(!npc_no_eye.contains(&LUCIA_EYE_ITEM));
+
+        // 4. Swapped NPC head carrying stray lead eye + synthetic lead eye child -> strips lead eyes, keeps NPC eye.
+        let eye_child = crate::add_items_logic::EYE_FIRST + 9;
+        crate::add_items_logic::LIVE_EYES
+            .write()
+            .unwrap()
+            .push(crate::add_items_logic::LiveEye { parent: JASON_EYE_ITEM, id: Some(eye_child) });
+        let mut npc_stray = vec![NPC_HEAD, NPC_EYE, JASON_EYE_ITEM, LUCIA_EYE_ITEM, eye_child];
+        fix_lead_eyes(&mut npc_stray, true, true, &is_eye);
+        assert_eq!(npc_stray, vec![NPC_HEAD, NPC_EYE]);
+        crate::add_items_logic::LIVE_EYES.write().unwrap().retain(|e| e.id != Some(eye_child));
+    }
+
+    #[test]
+    fn covered_for_foreign_catalog_bypasses_modest_underwear() {
+        let cal_look = vec![0x1111_0001, 0x1111_0002, 0x1111_0003];
+        let out = covered_for(&cal_look, 0x1234, true, true, None);
+        assert_eq!(out, cal_look, "foreign catalog NPC must never receive player boxers/underwear");
     }
 }

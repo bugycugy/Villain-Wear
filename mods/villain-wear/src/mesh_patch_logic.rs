@@ -390,6 +390,66 @@ pub fn is_hair_row(row: &Row) -> bool {
     row.label.starts_with("hair_") || row.label.starts_with("935c3e48")
 }
 
+/// Female-to-male (`fr1_to_mr1`) hair strand retarget rows, which need extra front hairline / temple radial
+/// clearance for Jason's fuller brow and temples compared to the generic male retarget head.
+pub fn is_fr1_to_mr1_hair_row(row: &Row) -> bool {
+    row.kind == Kind::Strand && row.rig == Rig::Mr1 && is_hair_row(row) && row.label.ends_with("_fr1_to_mr1")
+}
+
+/// Smooth outward forehead/temple scalp clearance (bind space: X left/right, -Y forward, +Z up) for `fr1_to_mr1`
+/// hair strands. Leaves back-of-head occiput, nape, and hanging lengths untouched while pushing tucked-in front
+/// hairline and temple roots out by ~5 mm so Jason's brow/temples do not poke through the hairline.
+pub fn fr1_to_mr1_scalp_clear(p: [f32; 3]) -> [f32; 3] {
+    if p[1] >= 0.025 || p[2] <= 0.680 || p[2] >= 0.855 {
+        return [0.0; 3];
+    }
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let wy = smooth((0.025 - p[1]) / 0.070);
+    let wz_lo = smooth((p[2] - 0.680) / 0.045);
+    let wz_hi = smooth((0.855 - p[2]) / 0.035);
+    let cx = 0.0f32;
+    let cy = 0.018f32;
+    let cz = 0.735f32;
+    let dx = p[0] - cx;
+    let dy = p[1] - cy;
+    let dz = p[2] - cz;
+    let r_xy = (dx * dx + dy * dy).sqrt();
+    let wr = smooth((0.135 - r_xy) / 0.030);
+    let w = wy * wz_lo * wz_hi * wr;
+    if w <= 1e-4 {
+        return [0.0; 3];
+    }
+    let vz = dz * 0.55;
+    let len = (dx * dx + dy * dy + vz * vz).sqrt();
+    if len < 1e-5 {
+        return [0.0; 3];
+    }
+    const CLEAR_M: f32 = 0.0050;
+    [dx / len * CLEAR_M * w, dy / len * CLEAR_M * w, vz / len * CLEAR_M * w]
+}
+
+/// Applies [`fr1_to_mr1_scalp_clear`] to every f16 `[x, y, z, meta]` point of an `fr1_to_mr1` hair strand payload.
+pub fn clear_fr1_to_mr1_hair_strands(payload: &[u8], n: u32) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    let count = (n as usize).min(out.len() / 8);
+    for i in 0..count {
+        let o = i * 8;
+        let x = f16_to_f32(u16::from_le_bytes([out[o], out[o + 1]]));
+        let y = f16_to_f32(u16::from_le_bytes([out[o + 2], out[o + 3]]));
+        let z = f16_to_f32(u16::from_le_bytes([out[o + 4], out[o + 5]]));
+        let d = fr1_to_mr1_scalp_clear([x, y, z]);
+        if d != [0.0; 3] {
+            out[o..o + 2].copy_from_slice(&f32_to_f16(x + d[0]).to_le_bytes());
+            out[o + 2..o + 4].copy_from_slice(&f32_to_f16(y + d[1]).to_le_bytes());
+            out[o + 4..o + 6].copy_from_slice(&f32_to_f16(z + d[2]).to_le_bytes());
+        }
+    }
+    out
+}
+
 /// Rows of the optional hair pack (`base`) and of the shipped fur folder, one list. With a fur folder present, the
 /// base keeps only its hair rows: an old full pack still carries (older) fur rows, which must not compete with it.
 /// Without one the base is used whole. The flag is true for rows from the fur
@@ -1593,6 +1653,13 @@ mod tests {
         assert!(collar_tuck([0.08, 0.0, 0.46])[2] < -0.009, "the shoulder tops by the neck sink");
         assert_eq!(collar_tuck([0.0, -0.06, 0.20]), [0.0; 3], "the chest stays");
         assert_eq!(collar_tuck([0.24, 0.0, 0.46]), [0.0; 3], "the outer shoulders stay");
+        // fr1_to_mr1 hair forehead/temple hairline clearance
+        let brow = fr1_to_mr1_scalp_clear([0.0, -0.085, 0.755]);
+        assert!(brow[1] < -0.0040 && brow[0].abs() < 1e-4, "forehead hairline clears forward (-Y): {brow:?}");
+        let temple = fr1_to_mr1_scalp_clear([0.075, -0.045, 0.745]);
+        assert!(temple[0] > 0.0030 && temple[1] < -0.0020, "temple clears outward (+X, -Y): {temple:?}");
+        assert_eq!(fr1_to_mr1_scalp_clear([0.0, 0.085, 0.740]), [0.0; 3], "back of head stays flush");
+        assert_eq!(fr1_to_mr1_scalp_clear([0.05, -0.05, 0.50]), [0.0; 3], "hanging hair stays flush");
     }
 
     #[test]

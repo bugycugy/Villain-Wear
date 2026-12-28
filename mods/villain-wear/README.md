@@ -22,9 +22,17 @@ Villain Wear is **self-contained** — no external files are required to use it,
 - **Windows keys:** The Windows build reads `studio_key` (default `F3`), `studio_pad` (`RB+Left`), `compare_key` (`C`, held), `section_cam_key` (`numpad*`), `focus_key` (`V`) and `save_key` (`backslash`; Shift + it wears) from `villain-wear-render.txt` beside the DLL. A key is a letter, digit, `F1`..`F24`, a name or a hex code; `off` turns `studio_key` or `studio_pad` off (not both). A bad value is logged and the default stays. The hint bar and the start line show the configured binding.
 - **Frame generation:** Supported on FSR FG, Apex NR, XeFG, and DLSS-G (SDR and HDR10). The studio plane is composited after frame interpolation on both real and generated frames.
 
-## Card Pictures (Optional)
+## Asset Pack (Strongly Recommended)
 
-Without them, cards show their names. The pictures are a separate download of about 209 MB from [villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets). To add them by hand, put `villain-wear-captures-cutout`, `villain-wear-meshpatch` and `villain-wear-styles.tsv` from that download into the data folder named above.
+Everyone should download the companion **[villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)** pack (~209 MB). It provides three things that are not bundled in the core release:
+
+- **Cross-body hair remeshes (`villain-wear-meshpatch`):** Fits male/NPC hairstyles onto Lucia and female hairstyles onto Jason cleanly along the scalp. Without this pack, opposite-gender hairstyles are hidden under **Fits my body** (turning **Fits my body** off lets you try them un-remeshed, which may clip or hover on the other skull).
+- **Card preview pictures (`villain-wear-captures-cutout`):** Thumbnail previews for every wardrobe card (without them, cards show text names only).
+- **Style variants (`villain-wear-styles.tsv`):** Extra color and style variant chips on multi-style items.
+
+**How to install:**
+- **Windows:** Run `download-assets.bat` from the release zip, or place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, and `villain-wear-styles.tsv` inside a `villain-wear-assets` folder beside `villain-wear.dll` (or directly beside `villain-wear.dll`).
+- **Linux (PengVIn):** Place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, and `villain-wear-styles.tsv` into `<mods>/.pengvin/data/villain-wear/` (or `<mods>/villain-wear-assets/`).
 
 ## Reporting Issues
 

@@ -21,7 +21,8 @@ fn measured(item: u32, zone: u8) -> Option<i32> {
 /// is left alone. Modmee's scale: 93 points per unit of the logarithm of the ratio, at most 60, where 100 points move the
 /// melanin by 0.5; ours moves it less (`D_MEL_LIGHT`, `D_MEL_DARK`), so the points are stretched to the same shift.
 fn points(from: i32, to: i32, gain: i32) -> i32 {
-    if (from - to).abs() <= 8 {
+    // Modmee 0.43.3 body_presets.inc:1120: bypass the <= 8 deadzone when the user explicitly raises Match strength > 100%.
+    if (from - to).abs() <= 8 && gain <= 100 {
         return 0;
     }
     let ratio = f64::from(from.max(1)) / f64::from(to.max(1));

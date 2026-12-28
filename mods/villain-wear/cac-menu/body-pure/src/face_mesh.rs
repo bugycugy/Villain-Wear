@@ -19,13 +19,19 @@ pub struct HeadHeader {
     pub count: usize,
     pub base: [f32; 3],
     pub step: [f32; 3],
+    pub axis_mode: u32,
     pub normal_off: usize,
+    pub normal_fmt: u8,
 }
 
-/// Parses a `0x80`-byte vertex blob header and validates `w0 == 0x4042`.
+/// Parses a `0x80`-byte vertex blob header and validates `w0 == 0x4042` and `axis_mode <= 2`.
 pub fn parse_header(hdr: &[u8; 0x80]) -> Option<HeadHeader> {
     let w0 = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
     if w0 != 0x4042 {
+        return None;
+    }
+    let axis_mode = u32::from_le_bytes(hdr[0x6c..0x70].try_into().ok()?);
+    if axis_mode > 2 {
         return None;
     }
     let base = [
@@ -59,9 +65,23 @@ pub fn parse_header(hdr: &[u8; 0x80]) -> Option<HeadHeader> {
     if count == 0 || count >= 200_000 {
         return None;
     }
-    let v2 = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
-    let normal_off = ((v2 >> 8) * 2) as usize;
-    Some(HeadHeader { count, base, step, normal_off })
+    let pos_end = 0x80usize.saturating_add(count.saturating_mul(8));
+    let mut normal_off = 0usize;
+    let mut normal_fmt = 0u8;
+    for s in 1..23usize {
+        if s * 4 >= 0x5c {
+            break;
+        }
+        let v = u32::from_le_bytes(hdr[s * 4..s * 4 + 4].try_into().ok()?);
+        let off = ((v >> 8) * 2) as usize;
+        let fmt = (v & 0xff) as u8;
+        if v != 0 && fmt == 0x25 && off >= pos_end {
+            normal_off = off;
+            normal_fmt = fmt;
+            break;
+        }
+    }
+    Some(HeadHeader { count, base, step, axis_mode, normal_off, normal_fmt })
 }
 
 #[inline]
@@ -81,29 +101,76 @@ pub const fn encode_word(a: u32, b: u32, c: u32) -> u64 {
         | (((c as u64) & 0xffff) << 48)
 }
 
-/// Decodes one quantized 8-byte vertex word into model `(X, Y, Z)` (face looks toward `-Y`, `+Z` up).
+/// Decodes one quantized 8-byte vertex word into model `(X, Y, Z)` (face looks toward `-Y`, `+Z` up),
+/// honoring `hdr.axis_mode` (`+0x6C`, Modmee `teeth_fit.inc:190-198`):
+/// `0` = slots `(z, y, x)`, `1` = slots `(z, x, y)`, `2` = slots `(x, y, z)`.
 #[inline]
 pub fn decode_pos(hdr: &HeadHeader, q: u64) -> [f64; 3] {
     let (a, b, c) = decode_word(q);
-    [
-        hdr.base[2] as f64 + hdr.step[2] as f64 * c as f64,
-        hdr.base[1] as f64 + hdr.step[1] as f64 * b as f64,
-        hdr.base[0] as f64 + hdr.step[0] as f64 * a as f64,
-    ]
+    let s0 = hdr.base[0] as f64 + hdr.step[0] as f64 * a as f64;
+    let s1 = hdr.base[1] as f64 + hdr.step[1] as f64 * b as f64;
+    let s2 = hdr.base[2] as f64 + hdr.step[2] as f64 * c as f64;
+    match hdr.axis_mode {
+        0 => [s2, s1, s0],
+        1 => [s1, s2, s0],
+        _ => [s0, s1, s2],
+    }
 }
 
-/// Encodes model `(X, Y, Z)` back into a quantized 8-byte vertex word.
+/// Encodes model `(X, Y, Z)` back into a quantized 8-byte vertex word honoring `hdr.axis_mode`.
 #[inline]
 pub fn encode_pos(hdr: &HeadHeader, x: f64, y: f64, z: f64) -> u64 {
     let quant = |v: f64, base: f32, step: f32, hi: f64| -> u32 {
         let t = ((v - base as f64) / step as f64).round();
         t.clamp(0.0, hi) as u32
     };
+    let [v0, v1, v2] = match hdr.axis_mode {
+        0 => [z, y, x],
+        1 => [z, x, y],
+        _ => [x, y, z],
+    };
     encode_word(
-        quant(z, hdr.base[0], hdr.step[0], 16_777_215.0),
-        quant(y, hdr.base[1], hdr.step[1], 16_777_215.0),
-        quant(x, hdr.base[2], hdr.step[2], 65_535.0),
+        quant(v0, hdr.base[0], hdr.step[0], 16_777_215.0),
+        quant(v1, hdr.base[1], hdr.step[1], 16_777_215.0),
+        quant(v2, hdr.base[2], hdr.step[2], 65_535.0),
     )
+}
+
+/// Decodes one 4-byte octahedral vertex normal (slot 2 format `0x25`, Modmee `gs_drawable.hpp` `octa_decode`).
+#[inline]
+pub fn decode_octa_normal(w: u32) -> Option<[f32; 3]> {
+    let mut x = (w & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+    let mut y = ((w >> 10) & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    x += if x >= 0.0 { -t } else { t };
+    y += if y >= 0.0 { -t } else { t };
+    let len = (x * x + y * y + z * z).sqrt();
+    (len > 1e-6 && len.is_finite()).then_some([x / len, y / len, z / len])
+}
+
+/// Modmee `teeth_fit.inc:208-226` `head_box` bounds (`w 0.11..=0.32`, `d 0.12..=0.40`, `h 0.15..=0.55`,
+/// centered `cx.abs() <= 0.06`) to reject hair/beards/accessories when scanning non-lead head blobs.
+pub fn is_head_box(pos: &[[f64; 3]]) -> bool {
+    if pos.is_empty() {
+        return false;
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pos {
+        for k in 0..3 {
+            if !p[k].is_finite() {
+                return false;
+            }
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let w = (hi[0] - lo[0]) as f32;
+    let d = (hi[1] - lo[1]) as f32;
+    let h = (hi[2] - lo[2]) as f32;
+    let cx = 0.5 * (lo[0] + hi[0]) as f32;
+    (0.11..=0.32).contains(&w) && (0.12..=0.40).contains(&d) && (0.15..=0.55).contains(&h) && cx.abs() <= 0.06
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +181,8 @@ pub struct Landmarks {
     pub mouth_z: f32,
     pub pog_z: f32,
     pub sub_z: f32,
+    /// Actual mesh bounding-box center in ped-local model space (computed in `detect_landmarks`).
+    pub center: [f32; 3],
 }
 
 #[inline]
@@ -127,9 +196,15 @@ pub fn detect_landmarks(pos: &[[f64; 3]]) -> Option<Landmarks> {
     if pos.len() < 1000 {
         return None;
     }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
     let mut tip_idx = 0usize;
-    for i in 1..pos.len() {
-        if pos[i][1] < pos[tip_idx][1] {
+    for (i, p) in pos.iter().enumerate() {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+        if p[1] < pos[tip_idx][1] {
             tip_idx = i;
         }
     }
@@ -146,6 +221,11 @@ pub fn detect_landmarks(pos: &[[f64; 3]]) -> Option<Landmarks> {
     if !(l > 0.05 && l < 0.13) {
         return None;
     }
+    let center = [
+        ((lo[0] + hi[0]) * 0.5) as f32,
+        ((lo[1] + hi[1]) * 0.5) as f32,
+        ((lo[2] + hi[2]) * 0.5) as f32,
+    ];
     Some(Landmarks {
         tip_y,
         tip_z,
@@ -153,6 +233,7 @@ pub fn detect_landmarks(pos: &[[f64; 3]]) -> Option<Landmarks> {
         mouth_z: tip_z - 0.43 * l,
         pog_z: tip_z - 0.80 * l,
         sub_z: tip_z - 0.21 * l,
+        center,
     })
 }
 
@@ -488,6 +569,19 @@ impl PedPose {
         Some(Self { eye_mid, side, up, fwd })
     }
 
+    /// Fallback live `PedPose` when eyeball bones are absent (e.g. NPCs like Cal or Jason):
+    /// derives head axes from `SKEL_L_UPPERARM`, `SKEL_R_UPPERARM`, `SKEL_HEAD`, and `SKEL_NECK1`
+    /// (matching `face_sculpt.rs`) and estimates `eye_mid` forward/up from `SKEL_HEAD`.
+    pub fn from_arms(l_arm: [f32; 3], r_arm: [f32; 3], head: [f32; 3], neck: [f32; 3]) -> Option<Self> {
+        let [side, up, fwd] = crate::face::head_frame_from_arms(l_arm, r_arm, head, neck)?;
+        let eye_mid = [
+            head[0] + fwd[0] * 0.08 + up[0] * 0.02,
+            head[1] + fwd[1] * 0.08 + up[1] * 0.02,
+            head[2] + fwd[2] * 0.08 + up[2] * 0.02,
+        ];
+        Some(Self { eye_mid, side, up, fwd })
+    }
+
     /// Fallback pose from entity origin (`GET_ENTITY_COORDS`) + heading (radians, ped forward = `(-sin h, cos h)`).
     pub fn from_entity(origin: [f32; 3], heading: f32, lm: &Landmarks) -> Self {
         let (s, c) = heading.sin_cos();
@@ -510,24 +604,49 @@ pub fn eye_anchor_model(lm: &Landmarks) -> [f32; 3] {
     [0.0, lm.tip_y + 0.036, lm.tip_z + 0.032]
 }
 
-/// Approximate center of the skull in ped-local head mesh space (for front-hemisphere culling).
+/// Mesh bounding-box center in ped-local head mesh space (for front-hemisphere culling).
 #[inline]
 pub fn head_center_model(lm: &Landmarks) -> [f32; 3] {
-    [0.0, lm.tip_y + 0.115, lm.tip_z + 0.015]
+    lm.center
 }
 
-/// Transforms a ped-local head vertex `(model faces -Y, +Z up, +X ped-left)` to GTA world space.
+/// Transforms a ped-local head vertex `(model faces -Y, +Z up, +X ped-left)` to GTA world space,
+/// scaling displacements from the eye anchor by `body_size` (defaulting to `1.0` if `<= 0` or non-finite).
 #[inline]
-pub fn model_to_world(pose: &PedPose, lm: &Landmarks, p: [f64; 3]) -> [f32; 3] {
+pub fn model_to_world_scaled(pos: [f32; 3], lm: &Landmarks, pose: &PedPose, body_size: f32) -> [f32; 3] {
+    let s = if body_size.is_finite() && body_size > 0.0 { body_size } else { 1.0 };
     let a = eye_anchor_model(lm);
-    let dx = p[0] as f32 - a[0];
-    let dy = p[1] as f32 - a[1];
-    let dz = p[2] as f32 - a[2];
+    let dx = (pos[0] - a[0]) * s;
+    let dy = (pos[1] - a[1]) * s;
+    let dz = (pos[2] - a[2]) * s;
     [
         pose.eye_mid[0] + pose.side[0] * dx - pose.fwd[0] * dy + pose.up[0] * dz,
         pose.eye_mid[1] + pose.side[1] * dx - pose.fwd[1] * dy + pose.up[1] * dz,
         pose.eye_mid[2] + pose.side[2] * dx - pose.fwd[2] * dy + pose.up[2] * dz,
     ]
+}
+
+/// Transforms a ped-local head vertex `(model faces -Y, +Z up, +X ped-left)` to GTA world space at unit scale.
+#[inline]
+pub fn model_to_world(pose: &PedPose, lm: &Landmarks, p: [f64; 3]) -> [f32; 3] {
+    model_to_world_scaled([p[0] as f32, p[1] as f32, p[2] as f32], lm, pose, 1.0)
+}
+
+/// True when `pos_model` lies on the camera-facing front hemisphere relative to the mesh bounding-box center `lm.center`.
+/// Used by both vertex picking and the overlay sculpt-dot renderer to cull back-of-head points.
+#[inline]
+pub fn is_front_facing(pos_model: [f32; 3], lm: &Landmarks, pose: &PedPose, cam_pos: [f32; 3], body_size: f32) -> bool {
+    let s = if body_size.is_finite() && body_size > 0.0 { body_size } else { 1.0 };
+    let center_w = model_to_world_scaled(lm.center, lm, pose, s);
+    let w = model_to_world_scaled(pos_model, lm, pose, s);
+    let to_cam = [cam_pos[0] - center_w[0], cam_pos[1] - center_w[1], cam_pos[2] - center_w[2]];
+    let tc_len = (to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2]).sqrt();
+    if !tc_len.is_finite() || tc_len <= 1e-4 {
+        return false;
+    }
+    let to_cam = [to_cam[0] / tc_len, to_cam[1] / tc_len, to_cam[2] / tc_len];
+    let v = [w[0] - center_w[0], w[1] - center_w[1], w[2] - center_w[2]];
+    v[0] * to_cam[0] + v[1] * to_cam[1] + v[2] * to_cam[2] > 0.02 * s
 }
 
 /// Transforms a world-space displacement vector back into ped-local model space (exact inverse of `model_to_world`).
@@ -573,8 +692,18 @@ pub fn clamp_warp(d: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Converts normalized screen drag `(dmx, dmy)` + depth drag `d_depth` (metres toward camera) into a model-space delta.
-pub fn drag_delta_model(cam: &CamBasis, pose: &PedPose, depth_t: f32, dmx: f32, dmy: f32, d_depth: f32) -> [f32; 3] {
+/// Converts normalized screen drag `(dmx, dmy)` + depth drag `d_depth` (metres toward camera) into a model-space delta,
+/// accounting for `body_size` (defaulting to `1.0` if `<= 0` or non-finite).
+pub fn drag_delta_model_scaled(
+    cam: &CamBasis,
+    pose: &PedPose,
+    depth_t: f32,
+    dmx: f32,
+    dmy: f32,
+    d_depth: f32,
+    body_size: f32,
+) -> [f32; 3] {
+    let s = if body_size.is_finite() && body_size > 0.0 { body_size } else { 1.0 };
     let tan_y = (cam.fov_deg.to_radians() * 0.5).tan();
     let span_y = 2.0 * depth_t * tan_y;
     let span_x = span_y * cam.aspect;
@@ -585,7 +714,13 @@ pub fn drag_delta_model(cam: &CamBasis, pose: &PedPose, depth_t: f32, dmx: f32, 
         cam.right[1] * dx_m + cam.up[1] * dy_m - cam.forward[1] * d_depth,
         cam.right[2] * dx_m + cam.up[2] * dy_m - cam.forward[2] * d_depth,
     ];
-    world_delta_to_model(pose, world)
+    let dm = world_delta_to_model(pose, world);
+    [dm[0] / s, dm[1] / s, dm[2] / s]
+}
+
+/// Converts normalized screen drag `(dmx, dmy)` + depth drag `d_depth` (metres toward camera) into a model-space delta.
+pub fn drag_delta_model(cam: &CamBasis, pose: &PedPose, depth_t: f32, dmx: f32, dmy: f32, d_depth: f32) -> [f32; 3] {
+    drag_delta_model_scaled(cam, pose, depth_t, dmx, dmy, d_depth, 1.0)
 }
 
 /// Symmetry twin vertex across the head midline (`x = 0`), on the rest head positions; returns `v` on the midline.
@@ -607,35 +742,53 @@ pub fn across_vertex(orig_pos: &[[f64; 3]], v: u32) -> u32 {
     best
 }
 
-/// Picks the handle or camera-facing front-hemisphere head vertex nearest to normalized screen point `(mx, my)`.
+/// Picks the handle or camera-facing front-hemisphere head vertex nearest to normalized screen point `(mx, my)`,
+/// with optional per-vertex outward model normals and `body_size` scaling.
 /// Returns `(vertex_idx, depth_t, is_existing_handle)`.
-/// Back-of-head vertices (on the far hemisphere facing away from the camera) are culled so hovering the face never
-/// grabs points on the back of the head.
-pub fn pick_vertex(
+#[allow(clippy::too_many_arguments)]
+pub fn pick_vertex_with_normals(
     deformed_pos: &[[f64; 3]],
+    normals: Option<&[[f32; 3]]>,
     lm: &Landmarks,
     warp: &[WarpPt],
     pose: &PedPose,
     cam: &CamBasis,
     mx: f32,
     my: f32,
+    body_size: f32,
 ) -> Option<(u32, f32, bool)> {
+    let s = if body_size.is_finite() && body_size > 0.0 { body_size } else { 1.0 };
     let aspect = cam.aspect.max(0.1);
-    let center = model_to_world(pose, lm, head_center_model(lm).map(f64::from));
+    let center = model_to_world_scaled(lm.center, lm, pose, s);
     let to_cam = [cam.pos[0] - center[0], cam.pos[1] - center[1], cam.pos[2] - center[2]];
     let tc_len = (to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2]).sqrt().max(1e-4);
     let to_cam = [to_cam[0] / tc_len, to_cam[1] / tc_len, to_cam[2] / tc_len];
-    let front_facing = |w: [f32; 3]| -> bool {
+    let front_facing = |idx: usize, w: [f32; 3]| -> bool {
         let v = [w[0] - center[0], w[1] - center[1], w[2] - center[2]];
-        v[0] * to_cam[0] + v[1] * to_cam[1] + v[2] * to_cam[2] > 0.005
+        if v[0] * to_cam[0] + v[1] * to_cam[1] + v[2] * to_cam[2] <= 0.02 * s {
+            return false;
+        }
+        if let Some(nm) = normals.filter(|ns| ns.len() == deformed_pos.len()).and_then(|ns| ns.get(idx)) {
+            let nw = [
+                pose.side[0] * nm[0] - pose.fwd[0] * nm[1] + pose.up[0] * nm[2],
+                pose.side[1] * nm[0] - pose.fwd[1] * nm[1] + pose.up[1] * nm[2],
+                pose.side[2] * nm[0] - pose.fwd[2] * nm[1] + pose.up[2] * nm[2],
+            ];
+            let vc = [cam.pos[0] - w[0], cam.pos[1] - w[1], cam.pos[2] - w[2]];
+            if nw[0] * vc[0] + nw[1] * vc[1] + nw[2] * vc[2] <= 0.0 {
+                return false;
+            }
+        }
+        true
     };
 
     let handle_r2 = 0.018f32 * 0.018f32;
     let mut best_h: Option<(u32, f32, f32)> = None;
     for w in warp.iter().filter(|w| w.d != [0.0; 3]) {
-        let Some(&p) = deformed_pos.get(w.v as usize) else { continue };
-        let wp = model_to_world(pose, lm, p);
-        if !front_facing(wp) {
+        let idx = w.v as usize;
+        let Some(&p) = deformed_pos.get(idx) else { continue };
+        let wp = model_to_world_scaled([p[0] as f32, p[1] as f32, p[2] as f32], lm, pose, s);
+        if !front_facing(idx, wp) {
             continue;
         }
         let Some((sx, sy, t)) = project_world(cam, wp) else { continue };
@@ -649,11 +802,11 @@ pub fn pick_vertex(
     if let Some((v, t, _)) = best_h {
         return Some((v, t, true));
     }
-    let mesh_r2 = 0.020f32 * 0.020f32;
+    let mesh_r2 = 0.012f32 * 0.012f32;
     let mut best_v: Option<(u32, f32, f32)> = None;
     for (i, &p) in deformed_pos.iter().enumerate() {
-        let wp = model_to_world(pose, lm, p);
-        if !front_facing(wp) {
+        let wp = model_to_world_scaled([p[0] as f32, p[1] as f32, p[2] as f32], lm, pose, s);
+        if !front_facing(i, wp) {
             continue;
         }
         let Some((sx, sy, t)) = project_world(cam, wp) else { continue };
@@ -661,14 +814,45 @@ pub fn pick_vertex(
         let dy = sy - my;
         let d2 = dx * dx + dy * dy;
         if d2 <= mesh_r2 {
-            // Prefer closest-to-camera surface, breaking ties by screen proximity
-            let better = best_v.is_none_or(|b| t < b.1 - 0.008 || ((t - b.1).abs() <= 0.008 && d2 < b.2));
+            // Strictly prefer the closest-to-camera front-facing vertex along the ray, breaking ties within 2 mm by screen proximity
+            let better = best_v.is_none_or(|b| t < b.1 - 0.002 || ((t - b.1).abs() <= 0.002 && d2 < b.2));
             if better {
                 best_v = Some((i as u32, t, d2));
             }
         }
     }
     best_v.map(|(v, t, _)| (v, t, false))
+}
+
+/// Picks the handle or camera-facing front-hemisphere head vertex nearest to `(mx, my)` with `body_size` scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_vertex_scaled(
+    deformed_pos: &[[f64; 3]],
+    lm: &Landmarks,
+    warp: &[WarpPt],
+    pose: &PedPose,
+    cam: &CamBasis,
+    mx: f32,
+    my: f32,
+    body_size: f32,
+) -> Option<(u32, f32, bool)> {
+    pick_vertex_with_normals(deformed_pos, None, lm, warp, pose, cam, mx, my, body_size)
+}
+
+/// Picks the handle or camera-facing front-hemisphere head vertex nearest to normalized screen point `(mx, my)`.
+/// Returns `(vertex_idx, depth_t, is_existing_handle)`.
+/// Back-of-head vertices (on the far hemisphere facing away from the camera) are culled so hovering the face never
+/// grabs points on the back of the head.
+pub fn pick_vertex(
+    deformed_pos: &[[f64; 3]],
+    lm: &Landmarks,
+    warp: &[WarpPt],
+    pose: &PedPose,
+    cam: &CamBasis,
+    mx: f32,
+    my: f32,
+) -> Option<(u32, f32, bool)> {
+    pick_vertex_with_normals(deformed_pos, None, lm, warp, pose, cam, mx, my, 1.0)
 }
 
 /// Applies a drag delta `move_d` onto vertex `v` (and optional mirror `twin`) starting from `base` handles.
@@ -696,6 +880,259 @@ pub fn apply_drag_handles(base: &[WarpPt], v: u32, twin: Option<u32>, move_d: [f
         }
     }
     out
+}
+
+// ----------------------------------------------------------------------------- Sims 4 anatomical zone sculpting
+
+/// Anatomical facial region under the cursor for Sims 4 CAS-style direct sculpting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceZone {
+    NoseTip,
+    NoseBridge,
+    Lips,
+    Chin,
+    Jaw,
+    Cheekbones,
+    Cheeks,
+    Eyes,
+    Ears,
+    Head,
+    NeckBack,
+}
+
+impl FaceZone {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoseTip => "Nose Tip",
+            Self::NoseBridge => "Nose Bridge",
+            Self::Lips => "Lips",
+            Self::Chin => "Chin",
+            Self::Jaw => "Jaw",
+            Self::Cheekbones => "Cheekbones",
+            Self::Cheeks => "Cheeks",
+            Self::Eyes => "Eyes",
+            Self::Ears => "Ears",
+            Self::Head => "Head",
+            Self::NeckBack => "Neck & Back",
+        }
+    }
+
+    /// Face slider keys reset when the user right-clicks this zone.
+    pub const fn reset_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::NoseTip => &["nose_w", "nose_l", "nose_u"],
+            Self::NoseBridge => &["nose_b", "nose_w", "nose_l"],
+            Self::Lips => &["lip_f", "mouth_w"],
+            Self::Chin => &["chin_w", "chin_u", "chin_f", "chin_s"],
+            Self::Jaw => &["jaw_wm", "jaw_u", "jaw_f", "jaw_s"],
+            Self::Cheekbones => &["cheek_o", "cheek_u", "cheek_s"],
+            Self::Cheeks => &["cheek_s", "cheek_o", "cheek_u"],
+            Self::Eyes => &["eye_o", "eye_u", "eye_f", "eye_s"],
+            Self::Ears => &["ear_o", "ear_u", "ear_s", "ear_lobe"],
+            Self::Head => &["head_w", "head_h", "head_d"],
+            Self::NeckBack => &["neck_w", "occ", "throat"],
+        }
+    }
+}
+
+/// Classifies a ped-local head surface vertex (`model -Y` forward, `+Z` up, `x = 0` midline) into a Sims 4 facial zone.
+pub fn classify_face_zone(pos_model: [f32; 3], lm: &Landmarks) -> FaceZone {
+    let [x, y, z] = pos_model;
+    let ax = x.abs();
+    let ry = y - lm.tip_y;
+
+    if ax < 0.024 && ry < 0.038 && z >= lm.sub_z - 0.006 && z <= lm.tip_z + 0.014 {
+        return FaceZone::NoseTip;
+    }
+    if ax < 0.020 && ry < 0.052 && z > lm.tip_z + 0.014 && z <= lm.tip_z + 0.044 {
+        return FaceZone::NoseBridge;
+    }
+    if ax >= 0.014 && ax <= 0.058 && ry < 0.072 && z > lm.tip_z + 0.012 && z <= lm.tip_z + 0.054 {
+        return FaceZone::Eyes;
+    }
+    if ax < 0.044 && ry < 0.058 && z >= lm.mouth_z - 0.018 && z < lm.sub_z - 0.004 {
+        return FaceZone::Lips;
+    }
+    if ax < 0.036 && ry < 0.078 && z >= lm.m_z - 0.034 && z < lm.mouth_z - 0.016 {
+        return FaceZone::Chin;
+    }
+    if ax >= 0.060 && (0.062..=0.148).contains(&ry) && z >= lm.mouth_z - 0.012 && z <= lm.tip_z + 0.046 {
+        return FaceZone::Ears;
+    }
+    if ax >= 0.028 && ry < 0.138 && z >= lm.m_z - 0.036 && z <= lm.mouth_z + 0.012 {
+        return FaceZone::Jaw;
+    }
+    if ax >= 0.032 && ry < 0.108 && z > lm.tip_z - 0.014 && z <= lm.tip_z + 0.028 {
+        return FaceZone::Cheekbones;
+    }
+    if ax >= 0.026 && ry < 0.108 && z > lm.mouth_z - 0.010 && z <= lm.tip_z - 0.014 {
+        return FaceZone::Cheeks;
+    }
+    if z < lm.m_z - 0.024 || ry > 0.142 {
+        return FaceZone::NeckBack;
+    }
+    FaceZone::Head
+}
+
+/// True when the camera is turned sideways (> ~55 deg off face front) so dragging adjusts profile/depth sliders.
+pub fn is_profile_view(cam: &CamBasis, pose: &PedPose) -> bool {
+    let front_dot = -(cam.forward[0] * pose.fwd[0] + cam.forward[1] * pose.fwd[1] + cam.forward[2] * pose.fwd[2]);
+    front_dot.abs() < 0.58
+}
+
+/// One control bound to a drag axis: `(FACE_CTLS index, sign * range_scale)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoneAxis {
+    pub ctl: usize,
+    /// `+1.0` or `-1.0` direction multiplier applied to the normalized drag delta.
+    pub sign: f32,
+}
+
+/// Active Sims 4 drag mapping for a hovered/grabbed facial zone at the current camera angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoneDragMap {
+    pub zone: FaceZone,
+    pub profile: bool,
+    /// Horizontal mouse drag control (screen +X = right).
+    pub h: Option<ZoneAxis>,
+    /// Vertical mouse drag control (screen +Y = down).
+    pub v: Option<ZoneAxis>,
+    /// Scroll wheel / Shift+drag control (wheel up = positive).
+    pub w: Option<ZoneAxis>,
+    /// Human-readable active axes hint (e.g. `"Width / Length"` or `"Forward / Height"`).
+    pub axes: &'static str,
+}
+
+impl ZoneDragMap {
+    pub fn dirs(&self) -> u8 {
+        u8::from(self.h.is_some()) | (u8::from(self.v.is_some()) << 1) | (u8::from(self.w.is_some()) << 2)
+    }
+}
+
+/// Builds the angle-aware Sims 4 drag mapping for `zone` at hit point `hit_model`.
+/// Pulling outward away from the face midline widens symmetric features; in profile view, pulling in the face's
+/// forward direction extends nose/chin/jaw/head forward regardless of whether the character faces left or right.
+pub fn zone_drag_map(
+    zone: FaceZone,
+    hit_model: [f32; 3],
+    lm: &Landmarks,
+    pose: &PedPose,
+    cam: &CamBasis,
+    body_size: f32,
+) -> ZoneDragMap {
+    let profile = is_profile_view(cam, pose);
+    // Screen outward sign for symmetric width sliders: pulling away from the projected head midline widens (+1).
+    let outward_sign = match (
+        project_world(cam, model_to_world_scaled(lm.center, lm, pose, body_size)),
+        project_world(cam, model_to_world_scaled(hit_model, lm, pose, body_size)),
+    ) {
+        (Some((cx, _, _)), Some((hx, _, _))) if (hx - cx).abs() > 0.006 => {
+            if hx >= cx { 1.0 } else { -1.0 }
+        }
+        _ => 1.0,
+    };
+    // Screen forward sign for profile depth sliders: dragging in the direction the face points extends forward (+1).
+    let fwd_dot = cam.right[0] * pose.fwd[0] + cam.right[1] * pose.fwd[1] + cam.right[2] * pose.fwd[2];
+    let fwd_sign = if fwd_dot >= 0.0 { 1.0 } else { -1.0 };
+
+    let ax = |key: &str, sign: f32| crate::face::find(key).map(|ctl| ZoneAxis { ctl, sign });
+    let (h, v, w, axes) = match (zone, profile) {
+        (FaceZone::NoseTip, false) => (ax("nose_w", outward_sign), ax("nose_u", -1.0), ax("nose_l", 1.0), "Width / Tip Height"),
+        (FaceZone::NoseTip, true) => (ax("nose_l", fwd_sign), ax("nose_u", -1.0), ax("nose_w", 1.0), "Length / Tip Height"),
+        (FaceZone::NoseBridge, false) => (ax("nose_w", outward_sign), ax("nose_b", -1.0), ax("nose_l", 1.0), "Width / Bridge"),
+        (FaceZone::NoseBridge, true) => (ax("nose_b", fwd_sign), ax("nose_u", -1.0), ax("nose_l", 1.0), "Bridge / Tip Height"),
+        (FaceZone::Lips, false) => (ax("mouth_w", outward_sign), ax("lip_f", -1.0), ax("lip_f", 1.0), "Mouth Width / Lip Fullness"),
+        (FaceZone::Lips, true) => (ax("lip_f", fwd_sign), ax("lip_f", -1.0), ax("mouth_w", 1.0), "Lip Fullness"),
+        (FaceZone::Chin, false) => (ax("chin_w", outward_sign), ax("chin_u", -1.0), ax("chin_s", 1.0), "Width / Height"),
+        (FaceZone::Chin, true) => (ax("chin_f", fwd_sign), ax("chin_u", -1.0), ax("chin_s", 1.0), "Forward / Height"),
+        (FaceZone::Jaw, false) => (ax("jaw_wm", outward_sign), ax("jaw_u", 1.0), ax("jaw_s", 1.0), "Width / Length"),
+        (FaceZone::Jaw, true) => (ax("jaw_f", fwd_sign), ax("jaw_u", 1.0), ax("jaw_s", 1.0), "Forward / Length"),
+        (FaceZone::Cheekbones, false) => (ax("cheek_o", outward_sign), ax("cheek_u", -1.0), ax("cheek_s", 1.0), "Cheekbones / Height"),
+        (FaceZone::Cheekbones, true) => (ax("cheek_s", fwd_sign), ax("cheek_u", -1.0), ax("cheek_o", 1.0), "Fullness / Height"),
+        (FaceZone::Cheeks, false) => (ax("cheek_s", outward_sign), ax("cheek_u", -1.0), ax("cheek_o", 1.0), "Fullness / Height"),
+        (FaceZone::Cheeks, true) => (ax("cheek_s", fwd_sign), ax("cheek_u", -1.0), ax("cheek_o", 1.0), "Fullness / Height"),
+        (FaceZone::Eyes, false) => (ax("eye_o", outward_sign), ax("eye_u", -1.0), ax("eye_s", 1.0), "Spacing / Height • Wheel: Size"),
+        (FaceZone::Eyes, true) => (ax("eye_f", fwd_sign), ax("eye_u", -1.0), ax("eye_s", 1.0), "Depth / Height • Wheel: Size"),
+        (FaceZone::Ears, false) => (ax("ear_o", outward_sign), ax("ear_u", -1.0), ax("ear_s", 1.0), "Flare / Height • Wheel: Size"),
+        (FaceZone::Ears, true) => (ax("ear_o", -fwd_sign), ax("ear_u", -1.0), ax("ear_s", 1.0), "Flare / Height • Wheel: Size"),
+        (FaceZone::Head, false) => (ax("head_w", outward_sign), ax("head_h", -1.0), ax("head_d", 1.0), "Width / Height"),
+        (FaceZone::Head, true) => (ax("head_d", fwd_sign), ax("head_h", -1.0), ax("head_w", 1.0), "Depth / Height"),
+        (FaceZone::NeckBack, false) => (ax("neck_w", outward_sign), ax("throat", -1.0), ax("occ", 1.0), "Neck Width / Throat"),
+        (FaceZone::NeckBack, true) => {
+            if hit_model[1] > lm.center[1] {
+                (ax("occ", -fwd_sign), ax("neck_w", -1.0), ax("head_d", 1.0), "Back of Head")
+            } else {
+                (ax("throat", fwd_sign), ax("neck_w", -1.0), ax("jaw_f", 1.0), "Throat")
+            }
+        }
+    };
+    ZoneDragMap { zone, profile, h, v, w, axes }
+}
+
+/// Formats one face slider value cleanly (`+12%` for scales, `-1.4 mm` for moves).
+pub fn format_ctl_value(ctl: usize, v: f32) -> String {
+    use crate::face::FKind::*;
+    let Some(c) = FACE_CTLS.get(ctl) else { return String::new() };
+    match c.kind {
+        ScaleSide | ScaleUp | ScaleFwd | ScaleAll => format!("{:+.0}%", v * 100.0),
+        _ => format!("{:+.1} mm", v * 1000.0),
+    }
+}
+
+/// Applies normalized screen drag `(dmx, dmy)` + accumulated wheel/depth steps onto `base` slider values using `map`.
+/// Full slider span corresponds to ~`0.16` normalized screen drag (~250 px at 1080p) for smooth, tactile Sims 4 control.
+pub fn apply_zone_drag(
+    base: &Values,
+    map: &ZoneDragMap,
+    dmx: f32,
+    dmy: f32,
+    wheel_steps: f32,
+    shift_held: bool,
+) -> (Values, String) {
+    const DRAG_SPAN: f32 = 0.16;
+    const WHEEL_STEP_SHARE: f32 = 0.08;
+    let mut vals = *base;
+    let mut apply_axis = |axis: ZoneAxis, delta_norm: f32| -> Option<(usize, f32)> {
+        let c = FACE_CTLS.get(axis.ctl)?;
+        let span = c.hi - c.lo;
+        let next = (vals.0[axis.ctl] + axis.sign * delta_norm * span).clamp(c.lo, c.hi);
+        vals.set(axis.ctl, next);
+        Some((axis.ctl, vals.0[axis.ctl]))
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if shift_held {
+        if let Some(w_ax) = map.w {
+            let delta = (-dmy / DRAG_SPAN) + wheel_steps * WHEEL_STEP_SHARE;
+            if let Some((i, v)) = apply_axis(w_ax, delta) {
+                parts.push(format!("{} {}", FACE_CTLS[i].label, format_ctl_value(i, v)));
+            }
+        }
+    } else {
+        if let Some(h_ax) = map.h {
+            if let Some((i, v)) = apply_axis(h_ax, dmx / DRAG_SPAN) {
+                parts.push(format_ctl_value(i, v));
+            }
+        }
+        if let Some(v_ax) = map.v {
+            // Avoid double-applying when lips profile maps both H and V to lip_f.
+            if map.h.is_none_or(|h| h.ctl != v_ax.ctl) {
+                if let Some((i, v)) = apply_axis(v_ax, dmy / DRAG_SPAN) {
+                    parts.push(format_ctl_value(i, v));
+                }
+            }
+        }
+        if wheel_steps.abs() > 1e-4 {
+            if let Some(w_ax) = map.w {
+                if let Some((i, v)) = apply_axis(w_ax, wheel_steps * WHEEL_STEP_SHARE) {
+                    if map.h.is_none_or(|h| h.ctl != i) && map.v.is_none_or(|v| v.ctl != i) {
+                        parts.push(format!("{} {}", FACE_CTLS[i].label, format_ctl_value(i, v)));
+                    }
+                }
+            }
+        }
+    }
+    (vals, parts.join("  /  "))
 }
 
 /// What a head's position words hold right now, against the game's own words and the last words we wrote there.
@@ -744,6 +1181,68 @@ mod tests {
         assert_eq!(held(&ours, &stock, None), Held::Foreign);
         assert_eq!(held(&[1, 9, 4], &stock, Some(&ours)), Held::Foreign);
         assert_eq!(held(&[1, 2], &stock, None), Held::Foreign, "a shorter block is not this head");
+    }
+
+    #[test]
+    fn sims4_zone_classification_and_outward_sign() {
+        let lm = Landmarks {
+            tip_y: -0.11,
+            tip_z: 1.65,
+            m_z: 1.56,
+            mouth_z: 1.611,
+            pog_z: 1.578,
+            sub_z: 1.631,
+            center: [0.0, -0.02, 1.65],
+        };
+        assert_eq!(classify_face_zone([0.0, -0.108, 1.65], &lm), FaceZone::NoseTip);
+        assert_eq!(classify_face_zone([0.0, -0.095, 1.675], &lm), FaceZone::NoseBridge);
+        assert_eq!(classify_face_zone([0.032, -0.085, 1.685], &lm), FaceZone::Eyes);
+        assert_eq!(classify_face_zone([0.010, -0.095, 1.610], &lm), FaceZone::Lips);
+        assert_eq!(classify_face_zone([0.010, -0.085, 1.575], &lm), FaceZone::Chin);
+        assert_eq!(classify_face_zone([0.055, -0.060, 1.580], &lm), FaceZone::Jaw);
+        assert_eq!(classify_face_zone([0.050, -0.065, 1.655], &lm), FaceZone::Cheekbones);
+        assert_eq!(classify_face_zone([0.075, -0.020, 1.660], &lm), FaceZone::Ears);
+        assert_eq!(classify_face_zone([0.0, -0.070, 1.730], &lm), FaceZone::Head);
+
+        // Front camera looking at face (-Y forward -> world +Y), ped left = -X (screen right), right = +X (screen left).
+        let pose = PedPose {
+            eye_mid: [0.0, 0.0, 1.68],
+            side: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fwd: [0.0, 1.0, 0.0],
+        };
+        let cam_front = CamBasis {
+            pos: [0.0, 0.65, 1.68],
+            right: [1.0, 0.0, 0.0],
+            forward: [0.0, -1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_deg: 24.0,
+            aspect: 16.0 / 9.0,
+        };
+        assert!(!is_profile_view(&cam_front, &pose));
+        // Right side of screen (+X) widens when dragging right (+dmx); left side (-X) widens when dragging left (-dmx).
+        let m_right = zone_drag_map(FaceZone::Jaw, [0.055, -0.06, 1.58], &lm, &pose, &cam_front, 1.0);
+        let m_left = zone_drag_map(FaceZone::Jaw, [-0.055, -0.06, 1.58], &lm, &pose, &cam_front, 1.0);
+        assert_eq!(m_right.h.unwrap().sign, 1.0);
+        assert_eq!(m_left.h.unwrap().sign, -1.0);
+        let (v_out, _) = apply_zone_drag(&Values::default(), &m_left, -0.08, 0.0, 0.0, false);
+        assert!(v_out.0[m_left.h.unwrap().ctl] > 0.0, "pulling left jaw outward widens jaw");
+
+        // Profile camera from the side -> profile=true, dragging chin forward increases chin_f.
+        let cam_side = CamBasis {
+            pos: [0.65, 0.0, 1.68],
+            right: [0.0, 1.0, 0.0],
+            forward: [-1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_deg: 24.0,
+            aspect: 16.0 / 9.0,
+        };
+        assert!(is_profile_view(&cam_side, &pose));
+        let m_chin = zone_drag_map(FaceZone::Chin, [0.0, -0.085, 1.575], &lm, &pose, &cam_side, 1.0);
+        assert!(m_chin.profile);
+        assert_eq!(m_chin.h.unwrap().ctl, crate::face::find("chin_f").unwrap());
+        let (v_fwd, _) = apply_zone_drag(&Values::default(), &m_chin, 0.08, 0.0, 0.0, false);
+        assert!(v_fwd.0[m_chin.h.unwrap().ctl] > 0.0, "pulling chin forward in profile increases chin_f");
     }
 
     #[test]
@@ -828,7 +1327,7 @@ mod tests {
     }
 
     fn lms() -> Landmarks {
-        Landmarks { tip_y: -0.10, tip_z: 0.58, m_z: 0.50, mouth_z: 0.54, pog_z: 0.51, sub_z: 0.55 }
+        Landmarks { tip_y: -0.10, tip_z: 0.58, m_z: 0.50, mouth_z: 0.54, pog_z: 0.51, sub_z: 0.55, center: [0.0, 0.015, 0.595] }
     }
 
     fn patch() -> Vec<[f64; 3]> {
@@ -936,5 +1435,102 @@ mod tests {
         // Midline vertex stays x=0 under mirror symmetry
         let mid = apply_drag_handles(&[], 0, Some(0), [0.008, -0.004, 0.002]);
         assert_eq!(mid[0], WarpPt { v: 0, d: [0.0, -0.004, 0.002] });
+        // Front-facing dot helper matches pick_vertex culling
+        assert!(is_front_facing([0.0, -0.10, 0.58], &lm, &pose0, cam.pos, 1.0));
+        assert!(!is_front_facing([0.0, 0.10, 0.58], &lm, &pose0, cam.pos, 1.0));
+    }
+
+    #[test]
+    fn axis_mode_encode_decode_round_trip_all_modes_and_rejects_invalid() {
+        let make_hdr = |mode: u32| -> [u8; 0x80] {
+            let mut b = [0u8; 0x80];
+            b[0..4].copy_from_slice(&0x4042u32.to_le_bytes());
+            let s1 = (4864u32) << 8;
+            b[4..8].copy_from_slice(&s1.to_le_bytes());
+            let base = [-0.50f32, -0.50f32, -0.50f32];
+            let step = [1e-7f32, 1e-7f32, 2e-5f32];
+            for i in 0..3 {
+                b[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&base[i].to_le_bytes());
+                b[0x70 + i * 4..0x74 + i * 4].copy_from_slice(&step[i].to_le_bytes());
+            }
+            b[0x6c..0x70].copy_from_slice(&mode.to_le_bytes());
+            b
+        };
+        assert!(parse_header(&make_hdr(3)).is_none(), "axis_mode > 2 must be rejected");
+        assert!(parse_header(&make_hdr(99)).is_none());
+
+        let sample = [0.042, -0.115, 0.573];
+        for mode in 0..=2u32 {
+            let hdr = parse_header(&make_hdr(mode)).expect("valid mode");
+            assert_eq!(hdr.axis_mode, mode);
+            let q = encode_pos(&hdr, sample[0], sample[1], sample[2]);
+            let back = decode_pos(&hdr, q);
+            for k in 0..3 {
+                assert!(
+                    (back[k] - sample[k]).abs() < 2e-5,
+                    "mode {mode} axis {k}: got {} expected {}",
+                    back[k],
+                    sample[k]
+                );
+            }
+            // Verify the 16-bit slot (c) actually carries axis `mode` (0->X, 1->Y, 2->Z)
+            let (_, _, c) = decode_word(q);
+            let c_val = hdr.base[2] as f64 + hdr.step[2] as f64 * c as f64;
+            assert!(
+                (c_val - sample[mode as usize]).abs() < 2e-5,
+                "mode {mode}: 16-bit slot c decoded {c_val} vs sample[{mode}]={}",
+                sample[mode as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn head_box_and_scaled_backface_and_arm_pose() {
+        let head_cloud = [
+            [-0.088, -0.105, 0.44],
+            [0.088, 0.105, 0.73],
+        ];
+        assert!(is_head_box(&head_cloud));
+        // Too small (accessory / earring)
+        assert!(!is_head_box(&[[0.07, -0.02, 0.58], [0.09, 0.0, 0.62]]));
+        // Too large (full body)
+        assert!(!is_head_box(&[[-0.25, -0.15, -0.90], [0.25, 0.15, 0.75]]));
+        // Off-center
+        assert!(!is_head_box(&[[0.02, -0.10, 0.44], [0.22, 0.10, 0.73]]));
+
+        // PedPose::from_arms matches PedPose::from_bones axes when facing +Y
+        let head = [0.0, 0.0, 1.68];
+        let neck = [0.0, 0.0, 1.55];
+        let p_arms = PedPose::from_arms([-0.18, 0.0, 1.40], [0.18, 0.0, 1.40], head, neck).unwrap();
+        assert!((p_arms.fwd[1] - 1.0).abs() < 1e-4);
+        assert!((p_arms.up[2] - 1.0).abs() < 1e-4);
+        assert!((p_arms.side[0] + 1.0).abs() < 1e-4);
+
+        // Scaled model_to_world doubles displacement from eye anchor at body_size=2.0
+        let lm = lms();
+        let w1 = model_to_world_scaled([0.05, -0.10, 0.58], &lm, &p_arms, 1.0);
+        let w2 = model_to_world_scaled([0.05, -0.10, 0.58], &lm, &p_arms, 2.0);
+        let d1 = w1[0] - p_arms.eye_mid[0];
+        let d2 = w2[0] - p_arms.eye_mid[0];
+        assert!((d2 - 2.0 * d1).abs() < 1e-5);
+        // Non-positive body_size falls back to 1.0
+        assert_eq!(model_to_world_scaled([0.05, -0.10, 0.58], &lm, &p_arms, 0.0), w1);
+        assert_eq!(model_to_world_scaled([0.05, -0.10, 0.58], &lm, &p_arms, -1.0), w1);
+
+        // Outward normal culling rejects an interior/back-facing vertex even in front of center
+        let cam = CamBasis {
+            pos: [0.0, 0.60, 0.58],
+            right: [-1.0, 0.0, 0.0],
+            forward: [0.0, -1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_deg: 32.0,
+            aspect: 16.0 / 9.0,
+        };
+        let pose0 = PedPose::from_entity([0.0, 0.0, 0.0], 0.0, &lm);
+        let verts = [[0.0, -0.10, 0.58], [0.0, -0.095, 0.58]];
+        // v0 has inward-facing normal (+Y in model space -> -Y world, away from camera); v1 faces camera (-Y model -> +Y world)
+        let normals = [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+        let hit = pick_vertex_with_normals(&verts, Some(&normals), &lm, &[], &pose0, &cam, 0.5, 0.5, 1.0).unwrap();
+        assert_eq!(hit.0, 1, "back-facing normal must be culled in favor of front-facing surface");
     }
 }

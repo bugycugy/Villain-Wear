@@ -346,8 +346,18 @@ pub fn showing(expect: &[u32], worn: &[u32]) -> bool {
     present * 2 > expect.len()
 }
 
-/// Jason's 1.0.2.1 base anatomy IDs (head, upper, lower, face; verified in Modmee `story_body.inc:23-24,115-116`).
-pub const JASON_BODY: [u32; 4] = [0x1ffa_54dc, 0xb9ba_b173, 0x2578_9079, 0x9035_5d25];
+/// Jason's 1.0.2.1 Jason-only bodypart hashes: head, eyes/face, upper/lower body variants
+/// (Modmee `story_body.inc:24-32`, `body_finish.hpp:85-86`), and Jason-only `BASE` (`3DB5F65A`)
+/// bodyparts (verified absent from `people_pieces.inc`, `people_slots.inc`, `catalog-people.tsv`,
+/// and `catalog-wear.tsv`; excludes fitness shape `0x8595c4c1` and catalog hair/beard/brow items).
+#[rustfmt::skip]
+pub const JASON_BODY: [u32; 22] = [
+    0x1ffa_54dc, 0xb9ba_b173, 0x2578_9079, 0x9035_5d25, // head, upper, lower, eyes/face
+    0x3799_c88d, 0x2dfa_d671, // upper body variants
+    0xa653_999b, 0x6d06_9bf3, 0xe13a_2b84, // lower body variants
+    0x0a10_293e, 0x32fe_9e34, 0x4043_69b4, 0x4763_f298, 0x7d49_e472, 0x8797_57f2,
+    0x97ce_a2b6, 0x9b35_5f82, 0xaf03_009b, 0xaf85_056d, 0xb543_c553, 0xbb79_5106, 0xddad_5194,
+];
 
 /// The lead wears their own body (any of their own body parts): used to tell "the game dressed them again" when the
 /// look's own pieces are not known yet, and to accept a `before` snapshot as theirs.
@@ -868,6 +878,12 @@ mod tests {
             assert!(!wears_own_body(Lead::Lucia, &[part]));
         }
         assert!(!wears_own_body(Lead::Jason, &[lucia_part]));
+        let mut uniq = JASON_BODY.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), JASON_BODY.len(), "JASON_BODY must have no duplicate hashes");
+        assert!(!JASON_BODY.contains(&0x8595_c4c1), "fitness shape must not be in JASON_BODY");
+        assert!(!JASON_BODY.contains(&0x6324_c736), "catalog hairstyle must not be in JASON_BODY");
     }
 
     #[test]

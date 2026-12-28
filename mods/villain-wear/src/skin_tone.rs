@@ -928,7 +928,7 @@ fn match_leads(base: usize, st: &mut St, target: usize) {
         let values = *st.wanted.entry(model).or_insert_with(|| read_file(model).0);
         let r = crate::probe_logic::read_ped(&crate::live::ProcMem, base, ped);
         let Some(worn) = r.meta.and_then(|m| crate::probe_logic::read_worn(&crate::live::ProcMem, m).ok()).map(|w| w.0) else { continue };
-        let head = worn.iter().find(|w| HEAD_SLOTS.contains(&w.cat)).map_or(0, |w| w.item);
+        let head = worn.iter().rfind(|w| HEAD_SLOTS.contains(&w.cat)).map_or(0, |w| w.item);
         let items: Vec<u32> = worn.iter().map(|w| w.item).collect();
         let (upper, lower) = crate::story_body_logic::torso_and_legs(&items);
         if head == 0 || upper.is_none() {
@@ -969,6 +969,63 @@ fn load(model: u64) {
 pub fn reload_on_open() {
     RELOAD.store(true, Relaxed);
     PREPARE.store(true, Relaxed);
+}
+
+/// Menu closed without Wear ("Just exit"): reload saved skin/wet/sweat values from disk so unsaved preview
+/// edits revert cleanly and never leak onto the live player.
+pub(crate) fn menu_closed() {
+    RELOAD.store(true, Relaxed);
+    if let Ok(mut guard) = ST.try_lock() {
+        if let Some(st) = guard.as_mut() {
+            let m = st.model;
+            st.model = 0;
+            st.dirty_at = Some(crate::preview_copy::now_ms());
+            if m != 0 {
+                let (saved, _) = read_file(m);
+                st.wanted.insert(m, saved);
+                let mut g = sk::lock();
+                g.values = saved;
+                g.rev += 1;
+                g.loaded_rev = g.rev;
+            }
+        }
+    }
+    if let Ok(mut tr) = WET_TR.try_lock() {
+        tr.preview = (sk::Track::default(), sk::Track::default(), (0, 0));
+    }
+    if let Ok(mut ls) = WET_LAST_STATE.try_lock() {
+        *ls = ((0, 0), None);
+    }
+    WET_NEXT.store(0, Relaxed);
+}
+
+/// Save-load teardown: clears appearance rebuild limits, skin-match cache, sorter ring, and wet/sweat trackers.
+pub(crate) fn on_save_load() {
+    RELOAD.store(true, Relaxed);
+    if let Ok(mut guard) = ST.lock() {
+        if let Some(st) = guard.as_mut() {
+            st.model = 0;
+            st.limits = sl::Limits::default();
+            st.matched.clear();
+            st.wanted.clear();
+            st.dirty_at = None;
+            st.busy_until = 0;
+            st.check_at = 0;
+            st.match_at = 0;
+        }
+    }
+    for (app, tex) in &SEEN {
+        app.store(0, Relaxed);
+        tex.store(0, Relaxed);
+    }
+    SEEN_W.store(0, Relaxed);
+    if let Ok(mut tr) = WET_TR.lock() {
+        *tr = WetTrackers::new();
+    }
+    if let Ok(mut ls) = WET_LAST_STATE.lock() {
+        *ls = ((0, 0), None);
+    }
+    WET_NEXT.store(0, Relaxed);
 }
 
 /// Wear confirmed: the choices of the character in the menu are saved.
@@ -1077,88 +1134,173 @@ fn install(base: usize) -> Result<(), String> {
     }
 }
 
+struct WetTrackers {
+    player: (sk::Track, sk::Track, (u64, u64)),
+    preview: (sk::Track, sk::Track, (u64, u64)),
+}
+
+impl WetTrackers {
+    const fn new() -> Self {
+        Self {
+            player: (
+                sk::Track { base: 0.0, known: false, on: false },
+                sk::Track { base: 0.0, known: false, on: false },
+                (0, 0),
+            ),
+            preview: (
+                sk::Track { base: 0.0, known: false, on: false },
+                sk::Track { base: 0.0, known: false, on: false },
+                (0, 0),
+            ),
+        }
+    }
+}
+
+static WET_NEXT: AtomicU64 = AtomicU64::new(0);
+static WET_TR: Mutex<WetTrackers> = Mutex::new(WetTrackers::new());
+static WET_LAST_STATE: Mutex<((i32, i32), Option<(u64, u64)>)> = Mutex::new(((0, 0), None));
+
 /// Wet skin and sweat are left alone while a save loads or a model swap is in flight.
 fn wet_gated(save_loading: bool, swap_busy: bool) -> bool {
     save_loading || swap_busy
 }
 
 /// On the game's script thread, through VISE, every script tick.
-/// Wet skin and sweat on the played character: the game's own wetness (Modmee creator.inc `cc_wet_tick`,
-/// GPL-3.0-or-later, _SET_PED_WETNESS_AMOUNT 0x8F175D3406300A44 with 0..1, CLEAR_PED_WETNESS 0x255BC181638DF889) and
-/// SET_PED_SWEAT 0xA69C82E0D84FBFA0 (Ped, float; Kerosene sdk natives.h). The game dries wetness off, so it is put on
-/// again every half second. Read-back (catalog EG rank 6): _GET_PED_WETNESS_AMOUNT 0x4C68AA237855126A and _GET_PED_SWEAT
-/// 0x3EBFABE9D5A7677E (Ped) -> float (VISE docs, evidence: the floats the setters write); the slider at 0 reads what the
-/// title had and puts it back when the slider returns to 0 (`sk::Track`). The sweat scale is taken as 0..1 like
-/// wetness: UNVERIFIED in the title.
+/// Wet skin (`0..1`) and sweat (`0..100`, `PED::SET_PED_SWEAT`): paired with `SET_PED_WETNESS_HEIGHT`,
+/// `SET_PED_WETNESS_ENABLED_THIS_FRAME` (invoked every tick while active), `_SET_OUTFIT_WETNESS_LEVEL`,
+/// and `_SET_PED_HAIR_WETNESS`. Targets the preview copy ONLY while the menu is open with an active copy,
+/// and the live played ped otherwise (works on Cal and swapped NPCs too).
 fn wet_tick(base: usize) {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static TR: Mutex<(sk::Track, sk::Track, (u64, u64))> = Mutex::new((sk::Track { base: 0.0, known: false, on: false }, sk::Track { base: 0.0, known: false, on: false }, (0, 0)));
-    let now = crate::preview_copy::now_ms();
-    if now < NEXT.load(Relaxed) {
+    const NAT_SET_WETNESS_AMOUNT: u64 = 0x8F17_5D34_0630_0A44;
+    const NAT_SET_WETNESS_HEIGHT: u64 = 0x2DA8_E55F_BB34_9BB8;
+    const NAT_SET_WETNESS_ENABLED_THIS_FRAME: u64 = 0xF84A_CFE6_4AB7_A1B6;
+    const NAT_SET_OUTFIT_WETNESS_LEVEL: u64 = 0xF035_1518_3149_9B64;
+    const NAT_SET_PED_HAIR_WETNESS: u64 = 0x1012_8FD6_A87E_E4A5;
+    const NAT_CLEAR_PED_WETNESS: u64 = 0x255B_C181_638D_F889;
+    const NAT_GET_WETNESS_AMOUNT: u64 = 0x4C68_AA23_7855_126A;
+    const NAT_SET_PED_SWEAT: u64 = 0xA69C_82E0_D84F_BFA0;
+    const NAT_CLEAR_PED_SWEAT: u64 = 0xEBD9_4156_96AC_CF5C;
+    const NAT_GET_PED_SWEAT: u64 = 0x3EBF_ABE9_D5A7_677E;
+
+    if wet_gated(crate::vise_link::save_loading(base), crate::model_swap::busy())
+        || crate::vise_link::cutscene_playing()
+    {
         return;
     }
-    // Modmee creator.inc:14534-14562 (cc_wet_tick): nothing while a save loads or a body swap is under way.
-    if wet_gated(crate::vise_link::save_loading(base), crate::model_swap::busy()) {
+    let menu_open = crate::preview_copy::WANT.load(Relaxed);
+    let player = crate::preview_copy::player();
+    let preview_copy = if menu_open {
+        crate::preview_copy::target().filter(|&p| (p.0 | p.1) != 0 && crate::preview_copy::exists(p) && Some(p) != player)
+    } else {
+        None
+    };
+    let (target, is_preview) = if let Some(p) = preview_copy {
+        (p, true)
+    } else if menu_open && crate::preview_copy::ENABLED.load(Relaxed) {
+        // Preview copy is spawning/switching: never leak unsaved menu or partner edits onto the live player.
         return;
-    }
-    NEXT.store(now + 500, Relaxed);
+    } else if let Some(h) = player {
+        (h, false)
+    } else {
+        return;
+    };
+
     let v = sk::lock().values;
     let (wet, sweat) = (v.wet(), v.sweat());
-    let Some(h) = crate::preview_copy::player() else { return };
-    let mut g = TR.lock().unwrap_or_else(|e| e.into_inner());
-    if g.2 != h {
-        // another character stands: what was read belongs to the one before
-        *g = (sk::Track::default(), sk::Track::default(), h);
+    if wet > 0 {
+        let _ = crate::vise_link::invoke(NAT_SET_WETNESS_ENABLED_THIS_FRAME, &[target.0, target.1]);
     }
-    let read = |hash: u64| crate::vise_link::invoke(hash, &[h.0, h.1]).map(|r| f32::from_bits(r[0] as u32));
-    let a = g.0.step(wet, read(0x4C68_AA23_7855_126A));
-    let b = g.1.step(sweat, read(0x3EBF_ABE9_D5A7_677E));
-    let own = [g.0.own_pct(), g.1.own_pct()];
-    drop(g);
-    if sk::lock().own != own {
-        sk::lock().own = own;
+    let now = crate::preview_copy::now_ms();
+    let changed = WET_LAST_STATE
+        .lock()
+        .map(|mut s| {
+            let cur = ((wet, sweat), Some(target));
+            let diff = *s != cur;
+            *s = cur;
+            diff
+        })
+        .unwrap_or(false);
+    if !changed && now < WET_NEXT.load(Relaxed) {
+        return;
     }
-    let put = |hash: u64, v: f32| crate::vise_link::invoke(hash, &[h.0, h.1, u64::from(v.to_bits())]);
+    WET_NEXT.store(now + 500, Relaxed);
+
+    let mut tr_all = WET_TR.lock().unwrap_or_else(|e| e.into_inner());
+    let g = if is_preview { &mut tr_all.preview } else { &mut tr_all.player };
+    if g.2 != target {
+        *g = (sk::Track::default(), sk::Track::default(), target);
+    }
+    let read = |hash: u64| crate::vise_link::invoke(hash, &[target.0, target.1]).map(|r| f32::from_bits(r[0] as u32));
+    let a = g.0.step(wet, read(NAT_GET_WETNESS_AMOUNT));
+    let b = g.1.step_sweat(sweat, read(NAT_GET_PED_SWEAT));
+    let own = [g.0.own_pct(), g.1.own_sweat_pct()];
+    drop(tr_all);
+    {
+        let mut g = sk::lock();
+        if g.own != own {
+            g.own = own;
+        }
+    }
+    let put = |ped: (u64, u64), hash: u64, val: f32| {
+        crate::vise_link::invoke(hash, &[ped.0, ped.1, u64::from(val.to_bits())])
+    };
     match a {
-        sk::Act::Put(v) => {
-            if put(0x8F17_5D34_0630_0A44, v).is_none() {
+        sk::Act::Put(val) => {
+            let _ = crate::vise_link::invoke(NAT_SET_WETNESS_ENABLED_THIS_FRAME, &[target.0, target.1]);
+            let _ = put(target, NAT_SET_WETNESS_HEIGHT, 2.0);
+            let ok = put(target, NAT_SET_WETNESS_AMOUNT, val).is_some();
+            let _ = put(target, NAT_SET_OUTFIT_WETNESS_LEVEL, val);
+            let _ = put(target, NAT_SET_PED_HAIR_WETNESS, val);
+            if !ok {
                 note("wet", "the game did not take it");
             }
         }
-        sk::Act::Restore(v) => {
-            if v <= 0.0005 {
-                crate::vise_link::invoke(0x255B_C181_638D_F889, &[h.0, h.1]);
+        sk::Act::Restore(val) => {
+            if val <= 0.0005 {
+                let _ = crate::vise_link::invoke(NAT_CLEAR_PED_WETNESS, &[target.0, target.1]);
+                let _ = put(target, NAT_SET_WETNESS_HEIGHT, 0.0);
+                let _ = put(target, NAT_SET_OUTFIT_WETNESS_LEVEL, 0.0);
+                let _ = put(target, NAT_SET_PED_HAIR_WETNESS, 0.0);
             } else {
-                put(0x8F17_5D34_0630_0A44, v);
+                let _ = crate::vise_link::invoke(NAT_SET_WETNESS_ENABLED_THIS_FRAME, &[target.0, target.1]);
+                let _ = put(target, NAT_SET_WETNESS_HEIGHT, 2.0);
+                let _ = put(target, NAT_SET_WETNESS_AMOUNT, val);
+                let _ = put(target, NAT_SET_OUTFIT_WETNESS_LEVEL, val);
+                let _ = put(target, NAT_SET_PED_HAIR_WETNESS, val);
             }
-            note("wet", &format!("back to what the title had ({:.0} %)", v * 100.0));
+            note("wet", &format!("back to what the title had ({:.0} %)", val * 100.0));
         }
         sk::Act::Idle => {}
     }
     match b {
-        sk::Act::Put(v) => {
-            if put(0xA69C_82E0_D84F_BFA0, v).is_none() {
+        sk::Act::Put(val) => {
+            let ok = put(target, NAT_SET_PED_SWEAT, val).is_some();
+            if !ok {
                 note("sweat", "the game did not take it");
             }
         }
-        sk::Act::Restore(v) => {
-            put(0xA69C_82E0_D84F_BFA0, v);
-            note("sweat", &format!("back to what the title had ({:.0} %)", v * 100.0));
+        sk::Act::Restore(val) => {
+            if val <= 0.0005 {
+                let _ = crate::vise_link::invoke(NAT_CLEAR_PED_SWEAT, &[target.0, target.1]);
+            } else {
+                let _ = put(target, NAT_SET_PED_SWEAT, val);
+            }
+            note("sweat", &format!("back to what the title had ({val:.0} %)"));
         }
         sk::Act::Idle => {}
     }
 }
 
 pub fn tick() {
-    if !ENABLED.load(Relaxed) {
-        return;
-    }
     let base = crate::preview_copy::base();
     if base == 0 {
         return;
     }
-    wet_tick(base);
-    let Ok(mut guard) = ST.try_lock() else { return };
+    let shader_enabled = ENABLED.load(Relaxed);
+    let Ok(mut guard) = ST.try_lock() else {
+        wet_tick(base);
+        return;
+    };
     let st = guard.get_or_insert_with(|| St {
         checked: false,
         tries: 0,
@@ -1175,7 +1317,24 @@ pub fn tick() {
         busy_until: 0,
         dirty_at: None,
     });
-    if st.off {
+    // Handle RELOAD and target model-switch loading BEFORE wet_tick, and even if the skin_tone shader hook is off.
+    if RELOAD.swap(false, Relaxed) {
+        st.model = 0;
+    }
+    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
+    let target = if copy != 0 && copy != player { copy } else { player };
+    let model = (target != 0).then(|| model_of(target)).flatten();
+    if let Some(m) = model {
+        if m != st.model {
+            st.model = m;
+            load(m);
+            st.wanted.insert(m, sk::lock().values);
+        }
+    }
+    if !shader_enabled || st.off {
+        drop(guard);
+        wet_tick(base);
         return;
     }
     if !st.checked {
@@ -1184,6 +1343,8 @@ pub fn tick() {
         if !(sort_site_ok(base) && site_is(base, RVA_FIND, &FIND_BYTES) && site_is(base, RVA_ALLOC16, &ALLOC16_BYTES)) {
             st.off = true;
             disable("title routines are not what this build expects (byte check failed)");
+            drop(guard);
+            wet_tick(base);
             return;
         }
         sk::lock().enabled = true;
@@ -1191,31 +1352,26 @@ pub fn tick() {
     if FAULTS.load(Relaxed) > 3 {
         st.off = true;
         disable("faults inside the skin sorter");
+        drop(guard);
+        wet_tick(base);
         return;
     }
     let now = crate::preview_copy::now_ms();
     if now < st.next_at {
+        drop(guard);
+        wet_tick(base);
         return;
     }
     st.next_at = now + 100;
     if !HOOKED.load(Acquire) {
         reserve_early(base);
     }
-    if RELOAD.swap(false, Relaxed) {
-        st.model = 0;
-    }
-    // the character in the menu (the preview copy), else the played one
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
-    let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
-    let target = if copy != 0 && copy != player { copy } else { player };
-    let Some(model) = (target != 0).then(|| model_of(target)).flatten() else {
+    let Some(model) = model else {
         sk::lock().ready = false;
+        drop(guard);
+        wet_tick(base);
         return;
     };
-    if model != st.model {
-        st.model = model;
-        load(model);
-    }
     let (rev, values) = {
         let g = sk::lock();
         (g.rev, g.values)
@@ -1241,11 +1397,15 @@ pub fn tick() {
                 note("retry", &format!("{why} (try {} of {INSTALL_TRIES})", st.tries));
                 st.next_at = now + INSTALL_RETRY_MS;
             }
+            drop(guard);
+            wet_tick(base);
             return;
         }
     }
     if !HOOKED.load(Acquire) {
         sk::lock().ready = true;
+        drop(guard);
+        wet_tick(base);
         return;
     }
     sk::lock().ready = true;
@@ -1280,10 +1440,16 @@ pub fn tick() {
     // builds: quickly while the tone is being changed, now and then otherwise (a person built since, a new one)
     let fast = st.dirty_at.is_some_and(|t| now.saturating_sub(t) < 1500);
     if !fast && now < st.busy_until {
+        drop(guard);
+        wet_tick(base);
         return;
     }
     st.busy_until = now + 1000;
-    let Some(bl) = blocks() else { return };
+    let Some(bl) = blocks() else {
+        drop(guard);
+        wet_tick(base);
+        return;
+    };
     let secs = now as f64 / 1000.0;
     // Single pass over the shared ped pool scan (Modmee `sk_each_ped`), matching wanted models in O(1).
     for (ent, m) in crate::preview_copy::live_peds_with_models(base) {
@@ -1296,6 +1462,8 @@ pub fn tick() {
             note("built", &format!("ped {ent:#x} model {m:#x} tone {} warmth {}", sl::tone_of(pct), sl::warm_of(pct)));
         }
     }
+    drop(guard);
+    wet_tick(base);
 }
 
 #[cfg(test)]

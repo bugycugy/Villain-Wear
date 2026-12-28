@@ -202,22 +202,27 @@ pub fn menu_tick() {
     }
     let shown = ey::shown(&g);
     let hovering = g.hover.is_some();
-    if g.rev == APPLIED.load(Relaxed) && pack_rgb(shown) == SHOWN_PACKED.load(Relaxed) {
+    let prev_packed = SHOWN_PACKED.load(Relaxed);
+    let next_packed = pack_rgb(shown);
+    if g.rev == APPLIED.load(Relaxed) && next_packed == prev_packed {
         return;
     }
+    // Never throttle on/off transitions (first hover or leaving a swatch); keep live wheel drags smooth at 50 ms.
+    let on_off_edge = (prev_packed == 0) != (next_packed == 0);
     let mut at = LAST_AT.lock().unwrap_or_else(|e| e.into_inner());
-    if at.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+    if !on_off_edge && at.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
         return;
     }
     *at = Some(Instant::now());
     APPLIED.store(g.rev, Relaxed);
-    SHOWN_PACKED.store(pack_rgb(shown), Relaxed);
+    SHOWN_PACKED.store(next_packed, Relaxed);
     if g.character.is_none() {
         return;
     }
     drop(g);
     apply(model, shown);
-    // Guarantee `1_3:4821` is equipped on `COPY_PED` on first hover even if `EYE_ON` was already true from a saved colour.
+    // Guarantee `1_3:4821` is equipped on `COPY_PED` on first hover when `EYE_ON` was already true from a saved colour
+    // (`apply` already set `EYE_HOVER_BUMPED_COPY` if it just bumped on an `EYE_ON` flip, preventing a double-bump).
     if !global && hovering && copy != 0 && EYE_HOVER_BUMPED_COPY.swap(copy, Relaxed) != copy {
         crate::probe_logic::bump_takeover_pick();
     }
@@ -372,6 +377,7 @@ fn apply_with(model: u64, rgb: Option<[u8; 3]>, committed: bool) -> bool {
     if crate::add_items::EYE_ON.swap(want_on, Relaxed) != want_on {
         let copy = crate::preview_copy::COPY_PED.load(Acquire);
         EYE_BUMPED_FOR_COPY.store(if want_on { copy } else { 0 }, Relaxed);
+        EYE_HOVER_BUMPED_COPY.store(if want_on { copy } else { 0 }, Relaxed);
         crate::probe_logic::bump_takeover_pick();
     }
     changed

@@ -174,6 +174,11 @@ static KEPT_FRESH: [AtomicBool; 2] = [AtomicBool::new(true), AtomicBool::new(tru
 static KEPT_NEXT_MS: AtomicU64 = AtomicU64::new(0);
 /// The look and variants `put_kept_on` asked for, for the next `live_worn` dress.
 static KEPT_DRESS: Mutex<Option<(Vec<u32>, Vec<(u32, u32)>)>> = Mutex::new(None);
+/// Last live hair-colour slot (`0x83BC_550A`) observation `(model, plain_item, words)` for detecting in-game salon hair
+/// dye changes independently of `KEPT` (clears custom "Any colour" dye even with no saved kept look or when re-picking
+/// a colour already in `had`). Reset on save load and on our own Wear finishes.
+static LAST_HAIR_COL: Mutex<Option<(u64, u32, [u32; 8])>> = Mutex::new(None);
+const HAIR_COLOUR_SLOT: u32 = 0x83BC_550A;
 /// Live outfit captured before a Protagonist Swap menu trial (`pswap_trial_begin`), per lead (`0` Lucia, `1` Jason),
 /// so closing with "Just exit" or Reset restores what the player actually wore before trying another character instead
 /// of leaving them in `pswap::wears::take_off()`'s vanilla default look.
@@ -651,8 +656,9 @@ fn live_eye_tick() {
     emit("player_wear_requested", &[("why", "eye_colour_at_load".into()), ("model", pl::hex64(model))]);
 }
 
-/// The lead's fresh outfit, for a save that holds somebody else's body on a lead who plays as nobody: Reset and Full
-/// reset went back to that body, so nothing in the menu led out of it.
+/// The lead's fresh outfit (preserving Jason's beard/beard dye/tattoos and Lucia's tattoos via Modmee 0.43.7
+/// `repair_keeps`), for a save that holds somebody else's body on a lead who plays as nobody: Reset and Full reset
+/// went back to that body, so nothing in the menu led out of it.
 fn fresh_for_mixed(pairs: &[cac_core::Piece]) -> Option<Vec<cac_core::Piece>> {
     // read from the ped itself: after a change of lead `PLAYER_MODEL` can still name the one before
     let model = pl::read_player(&crate::live::ProcMem, base()).model_key?;
@@ -663,8 +669,13 @@ fn fresh_for_mixed(pairs: &[cac_core::Piece]) -> Option<Vec<cac_core::Piece>> {
     let items: Vec<u32> = pairs.iter().map(|p| plain_item(p.item)).collect();
     // without the catalog nobody knows which eyes a player can choose
     let others_eyes = |i: u32| CATALOG.get().is_some() && crate::probe_logic::known_slot(i) == Some(crate::add_items_logic::EYE_CATEGORY) && !crate::add_items_logic::is_eye_child(i) && !in_catalog(i);
-    crate::story_body_logic::anothers_body(who, &items, &others_eyes)
-        .then(|| crate::story_body_logic::fresh_outfit(who).into_iter().map(|(item, pack)| cac_core::Piece { item, pack }).collect())
+    if !crate::story_body_logic::anothers_body(who, &items, &others_eyes) {
+        return None;
+    }
+    let worn: Vec<(u32, u32)> = pairs.iter().map(|p| (plain_item(p.item), p.pack)).collect();
+    let fresh = crate::story_body_logic::fresh_outfit(who);
+    let repaired = crate::story_body::apply_repair_keeps(who, &worn, &fresh);
+    Some(repaired.into_iter().map(|(item, pack)| cac_core::Piece { item, pack }).collect())
 }
 
 /// Script thread, every tick, before the load-time dresses below: reads the save's own look once per load.
@@ -899,6 +910,10 @@ fn live_hair_tick() {
     let Ok(mut watch) = HAIR_WATCH.lock() else { return };
     let watch = watch.get_or_insert_with(Default::default);
     if !watching {
+        // Avoid a redundant `hairstyle_at_load` redress right before `startup_quick_outfit` applies the full look.
+        if crate::saved_looks::startup_pending_for(model) {
+            return;
+        }
         LIVE_HAIR_DONE.store(key, Relaxed);
         if worn.contains(&pick.0) {
             watch.picked(key, pick.0, None, None);
@@ -969,31 +984,100 @@ pub fn on_save_load() {
     KEPT_DONE.store(0, Relaxed);
     KEPT_TRIES.store(0, Relaxed);
     KEPT_DRESSES.store(0, Relaxed);
+    if let Ok(mut g) = LAST_HAIR_COL.lock() {
+        *g = None;
+    }
     clear_pswap_trial();
 }
 
-/// UI thread (`pswap_trial_begin`): snapshots the currently played lead's live worn items before a menu character
-/// trial modifies Protagonist Swap settings, so "Just exit" / Reset can restore their exact pre-menu outfit.
-pub(crate) fn note_pswap_trial_begin() {
-    let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
-    if !is_story_lead_model(model) {
+/// Memory-only read of the partner lead's live worn items (UI-thread safe: never invokes VISE natives).
+fn partner_worn_items_mem(partner_model: u64) -> Option<Vec<u32>> {
+    let b = base();
+    if b != 0 {
+        if crate::preview_copy::BASE_SRC.load(Acquire) == crate::preview_copy::BASE_PED_PTR {
+            let ped = crate::preview_copy::BASE_PED.load(Acquire);
+            if ped != 0 {
+                if let Some(meta) = pl::read_ped(&crate::live::ProcMem, b, ped).meta {
+                    if let Ok((w, _)) = pl::read_worn(&crate::live::ProcMem, meta) {
+                        let items = pl::items_of(&w);
+                        if !items.is_empty() {
+                            return Some(items);
+                        }
+                    }
+                }
+            }
+        }
+        let player_ped = pl::read_player(&crate::live::ProcMem, b).ped;
+        for ped in crate::preview_copy::peds_of_model(b, partner_model) {
+            if ped == 0 || ped == player_ped || crate::preview_copy::is_any_copy(ped) {
+                continue;
+            }
+            if let Some(meta) = pl::read_ped(&crate::live::ProcMem, b, ped).meta {
+                if let Ok((w, _)) = pl::read_worn(&crate::live::ProcMem, meta) {
+                    let items = pl::items_of(&w);
+                    if !items.is_empty() {
+                        return Some(items);
+                    }
+                }
+            }
+        }
+    }
+    let st = crate::target::status();
+    if st.kind == Some(crate::target::Kind::Partner)
+        && st.lead_male == Some(partner_model == cac_core::JASON_KEY)
+    {
+        return published_base();
+    }
+    None
+}
+
+fn snapshot_lead_pre_trial(lead_model: u64, worn: Vec<u32>, extra_vars: &[(u32, u32)]) {
+    if !is_story_lead_model(lead_model) || worn.is_empty() {
         return;
     }
-    let idx = lead_index(model);
-    let key = hair_key(model);
-    let Some(worn) = live_worn_items() else { return };
-    // Preserve saved variants from `KEPT` where available, defaulting to `DEFAULT_PACK`.
+    let idx = lead_index(lead_model);
+    let key = hair_key(lead_model);
+    // Preserve saved variants from `extra_vars` / `KEPT` where available, defaulting to `DEFAULT_PACK`.
     let kept_vars: Vec<(u32, u32)> = with_kept(|l| l.iter().find(|k| k.key == key).map(|k| k.pieces.clone())).unwrap_or_default();
     let mut pieces: Vec<(u32, u32)> = Vec::new();
     for item in worn {
         let plain = plain_item(item);
         if is_kept_piece(plain) && !wrong_gender_facial_hair(plain, key) && !pieces.iter().any(|p| p.0 == plain) {
-            let var = kept_vars.iter().find(|p| p.0 == plain).map_or(pl::DEFAULT_PACK, |p| p.1);
+            let var = extra_vars
+                .iter()
+                .find(|p| plain_item(p.0) == plain && p.1 != 0)
+                .or_else(|| kept_vars.iter().find(|p| p.0 == plain && p.1 != 0))
+                .map_or(pl::DEFAULT_PACK, |p| p.1);
             pieces.push((plain, var));
         }
     }
     if let Ok(mut pre) = PRE_TRIAL_LOOK.lock() {
         pre[idx] = Some((key, pieces));
+    }
+}
+
+/// UI thread (`pswap_trial_begin`): snapshots both the played lead and the partner lead (or whichever lead is being
+/// edited) before a menu character trial modifies Protagonist Swap settings, so "Just exit" / Reset can restore their
+/// exact pre-menu outfit for Player OR Partner. Uses memory reads only (no VISE natives on the UI thread).
+pub(crate) fn note_pswap_trial_begin() {
+    let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
+    let st = crate::target::status();
+    let base_vars = BASE_VARS.try_lock().ok().map(|v| v.clone()).unwrap_or_default();
+    if is_story_lead_model(model) {
+        if let Some(worn) = live_worn_items() {
+            let vars = if st.kind == Some(crate::target::Kind::Me) { base_vars.as_slice() } else { &[] };
+            snapshot_lead_pre_trial(model, worn, vars);
+        }
+        let partner_model = if model == cac_core::JASON_KEY { cac_core::LUCIA_KEY } else { cac_core::JASON_KEY };
+        if let Some(worn) = partner_worn_items_mem(partner_model) {
+            let vars = if st.kind == Some(crate::target::Kind::Partner) { base_vars.as_slice() } else { &[] };
+            snapshot_lead_pre_trial(partner_model, worn, vars);
+        }
+    } else if let Some(male) = st.lead_male {
+        let edited_model = if male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
+        if let Some(worn) = partner_worn_items_mem(edited_model).or_else(published_base) {
+            snapshot_lead_pre_trial(edited_model, worn, &base_vars);
+        }
     }
 }
 
@@ -1148,6 +1232,17 @@ fn keep_worn(model: u64, pairs: &[(u32, u32)]) {
     save_kept(key, Some(kl::Kept { key, story: story_outfit(model == cac_core::JASON_KEY), pieces }), "wear");
 }
 
+/// Pure transition check for live `0x83BC_550A` hair-colour changes: seeds on first observation or lead switch
+/// (`None`), returns `Some(prev_item)` whenever the item or variant words change on the same `model`.
+fn hair_colour_changed(prev: &mut Option<(u64, u32, [u32; 8])>, model: u64, item: u32, words: [u32; 8]) -> Option<u32> {
+    let cur = (model, item, words);
+    let old = prev.replace(cur);
+    match old {
+        Some((pm, pi, pw)) if pm == model && (pi != item || pw != words) => Some(pi),
+        _ => None,
+    }
+}
+
 /// Script thread, every tick: puts the kept look back once after a start, a save load or a change of lead, then takes
 /// over what the title changes on the player (shops, tattoo parlors, salons, wardrobes).
 fn kept_look_tick() {
@@ -1189,9 +1284,14 @@ fn kept_look_tick() {
     if blocked(me).is_some() {
         return;
     }
+    let b = base();
+    let slots_opt = pl::read_player(&crate::live::ProcMem, b)
+        .meta
+        .and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok())
+        .map(|w| w.0)
+        .filter(|w| !w.is_empty());
     if PSWAP_REVERT_DUE[lead_idx].swap(false, AcqRel) {
-        let b = base();
-        let Some(slots) = pl::read_player(&crate::live::ProcMem, b).meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|w| w.0).filter(|w| !w.is_empty()) else {
+        let Some(slots) = slots_opt.as_deref() else {
             PSWAP_REVERT_DUE[lead_idx].store(true, Release);
             return;
         };
@@ -1210,12 +1310,33 @@ fn kept_look_tick() {
             }
         }
     }
-    let Some(mut look) = with_kept(|l| l.iter().find(|k| k.key == key).cloned()) else {
+    let lock_wear = crate::dress_gate::sync_keep_wear_look();
+    // Watch live `0x83BC_550A` hair-colour changes independently of `with_kept`, so picking ANY salon hair colour
+    // clears custom "Any colour" dye even with no saved kept look or when re-picking a colour already in `had`.
+    let kept_opt = with_kept(|l| l.iter().find(|k| k.key == key).cloned());
+    let settled_for_hair_col = kept_opt.is_none() || KEPT_DONE.load(Relaxed) == key;
+    if let Some(slots) = slots_opt.as_deref() {
+        if let Some(hc) = slots.iter().find(|s| {
+            s.cat == HAIR_COLOUR_SLOT
+                || crate::catalog().and_then(|c| c.get(plain_item(s.item))).is_some_and(|it| it.category == "Hair Color")
+        }) {
+            let changed_from = LAST_HAIR_COL
+                .lock()
+                .ok()
+                .and_then(|mut g| hair_colour_changed(&mut g, model, plain_item(hc.item), hc.words));
+            if settled_for_hair_col && !lock_wear {
+                if let Some(prev_item) = changed_from {
+                    title_dyed_hair(male);
+                    let _ = crate::dress_gate::release(lead_idx, &[prev_item]);
+                }
+            }
+        }
+    }
+    let Some(mut look) = kept_opt else {
         KEPT_DONE.store(key, Relaxed);
         return;
     };
-    let b = base();
-    let Some(slots) = pl::read_player(&crate::live::ProcMem, b).meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|w| w.0).filter(|w| !w.is_empty()) else { return };
+    let Some(slots) = slots_opt else { return };
     let worn: Vec<u32> = slots.iter().map(|s| s.item).collect();
     // never a choice of the player's (`story_body_logic::right_face`) and self-heal wrong-gender beards on Lucia
     let prev_len = look.pieces.len();
@@ -1223,7 +1344,6 @@ fn kept_look_tick() {
     if look.pieces.len() != prev_len {
         save_kept(key, Some(look.clone()), "gender_hygiene");
     }
-    let lock_wear = crate::dress_gate::sync_keep_wear_look();
     let story = if lock_wear {
         false
     } else {
@@ -1288,7 +1408,8 @@ fn kept_look_tick() {
         .map(|s| kl::Seen { clothing: is_clothing_item(s.item), addon: !is_vanilla_safe(s.item), ..s })
         .collect();
     let mut vars: Option<Vec<(u32, u32)>> = None;
-    let had: Vec<u32> = look.pieces.iter().map(|p| p.0).collect();
+    let had_pairs: Vec<(u32, u32)> = look.pieces.clone();
+    let had: Vec<u32> = had_pairs.iter().map(|p| p.0).collect();
     let change = watch.see(&mut look.pieces, seen, story, &mut |item| {
         let vars = vars.get_or_insert_with(|| {
             let mut v = capture(me).unwrap_or_default();
@@ -1299,6 +1420,17 @@ fn kept_look_tick() {
     });
     let pieces = look.pieces.clone();
     if change.changed {
+        // Release replaced Wear items from `dress_gate` (and update restyled variants) so reverting to pre-Wear stock
+        // clothes or grooming at a store/wardrobe/salon is never overridden by `dress_gate`.
+        let replaced_items: Vec<u32> = had.iter().copied().filter(|h| !pieces.iter().any(|p| p.0 == *h)).collect();
+        if !replaced_items.is_empty() {
+            let _ = crate::dress_gate::release(lead_idx, &replaced_items);
+        }
+        for &(item, var) in &pieces {
+            if had_pairs.iter().any(|&(hi, hv)| hi == item && hv != var) {
+                let _ = crate::dress_gate::update_item_var(lead_idx, item, var);
+            }
+        }
         // a hair colour chosen at a salon is not covered by the menu's
         let dyed = |i: &u32| crate::catalog().and_then(|c| c.get(*i)).is_some_and(|it| it.category == "Hair Color");
         if pieces.iter().any(|p| !had.contains(&p.0) && dyed(&p.0)) {
@@ -1922,17 +2054,45 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
     } else {
         before_worn.iter().map(|&i| (i, 0)).collect()
     };
-    let before_hair = if whom == Who::Player && !restore && source != "live_worn" && source != "undress" {
-        live_worn_items().and_then(|w| w.into_iter().find(|&i| is_hairstyle_item(i)))
+    let before_hair = if !restore && source != "live_worn" && source != "undress" {
+        if whom == Who::Player {
+            live_worn_items().and_then(|w| w.into_iter().find(|&i| is_hairstyle_item(i)))
+        } else {
+            worn_with_slots(who, Who::Partner).into_iter().map(|p| p.0).find(|&i| is_hairstyle_item(i))
+        }
     } else {
         None
     };
-    // never worn nude (owner 12-16): underwear for an uncovered chest or hips, as on the preview copy. Only on the live
-    // look: the wardrobe plan and the worn base keep the look as chosen.
-    let shown = if source == "undress" { look.clone() } else { crate::coll_dress::covered(&look) };
     let live_model = pl::read_player(&crate::live::ProcMem, base())
         .model_key
         .unwrap_or_else(|| crate::coll_dress::PLAYER_MODEL.load(Relaxed));
+    let target_model = if whom == Who::Partner {
+        match crate::target::model_of(who) {
+            0 => if male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY },
+            m => m,
+        }
+    } else {
+        live_model
+    };
+    let foreign_catalog = if whom == Who::Partner {
+        !is_story_lead_model(target_model)
+    } else {
+        crate::model_swap::foreign_catalog()
+    };
+    let lead_hair = before_hair
+        .or_else(|| saved_hairstyle_for(target_model).map(|p| p.0))
+        .or_else(|| {
+            let own = pl::LEAD_HAIR.load(Relaxed);
+            (whom == Who::Player && own != 0).then_some(own)
+        });
+    // never worn nude (owner 12-16): underwear for an uncovered chest or hips, as on the preview copy. Only on the live
+    // look: the wardrobe plan and the worn base keep the look as chosen. Uses `covered_for` with `j.who`'s actual
+    // resolved model/gender/catalog/hair so closed-menu dresses never read stale menu globals.
+    let shown = if source == "undress" {
+        look.clone()
+    } else {
+        crate::coll_dress::covered_for(&look, target_model, male, foreign_catalog, lead_hair)
+    };
     WEAR_LEAD.store(usize::from(male), Relaxed);
     let mut job = Job { me, model: live_model, who, whom, name, look: shown, inv, male, before: Vec::new(), plan: None, calls: Vec::new(), call_failed: Vec::new(), live_only: Vec::new(), restore: source == "start_outfit", full_reset, undress: source == "undress", from_live: source == "live_worn", base_vars, eye_wait_since: None, step: Step::Live, pairs: Vec::new(), strict, undo_refused: None, plan_look: look.clone(), before_hair, before_worn, before_worn_pairs, kept: source == "live_worn" && KEPT_DRESS.lock().is_ok_and(|d| d.is_some()), unlock: Vec::new(), spot: None };
     match wardrobe {
@@ -2362,6 +2522,8 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
     if j.whom == Who::Player {
         // Publish OWNERS_OUTFIT before OUTFIT_REQUEST so pswap's outfit_entered hook lets our Wear look pass through.
         crate::appearance::note_worn(&j.pairs);
+    } else {
+        note_partner_owners_outfit(j.male, &j.pairs);
     }
     let b = base();
     if b != 0 && site_ok(b, &S_OUTFIT_REQUEST) {
@@ -2427,10 +2589,29 @@ fn live_done(j: &mut Job, ok: bool, now: u64) -> Option<bool> {
     Some(finish(j, ok))
 }
 
+/// Publishes `pairs` into `pswap::wears::OWNERS_OUTFIT[partner_lead]` when Partner wears a swapped character,
+/// matching `appearance::note_worn` for the played lead so Protagonist Swap does not overwrite Partner's Wear look.
+fn note_partner_owners_outfit(male: bool, pairs: &[(u32, u32)]) {
+    let lead = usize::from(male);
+    if pairs.is_empty() {
+        return;
+    }
+    if crate::pswap::wears::lead_wears_other(lead)
+        || (crate::pswap::settings::character(lead).key != 0 && !crate::pswap::settings::restore())
+    {
+        if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
+            o[lead] = pairs.iter().map(|p| p.0).collect();
+        }
+    }
+}
+
 /// The end of a job: one summary line and one status line for the menu. `live` = the live look went on.
 fn finish(j: &mut Job, live: bool) -> bool {
     settle_whole(j.strict, if live { Whole::On } else { Whole::Dropped });
     if live && j.whom == Who::Player {
+        if let Ok(mut g) = LAST_HAIR_COL.lock() {
+            *g = None;
+        }
         // worn over an appearance (Lucia as Vicki): kept, so the look comes back with these clothes (appearance.rs)
         crate::appearance::note_worn(&j.pairs);
         // Only a genuine user Wear arms dress_gate, with what the ped ACTUALLY wore before (`j.before_worn`, NOT the
@@ -2542,21 +2723,28 @@ fn finish(j: &mut Job, live: bool) -> bool {
     }
     if j.whom == Who::Partner && live {
         let partner_model = if j.male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
+        let partner_lead = usize::from(j.male);
         if j.restore || j.full_reset {
             save_hairstyle_for(partner_model, None);
+            if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
+                o[partner_lead].clear();
+            }
             if j.full_reset {
                 save_kept(hair_key(partner_model), None, "full_reset_partner");
             }
         } else if !j.undress {
+            note_partner_owners_outfit(j.male, &j.pairs);
             keep_worn(partner_model, &j.pairs);
             if let Some(&(hair_item, hair_var)) = j.pairs.iter().find(|&&(i, _)| is_hairstyle_item(i)) {
-                let var = if hair_var == 0 || cac_core::styles::is_headwear_hair_var(hair_var) {
-                    pl::DEFAULT_PACK
-                } else {
-                    hair_var
-                };
-                save_hairstyle_for(partner_model, Some((hair_item, var)));
-                crate::pswap::wears::forget_title_hair(lead_index(partner_model));
+                if Some(hair_item) != j.before_hair || saved_hairstyle_for(partner_model).is_some() {
+                    let var = if hair_var == 0 || cac_core::styles::is_headwear_hair_var(hair_var) {
+                        pl::DEFAULT_PACK
+                    } else {
+                        hair_var
+                    };
+                    save_hairstyle_for(partner_model, Some((hair_item, var)));
+                    crate::pswap::wears::forget_title_hair(lead_index(partner_model));
+                }
             }
         }
     }
@@ -2760,5 +2948,18 @@ mod tests {
             let g = hc::lock();
             assert!(!g.leads[hc::JASON].worn[0].on, "Jason custom hair colour must turn off");
         }
+    }
+
+    #[test]
+    fn hair_colour_watcher_detects_new_and_repicked_salon_dye_without_kept_look() {
+        let mut last = None;
+        let w1 = [1, 0, 0, 0, 0, 0, 0, 0];
+        let w2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), None, "initial seed");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), None, "unchanged");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x200, w1), Some(0x100), "new dye item");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), Some(0x200), "re-picking earlier dye item");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w2), Some(0x100), "same item, new variant words");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::JASON_KEY, 0x300, w1), None, "lead switch re-seeds");
     }
 }

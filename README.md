@@ -77,7 +77,7 @@ Try everything on a live preview, then press **Wear** to put the look on.
 ### Windows
 1. Close the game and extract the zip anywhere.
 2. Run **`install.bat`** and point it at your **`mods`** folder. Your settings are kept.
-3. **Optional:** accept the prompt for HD card pictures, or run `download-assets.bat` later. Without them, cards show their names.
+3. **Strongly recommended:** accept the prompt to download the **Asset Pack** (or run `download-assets.bat` later). It installs HD card pictures, **cross-body hair remeshes** (`villain-wear-meshpatch`, fitting male/NPC hair on Lucia and female hair on Jason), and extra style variants.
 4. Start the game and press **`F3`**.
 
 <details>
@@ -92,8 +92,12 @@ Try everything on a live preview, then press **Wear** to put the look on.
 ### Linux
 1. Close the game.
 2. Open your mods folder, usually `~/.local/share/PengVIn/mods`. Delete its `villain-wear` folder if there is one, then extract the archive there. Your saved looks and settings are stored elsewhere and are kept.
-3. Switch Villain Wear on in the **Mods** tab if it isn't on yet.
-4. Start the game and press **`F5`**.
+3. **Strongly recommended:** download the **[villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)** pack (~209 MB) and place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, and `villain-wear-styles.tsv` into `<mods>/.pengvin/data/villain-wear/` (or `<mods>/villain-wear-assets/`).
+4. Switch Villain Wear on in the **Mods** tab if it isn't on yet.
+5. Start the game and press **`F5`**.
+
+> [!IMPORTANT]
+> **Download the Asset Pack ([villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)):** Recommended for everyone. Without `villain-wear-meshpatch`, opposite-gender hairstyles are hidden under **Fits my body** (turning **Fits my body** off lets you wear them un-remeshed, which may clip or hover on the other skull), and cards show text names instead of preview pictures.
 
 <details>
 <summary>Requirements, custom mods folder, and going back to the built-in version</summary>

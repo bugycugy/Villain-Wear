@@ -206,7 +206,7 @@ impl Takeover {
             look.retain(|&i| {
                 let is_lash_or_brow = BASE_LASH_KITS.contains(&i)
                     || BASE_BROW_KITS.contains(&i)
-                    || matches!(dress.category(mtype, i), Some(0xde72_533b | 0x9fa9_b61d | 0xdd78_6bf7 | 0x7c50_ad43))
+                    || dress.category(mtype, i).is_some_and(|s| is_lash_slot(s) || s == 0x7c50_ad43)
                     || matches!(
                         self.catalog.as_ref().and_then(|f| f(i)).as_deref(),
                         Some("Lashes" | "Eyebrows" | "Brows")

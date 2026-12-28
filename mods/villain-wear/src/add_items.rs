@@ -362,7 +362,7 @@ fn eye_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path: &st
         let list: Vec<String> = changed.iter().map(|i| hex32(*i)).collect();
         ev("add_items_eye_used", &[("path", path.into()), ("items", list.join(","))]);
     }
-    let code = match body {
+    let fallback_code = match body {
         Some(cac_core::Gender::Male) => 1,
         Some(cac_core::Gender::Female) => 2,
         _ => 0,
@@ -371,6 +371,12 @@ fn eye_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path: &st
         if let Ok(mut w) = EYE_WANTS.try_lock() {
             for x in wants {
                 if !w.contains(&x) {
+                    // Preserve intrinsic protagonist eye gender even while previewing the other lead in Models.
+                    let code = match x {
+                        0x9035_5d25 => 1,
+                        0x9b09_8d4e => 2,
+                        _ => fallback_code,
+                    };
                     if let Ok(mut b) = EYE_BODY.try_lock() {
                         b.retain(|e| e.0 != x);
                         b.push((x, code));
@@ -572,13 +578,15 @@ pub fn tick() {
         warn_if_on_player(base, now);
     }
     let eye_active = EYE_ON.load(Relaxed);
+    let cw_active = CW_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
+    let skin_active = SKIN_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
     let f = al::Facts {
         loaded: crate::probe_logic::PLAYER_BODY.load(Relaxed) != 0,
         menu_open: crate::preview_copy::WANT.load(Relaxed),
         swap_busy: crate::model_swap::BUSY.load(Relaxed),
         done: DONE.load(Relaxed),
         faulted: FAULTED.load(Relaxed),
-        eye_active,
+        eye_active: eye_active || cw_active || skin_active,
     };
     match al::step(m, f) {
         Step::Nothing => {}
@@ -605,20 +613,60 @@ pub fn tick() {
             retry_twins(base);
         }
     }
-    let skin_active = SKIN_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
-    if m == Mode::On && f.loaded && (f.menu_open || eye_active || skin_active) && !f.swap_busy && DONE.load(Relaxed) && !FAULTED.load(Relaxed) && LAYOUT_OK.load(Relaxed) {
+    if m == Mode::On && f.loaded && (f.menu_open || eye_active || cw_active || skin_active) && !f.swap_busy && DONE.load(Relaxed) && !FAULTED.load(Relaxed) && LAYOUT_OK.load(Relaxed) {
         patch_fox_feet(base);
         if eye_active {
             seed_player_eye_want(base);
         }
         eye_tick(base);
-        if f.menu_open {
+        if f.menu_open || cw_active {
             colourway_tick(base);
         }
         if f.menu_open || skin_active {
             skin_tick(base);
         }
     }
+}
+
+/// Clears session-local synthetic eye, colourway, and skin registries when a save-load rebuilds the item table.
+pub(crate) fn on_save_load() {
+    if let Ok(mut g) = al::LIVE_EYES.write() {
+        g.clear();
+    }
+    for slot in &EYE_SWAP {
+        slot.store(0, Release);
+    }
+    if let Ok(mut g) = EYE_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = EYE_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = EYE_BODY.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = al::LIVE_COLOURWAYS.write() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_LATER.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = al::LIVE_SKINS.write() {
+        g.clear();
+    }
+    if let Ok(mut g) = SKIN_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = SKIN_WANTS.lock() {
+        g.clear();
+    }
+    crate::pswap::wears::clear_eye_look_misses();
 }
 
 /// When Lead-scope eye colour is active before F5 has ever opened, enqueue the live player's worn eye item
@@ -689,6 +737,15 @@ fn patch_fox_feet(base: usize) {
     ev("add_items_fox_feet_patched", &[("base", hex32(FOX_FEET_BASE)), ("patched", patched.to_string())]);
 }
 
+/// Transient lookup/table errors that clear once packs finish streaming or the table settles:
+/// never cache permanent `id: None` refusals for these; release the ID so a later request retries.
+fn transient_child_err(why: &str) -> bool {
+    matches!(
+        why,
+        "parent_not_in_table" | "base_not_in_table" | "table_not_built" | "not_ready" | "not_on_the_script_turn"
+    )
+}
+
 /// Adds wanted skin-matched bare-layer children (one per tick) via the proven `add_child` path.
 fn skin_tick(base: usize) {
     let want = match SKIN_WANTS.lock() {
@@ -712,6 +769,12 @@ fn skin_tick(base: usize) {
     };
     let refuse = |id: Option<u32>, why: &str| {
         ev("add_items_skin_refused", &[("base", hex32(want.base)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
+        if transient_child_err(why) {
+            if let (Some(id), Ok(mut t)) = (id, SKIN_TAKEN.lock()) {
+                t.retain(|x| *x != id);
+            }
+            return;
+        }
         if let Ok(mut g) = al::LIVE_SKINS.write() {
             g.push(al::LiveSkin { key: want, id: None });
         }
@@ -764,13 +827,37 @@ fn skin_tick(base: usize) {
     }
 }
 
-/// Adds the wanted eye children (one per tick): the eye item's live record with our key and one element, the chain's
-/// default element with the private eye texture; the same Reserve + Add + readback as the twin fallback.
+/// Jason's stock eye item and Modmee 0.43.7 `own_eyes.inc` Way 2 alternate donor list (GPL-3.0-or-later):
+/// Jason's own eye model ignores recoloured diffuse maps, whereas these donor eye models render our
+/// `private_eye_tex` cleanly on both eyes near and far.
+const JASON_OWN_EYE: u32 = 0x9035_5d25;
+const JASON_EYE_DONORS: [u32; 4] = [0x1ce3_4b65, 0x7e8e_71e1, 0x9ab7_318c, JASON_OWN_EYE];
+
+/// Adds the wanted eye children (one per tick): installs `eye_save_guard` first so no save ever persists a
+/// synthetic eye ID, then clones the eye item (or Way 2 donor for Jason's stock eye) with `private_eye_tex`.
 fn eye_tick(base: usize) {
     let parent = match EYE_WANTS.lock() {
         Ok(mut w) if !w.is_empty() => w.remove(0),
         _ => return,
     };
+    let refuse = |id: Option<u32>, why: &str| {
+        ev("add_items_eye_refused", &[("parent", hex32(parent)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
+        if transient_child_err(why) {
+            if let (Some(id), Ok(mut t)) = (id, EYE_TAKEN.lock()) {
+                t.retain(|x| *x != id);
+            }
+            return;
+        }
+        if let Ok(mut g) = al::LIVE_EYES.write() {
+            g.push(al::LiveEye { parent, id: None });
+        }
+    };
+    if al::LIVE_EYES.read().is_ok_and(|live| live.iter().any(|l| l.parent == parent)) {
+        return;
+    }
+    if !crate::eye_save_guard::ensure_installed(base) {
+        return refuse(None, "eye_save_guard_unavailable");
+    }
     // borrow the live and taken lists for the lookup only: `refuse` and the push below take the write lock
     let id = {
         let live_g = al::LIVE_EYES.read().ok();
@@ -786,49 +873,78 @@ fn eye_tick(base: usize) {
         }
         id
     };
-    let refuse = |id: Option<u32>, why: &str| {
-        ev("add_items_eye_refused", &[("parent", hex32(parent)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
-        if let Ok(mut g) = al::LIVE_EYES.write() {
-            g.push(al::LiveEye { parent, id: None });
-        }
-    };
     let Some(id) = id else { return refuse(None, "eye_ids_used_up") };
-    // the item's record, then its chain's elements up to the first default element
-    let mut raw = match read_record(base, parent) {
-        Ok(Some((_, raw, _))) => raw,
-        Ok(None) => return refuse(Some(id), "parent_not_in_table"),
-        Err(why) => return refuse(Some(id), why),
-    };
-    // Leaf eye records (`9b098d4e` Lucia, `90355d25` Jason) have tint=0 and inherit white (`0xffffff00`) from their
-    // parent only while count==0; once our child carries its own element, tint=0 multiplies the eyeball pure black!
-    al::ensure_white_tint(&mut raw);
-    let mut chain = Vec::new();
-    let mut key = parent;
-    for _ in 0..8 {
-        match read_record(base, key) {
-            Ok(Some((_, r, els))) => {
-                let found = els.iter().any(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == al::DEFAULT_VAR);
-                chain.push(els);
-                key = Rec::parse(&r).map_or(0, |r| r.parent);
-                if found || key == 0 {
+    let private_eye_tex = crate::platform::tex::private_eye_texture();
+    let single = [parent];
+    // Jason's own eye mesh (`0x9035_5d25`) ignores diffuse texture swaps on both PengVIn and Windows
+    // (Modmee 0.43.7 `own_eyes.inc`), so always prefer Way 2 donor eye meshes (`0x1ce3_4b65`, `0x7e8e_71e1`, `0x9ab7_318c`).
+    let donors: &[u32] = if parent == JASON_OWN_EYE { &JASON_EYE_DONORS } else { &single };
+    let mut chosen: Option<(u32, [u8; REC], SrcElem)> = None;
+    let mut last_why: &'static str = "parent_not_in_table";
+    let mut any_transient = false;
+    for &donor in donors {
+        let mut raw = match read_record(base, donor) {
+            Ok(Some((_, raw, _))) => raw,
+            Ok(None) => {
+                any_transient = true;
+                last_why = "parent_not_in_table";
+                continue;
+            }
+            Err(why) => {
+                any_transient |= transient_child_err(why);
+                last_why = why;
+                continue;
+            }
+        };
+        // Leaf eye records (`9b098d4e` Lucia, `90355d25` Jason, Way 2 donors) may have tint=0 and inherit white
+        // (`0xffffff00`) from their parent only while count==0; once our child carries its own element, tint=0
+        // multiplies the eyeball pure black.
+        al::ensure_white_tint(&mut raw);
+        let mut chain = Vec::new();
+        let mut key = donor;
+        let mut chain_err: Option<&'static str> = None;
+        for _ in 0..8 {
+            match read_record(base, key) {
+                Ok(Some((_, r, els))) => {
+                    let found = els.iter().any(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == al::DEFAULT_VAR);
+                    chain.push(els);
+                    key = Rec::parse(&r).map_or(0, |r| r.parent);
+                    if found || key == 0 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(why) => {
+                    chain_err = Some(why);
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(why) => return refuse(Some(id), why),
+        }
+        if let Some(why) = chain_err {
+            any_transient |= transient_child_err(why);
+            last_why = why;
+            continue;
+        }
+        match al::eye_element(&chain, private_eye_tex) {
+            Ok(e) => {
+                chosen = Some((donor, raw, SrcElem(e)));
+                break;
+            }
+            Err(why) => {
+                last_why = why;
+            }
         }
     }
-    let private_eye_tex = crate::platform::tex::private_eye_texture();
-    let elem = match al::eye_element(&chain, private_eye_tex) {
-        Ok(e) => SrcElem(e),
-        Err(why) => return refuse(Some(id), why),
+    let Some((donor, raw, elem)) = chosen else {
+        let why = if any_transient && !transient_child_err(last_why) { "parent_not_in_table" } else { last_why };
+        return refuse(Some(id), why);
     };
     let drawable = Elem::parse(&elem.0).unwrap().drawable;
     let c = match calls(base) {
         Ok(c) => c,
         Err(why) => return refuse(Some(id), &why),
     };
-    let t = TwinSpec { item: parent, donor: parent, donor_var: al::DEFAULT_VAR, rig: al::Rig::Fr1 };
+    let t = TwinSpec { item: donor, donor, donor_var: al::DEFAULT_VAR, rig: al::Rig::Fr1 };
     match add_child(base, &c, u32::from(al::ITEM_TYPE), &t, id, &raw, &elem, drawable) {
         Out::Done(_) => {
             if let Ok(mut g) = al::LIVE_EYES.write() {
@@ -839,7 +955,7 @@ fn eye_tick(base: usize) {
                 slot.store(al::eye_swap_pack(parent, code, id), Relaxed);
                 crate::pswap::wears::clear_eye_look_misses();
             }
-            ev("add_items_eye_added", &[("parent", hex32(parent)), ("id", hex32(id)), ("drawable", hex64(drawable)), ("body", code.to_string())]);
+            ev("add_items_eye_added", &[("parent", hex32(parent)), ("donor", hex32(donor)), ("id", hex32(id)), ("drawable", hex64(drawable)), ("body", code.to_string())]);
             crate::probe_logic::bump_takeover_pick();
         }
         Out::Refused(why) => refuse(Some(id), &why),
@@ -2094,7 +2210,71 @@ fn table_watch(base: usize) {
         FUR_PACK_IN.store(true, Relaxed);
         FUR_RESCAN.store(true, Relaxed);
     }
-    if lost_twins.is_empty() && lost_garments == 0 && lost_fur == 0 {
+    let mut evicted_eyes = Vec::new();
+    if let Ok(mut live) = al::LIVE_EYES.write() {
+        live.retain(|e| {
+            let Some(id) = e.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_eyes.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_eyes.is_empty() {
+        for slot in &EYE_SWAP {
+            let v = slot.load(Acquire);
+            if v != 0 && evicted_eyes.contains(&(al::EYE_FIRST + (v & 0xff) as u32)) {
+                slot.store(0, Release);
+            }
+        }
+        if let Ok(mut t) = EYE_TAKEN.lock() {
+            t.retain(|id| !evicted_eyes.contains(id));
+        }
+        crate::pswap::wears::clear_eye_look_misses();
+    }
+    let mut evicted_cw = Vec::new();
+    if let Ok(mut live) = al::LIVE_COLOURWAYS.write() {
+        live.retain(|c| {
+            let Some(id) = c.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id && r.parent == c.parent)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_cw.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_cw.is_empty() {
+        if let Ok(mut t) = CW_TAKEN.lock() {
+            t.retain(|id| !evicted_cw.contains(id));
+        }
+    }
+    let mut evicted_skins = Vec::new();
+    if let Ok(mut live) = al::LIVE_SKINS.write() {
+        live.retain(|s| {
+            let Some(id) = s.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id && r.parent == s.key.base)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_skins.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_skins.is_empty() {
+        if let Ok(mut t) = SKIN_TAKEN.lock() {
+            t.retain(|id| !evicted_skins.contains(id));
+        }
+    }
+    if lost_twins.is_empty() && lost_garments == 0 && lost_fur == 0 && evicted_eyes.is_empty() && evicted_cw.is_empty() && evicted_skins.is_empty() {
         return;
     }
     if let Ok(mut l) = al::LIVE_TWINS.write() {
@@ -2118,7 +2298,18 @@ fn table_watch(base: usize) {
     if LAYOUT_OK.load(Relaxed) {
         patch_direct_diffuse_masks(base);
     }
-    ev("add_items_table_moved", &[("hdr", h.decoded()), ("twins_lost", lost_twins.len().to_string()), ("garments_lost", lost_garments.to_string()), ("fur_lost", lost_fur.to_string())]);
+    ev(
+        "add_items_table_moved",
+        &[
+            ("hdr", h.decoded()),
+            ("twins_lost", lost_twins.len().to_string()),
+            ("garments_lost", lost_garments.to_string()),
+            ("fur_lost", lost_fur.to_string()),
+            ("eyes_lost", evicted_eyes.len().to_string()),
+            ("cw_lost", evicted_cw.len().to_string()),
+            ("skins_lost", evicted_skins.len().to_string()),
+        ],
+    );
 }
 
 /// Script thread: asks the twins that were refused for "not yet", or lost from the table, again.

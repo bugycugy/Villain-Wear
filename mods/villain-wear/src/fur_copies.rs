@@ -1113,34 +1113,36 @@ fn live() -> Option<&'static Live> {
 /// 0x257FE90 (groups, table, key) -> value pointer: a copy's own hash answers with the copy's value, and a male-fix
 /// (`_mx1_`) original hash answers with its fixed male copy's value. Every other key is the title's.
 unsafe extern "win64" fn registry_lookup(regs: *mut Regs) {
-    let r = unsafe { &mut *regs };
-    r.rax = 0;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    let Some(l) = live() else { return };
-    if let Some(i) = l.copy_to_orig.iter().position(|(c, _)| *c == r.r8) {
-        let Some(v) = value_of_copy(l, r.r8) else { return };
-        r.rax = v as u64;
-        ANSWERED.fetch_add(1, Relaxed);
-        if i < 32 && SAID_MODEL.fetch_or(1 << i, Relaxed) & (1 << i) == 0 {
-            log(&format!("the copy {:016x} is drawn", r.r8));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        if UNLOADING.load(Acquire) {
+            return;
         }
-        return;
-    }
-    if let Some((j, &(_, _, v))) = l.male_fixes.iter().enumerate().find(|(_, (o, _, _))| *o == r.r8) {
-        static SAID_MALE_FIX: AtomicU32 = AtomicU32::new(0);
-        r.rax = v as u64;
-        ANSWERED.fetch_add(1, Relaxed);
-        if j < 32 && SAID_MALE_FIX.fetch_or(1u32 << j, Relaxed) & (1u32 << j) == 0 {
-            log(&format!("the male-fix copy for {:016x} is drawn", r.r8));
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) {
+            return;
         }
-    }
+        let Some(l) = live() else { return };
+        if let Some(i) = l.copy_to_orig.iter().position(|(c, _)| *c == r.r8) {
+            let Some(v) = value_of_copy(l, r.r8) else { return };
+            r.rax = v as u64;
+            ANSWERED.fetch_add(1, Relaxed);
+            if i < 32 && SAID_MODEL.fetch_or(1 << i, Relaxed) & (1 << i) == 0 {
+                log(&format!("the copy {:016x} is drawn", r.r8));
+            }
+            return;
+        }
+        if let Some((j, &(_, _, v))) = l.male_fixes.iter().enumerate().find(|(_, (o, _, _))| *o == r.r8) {
+            static SAID_MALE_FIX: AtomicU32 = AtomicU32::new(0);
+            r.rax = v as u64;
+            ANSWERED.fetch_add(1, Relaxed);
+            if j < 32 && SAID_MALE_FIX.fetch_or(1u32 << j, Relaxed) & (1u32 << j) == 0 {
+                log(&format!("the male-fix copy for {:016x} is drawn", r.r8));
+            }
+        }
+    }));
 }
 
 /// A copy's murmur (named by the female fur items) -> the copy's registry value.
@@ -1204,33 +1206,35 @@ pub fn has_copy(original: &str) -> bool {
 /// 0x694620 (hash, flags): a copy with strands of its own answers its own model data (the original's with the copy's
 /// part list); any other copy's is the original's (shared strand parts).
 unsafe extern "win64" fn model_data(regs: *mut Regs) {
-    let r = unsafe { &mut *regs };
-    r.rax = 0;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    if r.rcx != 0 {
-        for (k, v) in &STRAND_VALUES {
-            if k.load(Acquire) == r.rcx {
-                let p = v.load(Acquire);
-                if p != 0 {
-                    r.rax = p;
-                    return;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        if r.rcx != 0 {
+            for (k, v) in &STRAND_VALUES {
+                if k.load(Acquire) == r.rcx {
+                    let p = v.load(Acquire);
+                    if p != 0 {
+                        r.rax = p;
+                        return;
+                    }
                 }
             }
         }
-    }
-    let Some(l) = live() else { return };
-    if let Some((_, o)) = l.copy_to_orig.iter().find(|(c, _)| *c == r.rcx) {
-        r.rcx = *o;
-    } else if let Some(&(o, _, _)) = l.male_fixes.iter().find(|&&(_, c, _)| c == r.rcx) {
-        r.rcx = o;
-    }
+        let Some(l) = live() else { return };
+        if let Some((_, o)) = l.copy_to_orig.iter().find(|(c, _)| *c == r.rcx) {
+            r.rcx = *o;
+        } else if let Some(&(o, _, _)) = l.male_fixes.iter().find(|&&(_, c, _)| c == r.rcx) {
+            r.rcx = o;
+        }
+    }));
 }
 
 #[cfg(test)]

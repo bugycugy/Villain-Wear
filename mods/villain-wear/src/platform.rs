@@ -63,6 +63,7 @@ pub(crate) mod tex {
     }
     /// Script-thread tick of the texture backend: PengVIn's runs on its own thread.
     pub(crate) fn tick() {}
+    pub(crate) fn on_save_load() {}
     pub(crate) fn set_enabled(on: bool) {
         gpu(|g| g.tex_set_enabled(on));
     }
@@ -105,6 +106,7 @@ pub(crate) mod tex {
 pub(crate) mod iris {
     /// Script-thread tick of the iris backend.
     pub(crate) fn tick() {}
+    pub(crate) fn on_save_load() {}
 
     pub(crate) fn available() -> bool {
         false

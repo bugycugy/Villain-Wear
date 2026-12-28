@@ -95,20 +95,25 @@ fn part(base: usize, site: &Site, entity: u32) -> usize {
 }
 
 unsafe extern "win64" fn identity_asked(regs: *mut Regs) {
-    let regs = unsafe { &mut *regs };
-    regs.rax = 0;
-    let lent = LENT.load(Acquire);
-    if lent == 0 {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    // SAFETY of the call: a lookup without side effects, bytes checked before the hook was placed
-    match answer(lent, regs.rcx as u32, || part(GAME.load(Acquire), &S_PLAYER_PART, regs.rcx as u32) != 0) {
-        Answer::Own => {}
-        Answer::Lead => regs.rax = IDENTITY.as_ptr() as u64,
-        Answer::Nobody => regs.rcx = 0,
-    }
-    BUSY.fetch_sub(1, AcqRel);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let regs = unsafe { &mut *regs };
+        regs.rax = 0;
+        let lent = LENT.load(Acquire);
+        if lent == 0 {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let is_player = || {
+            crate::guard::guarded(|| part(GAME.load(Acquire), &S_PLAYER_PART, regs.rcx as u32) != 0)
+                .unwrap_or(false)
+        };
+        match answer(lent, regs.rcx as u32, is_player) {
+            Answer::Own => {}
+            Answer::Lead => regs.rax = IDENTITY.as_ptr() as u64,
+            Answer::Nobody => regs.rcx = 0,
+        }
+        BUSY.fetch_sub(1, AcqRel);
+    }));
 }
 
 fn log(line: &str) {

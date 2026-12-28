@@ -577,7 +577,13 @@ impl Takeover {
                     log("takeover_apply_look_empty", &[]);
                     return;
                 }
+                let is_hair_piece = |item: u32| self.known_cat(item).is_some_and(|c| c == "Hairstyles");
+                let is_beard_piece = |item: u32| {
+                    self.known_cat(item).is_some_and(|c| matches!(c.as_str(), "Facial Hair" | "Facial Hair & Brow Color"))
+                };
                 let look_has_eye = items.iter().any(|&i| is_eye_piece(i));
+                let look_has_hair = items.iter().any(|&i| is_hair_piece(i));
+                let look_has_beard = items.iter().any(|&i| is_beard_piece(i));
                 for &b in &self.baseline {
                     if items.contains(&b) {
                         continue;
@@ -585,7 +591,10 @@ impl Takeover {
                     let is_eye = is_eye_piece(b);
                     let is_model_anatomy = slot_of(b).is_some_and(|slot| MODEL_ANATOMY_SLOTS.contains(&slot))
                         || (self.catalog.is_some() && self.known_cat(b).is_none() && !is_eye);
-                    if !is_model_anatomy && !(is_eye && !look_has_eye) {
+                    let preserve_groom = (is_eye && !look_has_eye)
+                        || (is_hair_piece(b) && !look_has_hair)
+                        || (is_beard_piece(b) && !look_has_beard);
+                    if !is_model_anatomy && !preserve_groom {
                         continue;
                     }
                     // (also a lead's own body, or one of the same place, under another character's whole one)

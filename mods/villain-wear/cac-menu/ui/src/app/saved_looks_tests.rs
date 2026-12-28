@@ -66,6 +66,7 @@ fn hosted_save_captures_host_pairs_extended_fields_and_marks_dirty() {
         Piece { item: 0x1111_0001, pack: 0x44e2_1c90 },
         Piece { item: 0x2222_0001, pack: 0x1234_5678 },
         Piece { item: 0x6df7_e091, pack: 0x44e2_1c90 },
+        Piece { item: 0xc698_79c5, pack: 0x44e2_1c90 },
     ];
     app.set_host_worn_pairs(Some(pairs.clone()));
     assert!(app.can_save(), "hosted mode with non-empty host_worn is saveable even when mock safe_to_save=false");
@@ -107,6 +108,8 @@ fn hosted_save_captures_host_pairs_extended_fields_and_marks_dirty() {
     app.set_colourways(cw_book);
     let mut mat_book = MatOverrideBook::default();
     mat_book.set(0xc698_79c5, 0, Some([0xaa, 0xbb, 0xcc]));
+    // an unworn mask override must not leak into this saved look
+    mat_book.set(0xf253_ef95, 0, Some([0x11, 0x22, 0x33]));
     app.set_mat_overrides(mat_book);
 
     app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
@@ -436,6 +439,11 @@ fn remeshed_male_hair_fits_lucia_only_while_the_hair_pack_is_loaded() {
     let model = |app: &App, item: u32| app.models.iter().position(|m| m.items.contains(&item)).expect("listed");
     let (hair, tee) = (model(&app, 0xe944_084e), model(&app, 0x3333_0001));
     assert!(!app.fits(hair), "no hair pack: a male hair does not fit Lucia");
+    assert!(!app.can_try_or_wear(hair), "with Fits my body on and no hair pack, male hair stays gated");
+    app.fits_body = false;
+    assert!(app.can_try_or_wear(hair), "turning off Fits my body lets Lucia try cross-gender hair without the remesh pack");
+    assert!(!app.can_try_or_wear(tee), "turning off Fits my body never unlocks incompatible clothing");
+    app.fits_body = true;
     app.body = Gender::Male;
     app.set_refused([0xe944_084e, 0x3333_0001]);
     assert!(app.fits(hair), "the game's early no never hides a hairstyle of this body");

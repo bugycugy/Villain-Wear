@@ -134,7 +134,11 @@ impl App {
             return None;
         }
         let c = self.geo.centre;
-        let cam_top = camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min);
+        let cam_top = if self.camera_widget_shown && self.cam_live() {
+            camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min)
+        } else {
+            c.bottom()
+        };
         let h = (cam_top - c.y).max(0.0);
         (c.w > 1.0 && h > 1.0).then(|| Rect::new(c.x * self.scale, c.y * self.scale, c.w * self.scale, h * self.scale))
     }
@@ -172,6 +176,8 @@ impl App {
     pub(super) fn over_live_stage(&self, mouse: Option<(f32, f32)>) -> bool {
         self.cam_live()
             && !self.mb_open
+            && self.wear_confirm.is_none()
+            && self.target_confirm.is_none()
             && mouse.is_some_and(|(x, y)| {
                 let (x, y) = (x / self.scale, y / self.scale);
                 self.geo.centre.contains(x, y) && !(self.panel_open && self.studio_panel_area().contains(x, y))
@@ -387,6 +393,8 @@ impl App {
             && self.target_confirm.is_none()
             && !self.mb_open
             && ((self.hair_colour_shown() && self.hair_colour.wheel_focused())
+                || (self.garment_dye_shown() && self.garment_dye.wheel_focused())
+                || (self.grillz_color_shown() && self.grillz_color.wheel_focused())
                 || (self.fur_colour_open_item().is_some() && self.fur_colour.wheel_focused())
                 || (self.tab == Tab::Eyes && self.eye_sliders.wheel_focused()))
     }
@@ -412,6 +420,16 @@ impl App {
         }
         if self.hair_colour_shown() {
             let ch = self.hair_colour.stick(left, right, dt_s);
+            self.dirty |= ch;
+            return ch;
+        }
+        if self.garment_dye_shown() {
+            let ch = self.garment_dye.stick(left, right, dt_s);
+            self.dirty |= ch;
+            return ch;
+        }
+        if self.grillz_color_shown() {
+            let ch = self.grillz_color.stick(left, right, dt_s);
             self.dirty |= ch;
             return ch;
         }

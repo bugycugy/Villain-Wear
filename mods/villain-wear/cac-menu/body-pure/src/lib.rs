@@ -464,10 +464,12 @@ pub fn mass_view(mass: Mass, base: &[(u32, f32)], ov: &Overrides) -> (f32, f32, 
 }
 
 /// Moves every slider of `mass` the same share of its own way, so that their average is `pos`.
+/// Returns `true` only when at least one override actually changed.
 pub fn set_mass(mass: Mass, base: &[(u32, f32)], ov: &mut Overrides, pos: f32) -> bool {
     if !pos.is_finite() {
         return false;
     }
+    let before = ov.ctl.clone();
     let (_, lo, hi) = mass_view(mass, base, ov);
     let end = if pos < 0.0 { lo } else { hi };
     let share = if end == 0.0 { 0.0 } else { (pos / end).min(1.0) };
@@ -476,19 +478,28 @@ pub fn set_mass(mass: Mass, base: &[(u32, f32)], ov: &mut Overrides, pos: f32) -
         let (lo, hi) = range(k, &own);
         set_position(k, &own, ov, share * if pos < 0.0 { lo } else { hi });
     }
-    true
+    ov.ctl != before
 }
 
 /// Sets the size choice (clamped against `own`); `None` or a value equal to own erases it.
+/// Returns `true` only when `ov.size` actually changed.
 pub fn set_size(ov: &mut Overrides, v: Option<f32>, own: Option<f32>) -> bool {
-    match v {
-        None => ov.size = None,
+    let next = match v {
+        None => None,
         Some(v) => {
             let Some(c) = clamp_size(v, own) else { return false };
-            ov.size = if own.is_some_and(|o| (c - o).abs() <= EPS) { None } else { Some(c) };
+            if own.is_some_and(|o| (c - o).abs() <= EPS) { None } else { Some(c) }
         }
+    };
+    let changed = match (ov.size, next) {
+        (None, None) => false,
+        (Some(a), Some(b)) => (a - b).abs() > EPS,
+        _ => true,
+    };
+    if changed {
+        ov.size = next;
     }
-    true
+    changed
 }
 
 // ------------------------------------------------------------------------------------------ file format

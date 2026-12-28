@@ -227,6 +227,11 @@ impl App {
             baseline: self.baseline.take(),
             saved_host_baseline: self.saved_host_baseline.take(),
             wore_this_session: self.wore_this_session,
+            unworn: self.unworn,
+            full_reset: self.full_reset,
+            wearing: self.wearing,
+            wearing_name: self.wearing_name.take(),
+            worn_mark: self.worn_mark,
         };
         match self.lead_book.iter_mut().find(|(g, _)| *g == old) {
             Some(e) => e.1 = st,
@@ -242,6 +247,11 @@ impl App {
         self.baseline = st.baseline;
         self.saved_host_baseline = st.saved_host_baseline;
         self.wore_this_session = st.wore_this_session;
+        self.unworn = st.unworn;
+        self.full_reset = st.full_reset;
+        self.wearing = st.wearing;
+        self.wearing_name = st.wearing_name;
+        self.worn_mark = st.worn_mark;
         self.confirm_delete = None;
         if let Some(c) = st.committed {
             self.last_committed = c.clone();

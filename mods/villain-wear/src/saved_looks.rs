@@ -109,8 +109,8 @@ fn haircol_lead_index(lead: Gender) -> usize {
 }
 
 /// True when `lead` is currently playing as a swapped story character or another NPC model so a
-/// headless startup quick outfit must not overwrite that character's own hair-colour file.
-fn startup_haircol_blocked(lead: Gender) -> bool {
+/// headless startup quick outfit must not overwrite that character's body, outfit, or hair-colour file.
+fn lead_swapped_to_other(lead: Gender) -> bool {
     let pswap_lead = usize::from(lead == Gender::Male);
     let swapped_pswap = crate::pswap::settings::character(pswap_lead).key != 0 && !crate::pswap::settings::restore();
     swapped_pswap || crate::model_swap::playing_other()
@@ -422,7 +422,7 @@ pub fn wear_full_reset(lead: Gender, pieces: &[Piece], app: &mut cac_ui::app::Ap
     // material colours of other items stay theirs (an empty book would clear every item's)
     let worn: Vec<u32> = pieces.iter().map(|p| p.item).collect();
     stock.mat_overrides = current_mat_overrides().entries().filter(|(i, _, _)| !cac_core::mat_override::colour_key_worn(&worn, *i)).collect();
-    let _ = apply_live_extras_inner(lead, &stock, Some(app));
+    let _ = apply_live_extras_inner(lead, &stock, Some(app), "full_reset");
     cac_ui::body_panel::reset_body_and_skin();
     cac_body_pure::haircol::commit_wear(haircol_lead_index(lead));
     set_aside_quick_outfit(lead);
@@ -503,26 +503,43 @@ pub fn own_for(model: u64, look: &Appearance) -> Vec<u32> {
     own
 }
 
-/// Splits an `Appearance`'s outfit pieces into `(items, vars)` while stripping mock `BASE_PIECES`, zeros, and model anatomy
-/// pieces that are not among `own` (the dressed model's own pieces, `outfits_logic::own_pieces`).
+/// Normalizes any session-local non-garment synthetic ID (`0xfffb00c0+` eyes, `0xfffb2xxx` colourways,
+/// `0xfffb3xxx` skin children, `0xfffb4xxx` female fur twins, `0xfffb0001+` body twins) back to its
+/// underlying catalog item ID so session-local synthetic IDs never leak into Saved Looks or Quick Outfits.
+/// Returns `None` for zero/mock IDs or unmapped stale non-garment synthetic IDs from an earlier session.
+pub(crate) fn normalize_saved_id(id: u32) -> Option<u32> {
+    if id == 0 || (0xB0D1_0001..=0xB0D1_0003).contains(&id) {
+        return None;
+    }
+    if crate::add_items_logic::is_ours(id) && !crate::add_items_logic::is_garment_item(id) {
+        let base = crate::add_items_logic::base_card_of(id);
+        if crate::add_items_logic::is_ours(base) && !crate::add_items_logic::is_garment_item(base) {
+            return None;
+        }
+        return Some(base);
+    }
+    Some(id)
+}
+
+/// Splits an `Appearance`'s outfit pieces into `(items, vars)` while normalizing session-local synthetic IDs,
+/// stripping mock `BASE_PIECES`, zeros, and model anatomy pieces that are not among `own` (the dressed model's
+/// own pieces, `outfits_logic::own_pieces`).
 pub fn split_look_pieces(look: &Appearance, own: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>) {
     let mut items = Vec::with_capacity(look.outfit.len());
     let mut vars = Vec::new();
     for p in look.outfit.pieces() {
-        if p.item == 0
-            || (0xB0D1_0001..=0xB0D1_0003).contains(&p.item)
-            || (crate::probe_logic::is_model_anatomy_piece(p.item) && !own.contains(&p.item))
-        {
+        let Some(item) = normalize_saved_id(p.item) else { continue };
+        if crate::probe_logic::is_model_anatomy_piece(item) && !own.contains(&item) {
             continue;
         }
-        if !items.contains(&p.item) {
-            items.push(p.item);
+        if !items.contains(&item) {
+            items.push(item);
         }
         if p.pack != 0 && p.pack != DEFAULT_PACK {
-            if let Some(slot) = vars.iter_mut().find(|(i, _)| *i == p.item) {
+            if let Some(slot) = vars.iter_mut().find(|(i, _)| *i == item) {
                 slot.1 = p.pack;
             } else {
-                vars.push((p.item, p.pack));
+                vars.push((item, p.pack));
             }
         }
     }
@@ -538,7 +555,14 @@ pub fn capture_live_appearance(
     mat_overrides: &MatOverrideBook,
 ) -> Appearance {
     let mut look = Appearance::new();
-    look.outfit = Outfit::from_pieces(pieces.iter().copied());
+    let mut norm: Vec<Piece> = Vec::with_capacity(pieces.len());
+    for &p in pieces {
+        let Some(item) = normalize_saved_id(p.item) else { continue };
+        if !norm.iter().any(|e| e.item == item) {
+            norm.push(Piece { item, pack: p.pack });
+        }
+    }
+    look.outfit = Outfit::from_pieces(norm);
     {
         let b = cac_body_pure::shared::lock();
         if b.enabled {
@@ -587,10 +611,9 @@ pub fn capture_live_appearance(
     look
 }
 
-/// Which parts of the live state a look put on the player without the menu (startup outfit, Put on now) leaves alone:
-/// the parts it was saved without. As with hair colour (owner 12-17: an outfit saved without one wiped the menu's
-/// colour at every load), a saved outfit with no eye colour, body or face sliders, colourways or material colours does
-/// not reset the player's own. The menu (`app` given) still applies a look whole.
+/// Which parts of the live state an applied look leaves alone: any section the saved look was saved without.
+/// Only explicit full resets and restore points (`full_reset` / `restore_point`) wipe omitted sections; normal
+/// clothing-only saved looks preserve the character's current body, face, eye, colourway, and material settings.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Leave {
     body: bool,
@@ -600,8 +623,8 @@ struct Leave {
     mats: bool,
 }
 
-fn leave_alone(look: &Appearance, headless: bool) -> Leave {
-    if !headless {
+fn leave_alone(look: &Appearance, why: &str) -> Leave {
+    if why == "full_reset" || why == crate::restore_points::WHY_RESTORE {
         return Leave::default();
     }
     Leave {
@@ -613,9 +636,9 @@ fn leave_alone(look: &Appearance, headless: bool) -> Leave {
     }
 }
 
-fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut cac_ui::app::App>) -> bool {
+fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut cac_ui::app::App>, why: &str) -> bool {
     let mut needs_bump = false;
-    let leave = leave_alone(look, app.is_none());
+    let leave = leave_alone(look, why);
 
     // 1. Body size + body sliders -> cac_body_pure::shared
     {
@@ -692,11 +715,12 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
                 let _ = cac_body_pure::haircol::read_line(&full, &mut spec);
             }
             if app.is_none() {
-                // put on the player (startup outfit, Put on now): an outfit saved without a hair colour leaves the
-                // hair alone (owner 12-17: it wiped the menu's colour at every load); one with a colour is worn too —
-                // except when the lead is currently swapped to another character/model so the lead's startup hair
-                // dye never leaks into that character's own hair-colour file.
-                if !startup_haircol_blocked(lead)
+                // Headless apply: an outfit saved without a hair colour leaves the hair alone (owner 12-17: it wiped
+                // the menu's colour at every load). Only `"startup_quick_outfit"` skips hair colour when the lead is
+                // swapped to another character/model so explicit `put_on_now` / restore points keep hair colour on
+                // swapped leads while startup quick outfits never leak into a swapped character's file.
+                let skip_for_swap = why == "startup_quick_outfit" && lead_swapped_to_other(lead);
+                if !skip_for_swap
                     && cac_body_pure::haircol::spec_any(&spec)
                     && (hc.leads[idx].kept != spec || hc.leads[idx].worn != spec)
                 {
@@ -705,7 +729,11 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
                     hc.trial = None;
                     hc.rev += 1;
                 }
-            } else if hc.leads[idx].kept != spec || hc.trial.is_some() {
+            } else if (why == "full_reset"
+                || why == crate::restore_points::WHY_RESTORE
+                || (!lead_swapped_to_other(lead) && cac_body_pure::haircol::spec_any(&spec)))
+                && (hc.leads[idx].kept != spec || hc.trial.is_some())
+            {
                 hc.leads[idx].kept = spec;
                 hc.trial = None;
                 hc.rev += 1;
@@ -769,12 +797,12 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
 /// Restores all live extras from `look` (body size/sliders, face sliders, eye RGB, hair colour, colourways, mat overrides).
 /// Returns `true` if eye colour, colourways, or material overrides changed and the takeover pick should be bumped.
 pub fn apply_live_extras(lead: Gender, look: &Appearance, app: &mut cac_ui::app::App) -> bool {
-    apply_live_extras_inner(lead, look, Some(app))
+    apply_live_extras_inner(lead, look, Some(app), "menu")
 }
 
 /// Headless variant for `controls::put_on_now`, queuing any book updates for `overlay.rs` to sync into `App`.
 pub fn apply_live_extras_headless(lead: Gender, look: &Appearance) -> bool {
-    apply_live_extras_inner(lead, look, None)
+    apply_live_extras_inner(lead, look, None, "headless")
 }
 
 /// A saved/startup look waiting for `pack_hold` to finish streaming its NPC pack pieces
@@ -840,7 +868,7 @@ static STARTUPS: Mutex<Startups> = Mutex::new(Startups { leads: [Startup::new(),
 static T0: OnceLock<std::time::Instant> = OnceLock::new();
 
 const PACK_WAIT_MAX_MS: u64 = 3500;
-const STARTUP_SETTLE_MS: u64 = 2500;
+const STARTUP_SETTLE_MS: u64 = 800;
 /// Asks at most per load, for one a guard stops midway.
 const STARTUP_ASKS_MAX: u32 = 3;
 
@@ -872,7 +900,7 @@ fn dispatch_look(
 ) {
     let mut needs_bump = bump;
     if let Some(a) = look {
-        needs_bump = apply_live_extras_headless(lead, a);
+        needs_bump = apply_live_extras_inner(lead, a, None, why);
     }
     let count = items.len();
     crate::probe_logic::push_apply_look(items.clone(), vars.clone(), own);
@@ -941,6 +969,29 @@ pub fn own_look_worn(male: bool) {
     STARTUPS.lock().unwrap_or_else(|e| e.into_inner()).leads[usize::from(male)].over = true;
 }
 
+/// True when `model` is a lead with an unapplied `"Set startup"` quick outfit still pending this session,
+/// so `player_wear::live_hair_tick` skips a redundant `hairstyle_at_load` redress right before startup dresses.
+pub(crate) fn startup_pending_for(model: u64) -> bool {
+    let lead = match model {
+        crate::target_logic::LUCIA_MODEL => Gender::Female,
+        crate::target_logic::JASON_MODEL => Gender::Male,
+        _ => return false,
+    };
+    if crate::data_files::external_swap()
+        || lead_swapped_to_other(lead)
+        || !allow_startup_quick_outfit(
+            crate::vise_link::cutscene_playing(),
+            crate::model_swap::playing_other(),
+            model,
+        )
+    {
+        return false;
+    }
+    let idx = lead_idx(lead);
+    let not_over = STARTUPS.try_lock().is_ok_and(|s| !s.leads[idx].over);
+    not_over && load_quick_outfit(lead).is_some_and(|l| !split_look_pieces(&l, &[]).0.is_empty())
+}
+
 fn allow_startup_quick_outfit(cutscene: bool, playing_other: bool, player_model: u64) -> bool {
     !cutscene && !playing_other && crate::model_swap::takes_player_catalog(player_model)
 }
@@ -999,6 +1050,9 @@ pub fn tick() {
         return;
     }
     let Some(lead) = crate::add_items::player_body() else { return };
+    if lead_swapped_to_other(lead) {
+        return;
+    }
     let idx = lead_idx(lead);
     if !s.leads[idx].due(now, crate::player_wear::ready) {
         return;
@@ -1061,11 +1115,15 @@ mod tests {
     #[test]
     fn put_on_without_the_menu_leaves_what_the_look_was_saved_without() {
         let bare = sample_look(0x1111, 0);
-        assert_eq!(leave_alone(&bare, false), Leave::default(), "the menu applies a look whole");
-        assert_eq!(leave_alone(&bare, true), Leave::default(), "a full look sets every part");
+        assert_eq!(leave_alone(&bare, "menu"), Leave::default(), "a full look sets every part in the menu");
+        assert_eq!(leave_alone(&bare, "headless"), Leave::default(), "a full look sets every part headless");
         let mut outfit_only = Appearance::new();
         outfit_only.outfit = Outfit::from_pieces([Piece { item: 0x1111, pack: 0 }]);
-        assert_eq!(leave_alone(&outfit_only, true), Leave { body: true, face: true, eye: true, colourways: true, mats: true });
+        let all_left = Leave { body: true, face: true, eye: true, colourways: true, mats: true };
+        assert_eq!(leave_alone(&outfit_only, "headless"), all_left, "headless clothing-only look preserves sliders");
+        assert_eq!(leave_alone(&outfit_only, "menu"), all_left, "in-menu clothing-only look preserves sliders");
+        assert_eq!(leave_alone(&outfit_only, "full_reset"), Leave::default(), "full_reset clears every section");
+        assert_eq!(leave_alone(&outfit_only, crate::restore_points::WHY_RESTORE), Leave::default(), "restore point clears omitted sections");
     }
 
     #[test]
@@ -1307,5 +1365,73 @@ mod tests {
         // Young Sugarbaby Casual (F) NPC model must never receive Jason/Lucia's startup outfit.
         assert!(!allow_startup_quick_outfit(false, false, 0x1048_f469_dbfd_c103));
         assert!(!allow_startup_quick_outfit(false, true, 0x1048_f469_dbfd_c103));
+    }
+
+    #[test]
+    fn synthetic_session_ids_normalize_to_base_cards_and_drop_if_unmapped() {
+        use crate::add_items_logic as al;
+        let eye_child = al::EYE_FIRST + 5;
+        let cw_child = al::COLOURWAY_FIRST + 5;
+        let skin_child = al::SKIN_FIRST + 5;
+        let stale_child = al::EYE_FIRST + 6;
+        let garment = al::GARMENT_FIRST + 1;
+        let cw = Colourway { palette: 0x1a5e_6fbf, rows: [0x10, 0x20, 0x30] };
+        let sk = al::SkinKey { base: 0x5555_6666, var: DEFAULT_PACK, drawable: 0x10, colour: 0x20, normal: 0, h4c: 0 };
+
+        al::LIVE_EYES.write().unwrap().push(al::LiveEye { parent: 0x9035_5d25, id: Some(eye_child) });
+        al::LIVE_COLOURWAYS.write().unwrap().push(al::LiveColourway { parent: 0x1a63_cd8e, cw, id: Some(cw_child) });
+        al::LIVE_SKINS.write().unwrap().push(al::LiveSkin { key: sk, id: Some(skin_child) });
+
+        let raw = vec![
+            Piece { item: eye_child, pack: DEFAULT_PACK },
+            Piece { item: cw_child, pack: 0x1234 },
+            Piece { item: skin_child, pack: DEFAULT_PACK },
+            Piece { item: stale_child, pack: DEFAULT_PACK },
+            Piece { item: garment, pack: DEFAULT_PACK },
+        ];
+        let captured = capture_live_appearance(Gender::Male, &raw, &ColourwayBook::new(), &MatOverrideBook::default());
+        let cap_ids: Vec<u32> = captured.outfit.pieces().iter().map(|p| p.item).collect();
+        assert_eq!(cap_ids, vec![0x9035_5d25, 0x1a63_cd8e, 0x5555_6666, garment]);
+
+        // split_look_pieces also normalizes legacy saved looks holding synthetic IDs and drops stale unmapped ones.
+        let mut legacy = Appearance::new();
+        legacy.outfit = Outfit::from_pieces(raw);
+        let (items, vars) = split_look_pieces(&legacy, &[]);
+        assert_eq!(items, vec![0x9035_5d25, 0x1a63_cd8e, 0x5555_6666, garment]);
+        assert_eq!(vars, vec![(0x1a63_cd8e, 0x1234)]);
+
+        al::LIVE_EYES.write().unwrap().retain(|e| e.id != Some(eye_child));
+        al::LIVE_COLOURWAYS.write().unwrap().retain(|c| c.id != Some(cw_child));
+        al::LIVE_SKINS.write().unwrap().retain(|s| s.id != Some(skin_child));
+    }
+
+    #[test]
+    fn swapped_lead_skips_startup_hair_colour_but_keeps_explicit_put_on_now() {
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_pswap = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(0, 1); // Lucia swapped to another character
+        crate::pswap::settings::set_restore(false);
+
+        let saved_state = {
+            let mut hc = cac_body_pure::haircol::lock();
+            let prev = (hc.enabled, hc.edit_lead, hc.leads, hc.trial);
+            hc.enabled = true;
+            hc.leads[cac_body_pure::haircol::LUCIA].kept = cac_body_pure::haircol::empty_spec();
+            hc.leads[cac_body_pure::haircol::LUCIA].worn = cac_body_pure::haircol::empty_spec();
+            prev
+        };
+
+        let look = sample_look(0x1111, DEFAULT_PACK);
+        apply_live_extras_inner(Gender::Female, &look, None, "startup_quick_outfit");
+        assert!(!cac_body_pure::haircol::lock().leads[cac_body_pure::haircol::LUCIA].kept[0].on, "startup quick outfit must skip hair colour on swapped lead");
+
+        apply_live_extras_inner(Gender::Female, &look, None, "put_on_now");
+        assert!(cac_body_pure::haircol::lock().leads[cac_body_pure::haircol::LUCIA].kept[0].on, "explicit put_on_now must apply hair colour on swapped lead");
+
+        {
+            let mut hc = cac_body_pure::haircol::lock();
+            (hc.enabled, hc.edit_lead, hc.leads, hc.trial) = saved_state;
+        }
+        crate::pswap::settings::restore_snapshot(&saved_pswap);
     }
 }

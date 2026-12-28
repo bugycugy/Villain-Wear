@@ -150,7 +150,8 @@ impl App {
                     match k {
                         Key::Left => self.zone_idx = (self.zone_idx + 1).min(self.geo.btns.len().saturating_sub(1)),
                         Key::Right => self.zone_idx = self.zone_idx.saturating_sub(1),
-                        Key::Down | Key::Back => self.zone = Zone::Grid,
+                        Key::Down => self.zone = Zone::Grid,
+                        Key::Back => self.back(),
                         Key::Accept => self.top_bar_press(),
                         _ => {}
                     }
@@ -163,7 +164,9 @@ impl App {
                     Tab::Face => self.face_sliders.at_top(),
                     Tab::Eyes => self.eye_sliders.at_top(),
                     Tab::Settings => self.settings.at_top(),
+                    Tab::Garment => self.garment.at_top(),
                     Tab::Voice => self.voice.at_top(),
+                    Tab::Looks => matches!(self.ctl_focus, Some(Ctl::SaveOutfit | Ctl::PutOn | Ctl::ClearOutfit)),
                     // WHO YOU EDIT sits at the top of Character, so Up from it reaches the TopBar
                     Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Target(_))),
                     _ => false,
@@ -201,28 +204,30 @@ impl App {
                 self.device = Device::Pad;
                 if *k == Key::Back {
                     self.garment_dye_open = false;
+                    self.garment_dye.clear_drag();
                     self.dirty = true;
                     continue;
                 }
                 if self.garment_dye.key(*k) {
                     self.dirty = true;
-                    continue;
                 }
+                // Never leak nav/accept/reset keys into the hidden card grid underneath.
+                continue;
             }
             if self.grillz_color_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
                 self.device = Device::Pad;
                 if self.grillz_color.key(*k) {
                     self.dirty = true;
-                    continue;
                 }
+                continue;
             }
             if let Some(idx) = self.addon_panel_shown() {
                 if !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset) {
                     self.device = Device::Pad;
                     if self.addon_panel.key(idx, *k) {
                         self.dirty = true;
-                        continue;
                     }
+                    continue;
                 }
             }
             // Fur zone colourway picker (pad / keyboard)
@@ -263,8 +268,8 @@ impl App {
                     continue;
                 }
             }
-            // Garment Studio (pad / keyboard): Up / Down a file or Make, A picks or makes
-            if self.tab == Tab::Garment && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Accept) {
+            // Garment Studio (pad / keyboard): Up / Down a file or Make, Left / Right Wear/Remove, A picks or makes
+            if self.tab == Tab::Garment && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
                 self.device = Device::Pad;
                 let base = self.garment_base();
                 let ctx = crate::garment_panel::Ctx { base: base.as_ref(), body: self.body };
@@ -345,10 +350,15 @@ impl App {
             self.peeking = held;
         }
         // the grid's scrollbar: press on it and drag (owner 2026-12-10); a press on the track jumps there
-        if !input.mouse_down {
+        let color_overlay_open = self.garment_dye_shown()
+            || self.grillz_color_shown()
+            || self.hair_colour_shown()
+            || self.fur_colour_shown()
+            || self.addon_panel_shown().is_some();
+        if !input.mouse_down || color_overlay_open {
             self.sb_drag = None;
         }
-        if let (Some((_, py)), false) = (input.mouse.map(|(x, y)| (x / self.scale, y / self.scale)), self.panel_open) {
+        if let (Some((_, py)), false, false) = (input.mouse.map(|(x, y)| (x / self.scale, y / self.scale)), self.panel_open, color_overlay_open) {
             let max = self.max_scroll();
             let g = &self.geo;
             let track = Rect::new(g.grid.right() + 6.0, g.grid.y, 12.0, g.grid.h);
@@ -392,6 +402,9 @@ impl App {
         if self.hair_colour_shown() && !self.panel_open {
             let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
             body_used = self.hair_colour.update(self.geo.grid, &self.fur_palettes, m, input.mouse_down, input.click, input.wheel);
+            if body_used {
+                self.dirty = true;
+            }
         }
         if self.garment_dye_shown() && !self.panel_open {
             let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
@@ -477,8 +490,8 @@ impl App {
             }
         }
         // wheel
-        if body_used {
-            // used by the Body sliders
+        if body_used || color_overlay_open {
+            // used by the Body sliders or blocked while a colour overlay covers the hidden grid
         } else if input.wheel != 0.0 && self.panel_open && matches!(self.hit, Hit::StudioPanel) {
             self.panel.borrow_mut().scroll_by(input.wheel * 120.0);
         } else if input.wheel != 0.0 && !self.panel_open && !self.over_live_stage(input.mouse) {
@@ -536,40 +549,36 @@ impl App {
         }
         // Back never lets a keep that is still waiting for its piece to load land later
         self.pending_click = None;
-        // an open Fur zone colourway picker closes first
+        // an open colour overlay closes first on Back / right-click
         if self.fur_colour_shown() {
             self.close_fur_colour_picker();
             return;
         }
+        if self.garment_dye_shown() {
+            self.garment_dye_open = false;
+            self.garment_dye.clear_drag();
+            self.dirty = true;
+            return;
+        }
+        if self.grillz_color_shown() {
+            self.grillz_color.close();
+            self.dirty = true;
+            return;
+        }
         // an open strip closes first (the trial stays: closing is not reverting)
-        // owner 2026-12-10: B steps out one level at a time: the variation swatches, then up to the category bar
-        // ("All", "Shirts" ...), then up to the top bar's Save look
         if self.strip_for.is_some() && self.area().is_some() && matches!(self.zone, Zone::Grid | Zone::Variants) {
             self.close_strip();
             self.zone = Zone::Grid;
             return;
         }
-        if self.area().is_some() {
-            match self.zone {
-                Zone::Grid | Zone::Variants | Zone::Toggles | Zone::Wear | Zone::Search => {
-                    (self.zone, self.zone_idx) = (Zone::Chips, self.chip_index());
-                    self.reveal_chip_at(self.zone_idx);
-                    return;
-                }
-                Zone::Chips => {
-                    (self.zone, self.zone_idx) = (Zone::TopBar, 0);
-                    return;
-                }
-                Zone::TopBar => {}
-            }
-        }
-        if self.tab == Tab::Looks && self.ctl_focus.is_some() {
-            self.ctl_focus = None;
-            return;
-        }
         if self.view.preview.is_some() || !matches!(self.view.status, TryOnStatus::Idle) {
             self.backend.send(TryOnInput::Discard);
             self.pending_click = None;
+        }
+        // Top-level Esc / B (Circle): close the Wear menu (asks Wear / Just exit first if there are unworn changes).
+        if self.request_close() {
+            self.close_ready = true;
+            self.dirty = true;
         }
     }
 
@@ -585,9 +594,13 @@ impl App {
         match t {
             Tab::Addon => self.addon_visible(),
             Tab::Skin => crate::body_panel::skin_enabled() || self.tab == Tab::Skin,
-            Tab::Garment => cac_core::garment_studio::enabled() || self.tab == Tab::Garment,
+            Tab::Garment => {
+                (cac_core::garment_studio::enabled()
+                    && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::SHOW_GARMENT_STUDIO))
+                    || self.tab == Tab::Garment
+            }
             Tab::Voice => cac_core::voice::available() || self.tab == Tab::Voice,
-            Tab::Fur => !self.fur.is_empty() && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::SHOW_FUR_TAB),
+            Tab::Fur => (!self.fur.is_empty() && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::SHOW_FUR_TAB)) || self.tab == Tab::Fur,
             _ => true,
         }
     }
@@ -915,7 +928,10 @@ impl App {
             }
             self.set_model_browser_open(false);
             self.fur_colour.close();
+            self.grillz_color.close();
             self.garment_dye_open = false;
+            self.garment_dye.clear_drag();
+            self.sb_drag = None;
             self.body_sliders.clear_drag();
             self.skin_sliders.clear_drag();
             self.face_sliders.clear_drag();
@@ -960,6 +976,7 @@ impl App {
         self.default_chip = false;
         if self.category != c {
             self.fur_colour.close();
+            self.grillz_color.close();
             self.category = c;
             self.focus = 0;
             self.pad_grid_armed = false;

@@ -54,13 +54,11 @@ enum Row {
     Slider(usize),
 }
 
-/// A pad stop: Reset all, the eye colour's rows (swatches, own colour, hue / strength / brightness), a slider.
+/// A pad stop: Reset all, direct sculpt toggle, eye colour rows, a slider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Foc {
     Reset,
     Sculpt,
-    Mirror,
-    ClearWarp,
     Swatches,
     Own,
     Hsv(u8),
@@ -97,16 +95,8 @@ fn row_h(r: Row) -> f32 {
     }
 }
 
-fn sculpt_buttons(r: Rect) -> (Rect, Rect, Rect) {
-    let gap = 12.0;
-    let btn_w = ((r.w - 2.0 * gap) / 3.0).max(120.0);
-    let y = r.y + 8.0;
-    let h = 44.0;
-    (
-        Rect::new(r.x, y, btn_w, h),
-        Rect::new(r.x + btn_w + gap, y, btn_w, h),
-        Rect::new(r.x + 2.0 * (btn_w + gap), y, (r.right() - (r.x + 2.0 * (btn_w + gap))).max(100.0), h),
-    )
+fn sculpt_button(r: Rect) -> Rect {
+    Rect::new(r.x, r.y + 8.0, r.w.clamp(220.0, 320.0), 44.0)
 }
 
 /// The Face screen shows these sliders (feature on and its game routines matched).
@@ -123,7 +113,7 @@ pub fn reason() -> String {
 fn focus_list(part: Part) -> Vec<Foc> {
     let mut v = vec![Foc::Reset];
     if part == Part::Face {
-        v.extend([Foc::Sculpt, Foc::Mirror, Foc::ClearWarp]);
+        v.push(Foc::Sculpt);
     } else if part == Part::Eyes {
         v.extend([Foc::Own, Foc::Swatches, Foc::Hsv(0), Foc::Hsv(1), Foc::Hsv(2)]);
     }
@@ -226,6 +216,7 @@ impl FacePanel {
             let mut g = fp::lock();
             g.sculpt_dragging = false;
             g.sculpt_dots.clear();
+            g.sculpt_guide = None;
         }
     }
 
@@ -410,13 +401,6 @@ impl FacePanel {
                     let on = fp::lock().sculpt_on;
                     fp::ui_sculpt_set(!on);
                 }
-                Foc::Mirror => {
-                    let m = fp::lock().sculpt_mirror;
-                    fp::ui_sculpt_mirror_set(!m);
-                }
-                Foc::ClearWarp => {
-                    fp::ui_warp_clear();
-                }
                 Foc::Slider(i) => {
                     let live = {
                         let s = fp::lock();
@@ -473,7 +457,7 @@ impl FacePanel {
     fn scroll_to_focus(&mut self, view: Rect) {
         let target = match focus_list(self.part).get(self.focus).copied() {
             Some(Foc::Slider(i)) => Row::Slider(i),
-            Some(Foc::Sculpt | Foc::Mirror | Foc::ClearWarp) => Row::Sculpt,
+            Some(Foc::Sculpt) => Row::Sculpt,
             Some(Foc::Swatches | Foc::Own | Foc::Hsv(_)) => Row::Colour,
             _ => {
                 self.scroll = 0.0;
@@ -497,16 +481,33 @@ impl FacePanel {
             let s = fp::lock();
             (s.enabled && s.ready, s.reason.clone(), s.values)
         };
+        let header_live = if self.part == Part::Eyes {
+            Self::eye_state().1.is_ok() || live
+        } else {
+            live
+        };
         g.clip(view);
-        let note = if !live {
-            if reason.is_empty() { "Waiting for the preview character. Face sliders work once it stands.".to_string() } else { reason }
+        let note = if !header_live {
+            if self.part == Part::Eyes {
+                Self::eye_state()
+                    .1
+                    .err()
+                    .unwrap_or("Eye colour is not available on this character.")
+                    .to_string()
+            } else if reason.is_empty() {
+                "Waiting for the preview character. Face sliders work once it stands.".to_string()
+            } else {
+                reason
+            }
+        } else if self.part == Part::Eyes {
+            "Changes preview live on the character in front of you; press Wear to save.".to_string()
         } else {
             "Changes show on the preview character and are kept for this character. Method: Modmee (KLVS and Z-ROX).".to_string()
         };
-        g.text(&note, view.x + PAD, view.y + 24.0, T_BODY - 2.0, Weight::Regular, if live { MIST_DIM } else { WARNING });
+        g.text(&note, view.x + PAD, view.y + 24.0, T_BODY - 2.0, Weight::Regular, if header_live { MIST_DIM } else { WARNING });
         let rb = Self::reset_button(view);
         g.rrect(rb, RADIUS, STEEL_HI);
-        g.text_in("Reset all", rb, T_BODY, Weight::Semibold, if live { IVORY } else { MIST_DIM }, Align::Center);
+        g.text_in("Reset all", rb, T_BODY, Weight::Semibold, if header_live { IVORY } else { MIST_DIM }, Align::Center);
         if focus == Some(Foc::Reset) {
             g.stroke(rb.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
@@ -544,39 +545,30 @@ impl FacePanel {
     }
 
     fn draw_sculpt_bar(&self, g: &mut Gfx, live: bool, r: Rect, focus: Option<Foc>) {
-        let (sculpt_on, mirror, warp_n) = {
-            let s = fp::lock();
-            (s.sculpt_on, s.sculpt_mirror, s.warp.len())
-        };
-        let (b_sculpt, b_mirror, b_clear) = sculpt_buttons(r);
-        let draw_btn = |g: &mut Gfx, rect: Rect, label: &str, active: bool, enabled_btn: bool, focused: bool| {
-            let bg = if active && enabled_btn {
-                CHAMPAGNE.faded(0.26)
-            } else if enabled_btn {
-                STEEL_HI
-            } else {
-                STEEL.faded(0.55)
-            };
-            g.rrect(rect, RADIUS, bg);
-            if active && enabled_btn {
-                g.stroke(rect, RADIUS, 1.5, CHAMPAGNE);
-            }
-            let fg = if !enabled_btn { MIST_DIM } else if active { CHAMPAGNE_HI } else { IVORY };
-            g.text_in(label, rect, T_BODY - 1.0, Weight::Semibold, fg, Align::Center);
-            if focused {
-                g.stroke(rect.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
-            }
-        };
-        draw_btn(g, b_sculpt, if sculpt_on { "Direct Sculpt: On" } else { "Direct Sculpt: Off" }, sculpt_on, live, focus == Some(Foc::Sculpt));
-        draw_btn(g, b_mirror, if mirror { "Mirror: On" } else { "Mirror: Off" }, mirror && sculpt_on, live, focus == Some(Foc::Mirror));
-        let clear_lbl = if warp_n > 0 { format!("Clear warp ({warp_n})") } else { "Clear warp".to_string() };
-        draw_btn(g, b_clear, &clear_lbl, false, live && warp_n > 0, focus == Some(Foc::ClearWarp));
-        let hint = if sculpt_on {
-            "Mouse only: drag face to sculpt  •  Wheel / Shift+drag: depth  •  Right-click dot: remove"
+        let sculpt_on = fp::lock().sculpt_on;
+        let b_sculpt = sculpt_button(r);
+        let bg = if sculpt_on && live {
+            CHAMPAGNE.faded(0.26)
+        } else if live {
+            STEEL_HI
         } else {
-            "Mouse only: Sims 4 style click-and-drag directly on the 3D face (saves with face file)."
+            STEEL.faded(0.55)
         };
-        g.text(hint, r.x, r.y + 64.0, T_BODY - 3.0, Weight::Regular, if sculpt_on { CHAMPAGNE } else { MIST_DIM });
+        g.rrect(b_sculpt, RADIUS, bg);
+        if sculpt_on && live {
+            g.stroke(b_sculpt, RADIUS, 1.5, CHAMPAGNE);
+        }
+        let fg = if !live { MIST_DIM } else if sculpt_on { CHAMPAGNE_HI } else { IVORY };
+        g.text_in(if sculpt_on { "Direct Sculpt: On" } else { "Direct Sculpt: Off" }, b_sculpt, T_BODY - 1.0, Weight::Semibold, fg, Align::Center);
+        if focus == Some(Foc::Sculpt) {
+            g.stroke(b_sculpt.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
+        }
+        let hint = if sculpt_on {
+            "Drag Jaw, Chin, Cheeks, Nose, Lips, Eyes, Ears  •  Turn sideways: depth  •  Wheel: size  •  Right-click: reset zone"
+        } else {
+            "Mouse only: Sims 4 style click-and-drag directly on the 3D face (turn head sideways for profile depth)."
+        };
+        g.text(hint, r.x, r.y + 64.0, T_BODY - 3.5, Weight::Regular, if sculpt_on { CHAMPAGNE } else { MIST_DIM });
         g.line(r.x, r.bottom() - 6.0, r.right(), r.bottom() - 6.0, 1.0, STEEL);
     }
 
@@ -768,19 +760,9 @@ impl FacePanel {
                     }
                     match r {
                         Row::Sculpt => {
-                            let (b_sculpt, b_mirror, b_clear) = sculpt_buttons(rect);
-                            if b_sculpt.contains(mx, my) {
+                            if sculpt_button(rect).contains(mx, my) {
                                 let on = fp::lock().sculpt_on;
                                 fp::ui_sculpt_set(!on);
-                                return true;
-                            }
-                            if b_mirror.contains(mx, my) {
-                                let m = fp::lock().sculpt_mirror;
-                                fp::ui_sculpt_mirror_set(!m);
-                                return true;
-                            }
-                            if b_clear.contains(mx, my) {
-                                fp::ui_warp_clear();
                                 return true;
                             }
                             break;
@@ -831,7 +813,7 @@ mod tests {
         assert!(!eyes.is_empty() && eyes.iter().all(|&i| fp::FACE_CTLS[i].sect == "Eyes"));
         assert_eq!(rows(Part::Eyes)[0], Row::Colour);
         assert_eq!(rows(Part::Face)[0], Row::Sculpt);
-        assert_eq!(focus_list(Part::Face).len() + focus_list(Part::Eyes).len(), 2 + 3 + 5 + fp::N);
+        assert_eq!(focus_list(Part::Face).len() + focus_list(Part::Eyes).len(), 2 + 1 + 5 + fp::N);
     }
 
     #[test]

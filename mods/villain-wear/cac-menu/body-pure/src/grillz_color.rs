@@ -47,12 +47,18 @@ pub fn set_enabled(on: bool, initial_rgb: Option<[u8; 3]>) {
 
 pub fn ui_set_rgb(rgb: [u8; 3]) {
     let mut s = lock();
+    if s.rgb == Some(rgb) {
+        return;
+    }
     s.rgb = Some(rgb);
     s.dirty = true;
 }
 
 pub fn ui_reset() {
     let mut s = lock();
+    if s.rgb.is_none() {
+        return;
+    }
     s.rgb = None;
     s.dirty = true;
 }
@@ -76,7 +82,13 @@ mod tests {
         ui_set_rgb([0xFF, 0xD7, 0x00]);
         assert_eq!(take_dirty(), Some(Some([0xFF, 0xD7, 0x00])));
         assert_eq!(take_dirty(), None);
+        // Same RGB does not re-dirty
+        ui_set_rgb([0xFF, 0xD7, 0x00]);
+        assert_eq!(take_dirty(), None);
         ui_reset();
         assert_eq!(take_dirty(), Some(None));
+        // Duplicate reset does not re-dirty
+        ui_reset();
+        assert_eq!(take_dirty(), None);
     }
 }

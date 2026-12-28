@@ -61,44 +61,49 @@ fn with_low(arg0: u64, key: u32) -> u64 {
 /// Before the handler (game thread). The context is VISE's native call context: args at +0, arg count at +0x10;
 /// the handler reads both right after, so they are valid here. Never panics.
 unsafe extern "win64" fn swap(ctx: usize, tag: u64) -> u64 {
-    if UNLOADING.load(Acquire) {
-        return NO_SWAP;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) {
-        return NO_SWAP;
-    }
-    let Some(map) = MAP.get() else { return NO_SWAP };
-    if ctx == 0 {
-        return NO_SWAP;
-    }
-    let args = unsafe { *(ctx as *const *mut u64) };
-    let count = unsafe { *((ctx + 0x10) as *const i32) };
-    if args.is_null() || count < 1 {
-        return NO_SWAP;
-    }
-    let a0 = unsafe { *args };
-    let Some(tmpl) = template_of(map, a0) else { return NO_SWAP };
-    unsafe { *args = with_low(a0, tmpl) };
-    let n = SWAPS.fetch_add(1, Relaxed) as usize;
-    if let Some(slot) = LOGGED.get(n) {
-        slot.store((tag << 32) | (a0 & 0xFFFF_FFFF), Relaxed);
-    }
-    a0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if UNLOADING.load(Acquire) {
+            return NO_SWAP;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) {
+            return NO_SWAP;
+        }
+        let Some(map) = MAP.get() else { return NO_SWAP };
+        if ctx == 0 {
+            return NO_SWAP;
+        }
+        let args = unsafe { *(ctx as *const *mut u64) };
+        let count = unsafe { *((ctx + 0x10) as *const i32) };
+        if args.is_null() || count < 1 {
+            return NO_SWAP;
+        }
+        let a0 = unsafe { *args };
+        let Some(tmpl) = template_of(map, a0) else { return NO_SWAP };
+        unsafe { *args = with_low(a0, tmpl) };
+        let n = SWAPS.fetch_add(1, Relaxed) as usize;
+        if let Some(slot) = LOGGED.get(n) {
+            slot.store((tag << 32) | (a0 & 0xFFFF_FFFF), Relaxed);
+        }
+        a0
+    }))
+    .unwrap_or(NO_SWAP)
 }
 
 /// After the handler: the kit's key back in argument 0.
 unsafe extern "win64" fn restore(ctx: usize, saved: u64) {
-    if saved == NO_SWAP || ctx == 0 {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    let args = unsafe { *(ctx as *const *mut u64) };
-    if !args.is_null() {
-        unsafe { *args = saved };
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if saved == NO_SWAP || ctx == 0 {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        let args = unsafe { *(ctx as *const *mut u64) };
+        if !args.is_null() {
+            unsafe { *args = saved };
+        }
+    }));
 }
 
 /// The first answered calls, for the log (off the game thread).

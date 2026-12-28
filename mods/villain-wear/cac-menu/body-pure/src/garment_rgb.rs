@@ -341,6 +341,9 @@ pub fn ui_set_selected(rgb: [u8; 3]) -> bool {
     }
     let idx = g.selected.min(g.pieces.len() - 1);
     let p = &mut g.pieces[idx];
+    if p.dyed_rgb == Some(rgb) {
+        return false;
+    }
     p.dyed_rgb = Some(rgb);
     let (slot, item) = (p.slot, p.item);
     g.pending = Some(DyeAction::Set { slot, item, rgb });

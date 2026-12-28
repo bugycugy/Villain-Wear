@@ -59,6 +59,15 @@ static SETTLE_SEQ: AtomicU32 = AtomicU32::new(1);
 /// Ped pointer of the parked preview copy while the menu is closed (`COPY_PED` is cleared on close,
 /// but the parked ped stays in the pool wearing the player's mask and must not trip `mesh_patch` shared checks).
 pub static PARKED_COPY_PED: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic counter bumped whenever Protagonist Swap changes/restores a lead's character so a parked copy
+/// (which still shares the lead's base model hash) is dropped and rebuilt fresh from the live player ped.
+static PARKED_GEN: AtomicU64 = AtomicU64::new(0);
+/// True while our script is spawning a lead's preview copy so `pswap::wears::build_entered` never rewrites its model.
+pub(crate) static SPAWNING_COPY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn invalidate_parked() {
+    PARKED_GEN.fetch_add(1, Relaxed);
+}
 /// Ped pointer of the parked parlor copy while the menu is closed.
 pub static PARKED_PARLOR_PED: AtomicUsize = AtomicUsize::new(0);
 
@@ -124,18 +133,23 @@ pub(crate) mod nat {
     pub const SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS: u64 = 0xEADAB8BFF14FA7A2;
     pub const SET_PED_CAN_PLAY_GESTURE_ANIMS: u64 = 0xCDFA7FDB450DF3AB;
     pub const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5BA7E8701DD98A;
+    pub const CLEAR_PED_DECORATIONS: u64 = 0x2B125D88CA7D6825;
     pub const CLEAR_PED_ENV_DIRT: u64 = 0x597BAD5A9A7A26AA;
     pub const CLEAR_PED_WETNESS: u64 = 0x255BC181638DF889;
     pub const CLEAR_PED_SWEAT: u64 = 0xEBD9415696ACCF5C;
     pub const SET_OUTFIT_DIRT_LEVEL: u64 = 0x93CA7214A2F6FBF2;
     pub const SET_OUTFIT_WETNESS_LEVEL: u64 = 0xF035151831499B64;
     pub const SET_PED_HAIR_WETNESS: u64 = 0x10128FD6A87EE4A5;
+    pub const SET_PED_WETNESS_HEIGHT: u64 = 0x2DA8E55FBB349BB8;
     pub const CLEAR_PED_BLOOD_DAMAGE_BY_ZONE: u64 = 0xABF7_260B_A91C_4873;
     pub const CLEAR_PED_DAMAGE_DECAL_BY_ZONE: u64 = 0x1033_B5D5_ADC3_8651;
     pub const CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE: u64 = 0x778E_AF02_CB3E_EEEB;
     pub const CLEAR_PED_WEAR_DECALS_BY_ZONE: u64 = 0xFDF5_C228_1251_A7EC;
     pub const SET_PED_WETNESS_AMOUNT: u64 = 0x8F17_5D34_0630_0A44;
     pub const SET_PED_SWEAT: u64 = 0xA69C_82E0_D84F_BFA0;
+    pub const GET_PED_DIRT_LEVEL: u64 = 0xE9FD_50E9_639E_69CC;
+    pub const IS_DIRTY: u64 = 0x9760_4F33_47D5_F23A;
+    pub const IS_MUDDY_PED: u64 = 0x20FE_5344_A5BD_5052;
     pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47;
     pub const GET_PERSCHAR_INFO_HASH: u64 = 0xE14D_40F7_F7B2_B95D;
     pub const SET_PERSCHAR_DIRT_INTENSITY: u64 = 0x8F56_9CB8_9CA9_B778;
@@ -153,6 +167,10 @@ const S_TASK_PIN: Site = Site { rva: 0x0381_A110, bytes: [0x41, 0x57, 0x41, 0x56
 const S_TASK_UNPIN: Site = Site { rva: 0x0205_D410, bytes: [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x83, 0x39, 0x00] };
 const S_ENTITY_TO_GUID: Site = Site { rva: 0x002A_6520, bytes: [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0xc5, 0xf8, 0x57, 0xc0, 0x48, 0x89, 0xd6] };
 const S_RESOLVE_ENTITY: Site = Site { rva: 0x0526_E340, bytes: [0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x86, 0x8f, 0x1c, 0xfb, 0x48, 0x85, 0xc0, 0x74, 0x1e, 0x48] };
+/// Resolves `CPed*` -> `CPedDamageSet*` (game_scarlett_master.exe 1.0.2.1; called by `_RESET_PERSCHAR_DIRT` decal clear).
+const S_GET_PED_DMG_SET: Site = Site { rva: 0x0093_8FD0, bytes: [0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x30, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00, 0xe8] };
+/// Removes a decal handle from `CPedDamageSet*` unconditionally (clears mud/dirt/blood/bruise packs that `CLEAR_PED_*_BY_ZONE` skips).
+const S_REMOVE_PED_DECAL: Site = Site { rva: 0x0093_A7A0, bytes: [0x56, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0x14, 0x14, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x1b] };
 static RESOLVE_FAULTED: AtomicBool = AtomicBool::new(false);
 const RVA_PED_POOL: usize = 0x0ABB_6918;
 const PED_TASK_TYPE_HASH: u64 = 0x50C4_00F3_3D4A_0D55;
@@ -257,6 +275,8 @@ struct Copy {
     next_status: u64,
     /// Showing after a park (not a delete): Parked follows, the copy is kept.
     park: bool,
+    /// `PARKED_GEN` snapshot when this copy was created; a mismatch drops the parked copy on next open.
+    parked_gen: u64,
     /// When the copy's script last ran (Parked: forgotten after PARKED_OWNER_LOST_MS without it).
     owner_seen: u64,
     /// The Mandy parlor copy beside a Lucia copy (owner 12-11, option A).
@@ -288,6 +308,7 @@ const NO_COPY: Copy = Copy {
     npc_base: None,
     next_status: 0,
     park: false,
+    parked_gen: 0,
     owner_seen: 0,
     parlor: NO_PARLOR,
 };
@@ -381,6 +402,17 @@ fn tls_block(slot: usize) -> Option<usize> {
     // SAFETY: reads this thread's TEB field 0x58 (the TLS array pointer); no memory is written.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) arr, options(nostack, readonly, preserves_flags)) };
     rd(arr + slot * 8).filter(|b| *b >= 0x10000)
+}
+
+/// Script-verified title TLS slot index (0 if not yet probed), for camera-thread lock checks (`section_cam`).
+pub(crate) fn tls_slot() -> usize {
+    let s = TLS_SLOT.load(Relaxed);
+    if s < 128 { s } else { 0 }
+}
+
+/// Reads the calling thread's title TLS block at `slot`.
+pub(crate) fn tls_block_for_slot(slot: usize) -> Option<usize> {
+    tls_block(slot)
 }
 
 /// The script program running on this thread (vtable slot 4 of the script context at [TLS block + 0x1478]).
@@ -674,13 +706,39 @@ pub(crate) fn is_lead_copy(ped: usize) -> bool {
     STATE.try_lock().is_ok_and(|c| c.st == St::On && ped != 0 && c.ptr == ped && matches!(c.kind, Kind::Me | Kind::Partner))
 }
 
-/// What the section camera frames: the copy while it stands, else the player (only from inside the VISE tick).
+/// True while the menu is open and the preview copy state machine is mid-transition between models/targets
+/// (`Releasing` / `Loading` / `Spawning` / `Setup` or `PLAYER_HELD`), so `section_cam` holds framing steady
+/// instead of bouncing to the hidden player or snapping back to the game camera.
+pub(crate) fn transitioning() -> bool {
+    if !WANT.load(Relaxed) {
+        return false;
+    }
+    if PLAYER_HELD.load(Relaxed) {
+        return true;
+    }
+    STATE.try_lock().is_ok_and(|c| {
+        matches!(c.st, St::Releasing | St::Loading | St::Spawning | St::Setup)
+            || (c.st == St::Showing && WANT.load(Relaxed))
+    })
+}
+
+/// What the section camera frames: the copy while it stands, `None` during model-switch transitions so
+/// the camera never bounces to the hidden player, else the player (only from inside the VISE tick).
 pub(crate) fn target() -> Option<H> {
     match STATE.try_lock() {
         // the Mandy parlor copy while it is the one seen (the takeover dresses it): the camera and the tattoo aim follow it
         Ok(c) if c.st == St::On && c.parlor.shown && c.parlor.st == PSt::Ready && exists(c.parlor.h) => Some(c.parlor.h),
         Ok(c) if c.st == St::On && exists(c.h) => Some(c.h),
+        Ok(c) if WANT.load(Relaxed) && (matches!(c.st, St::Releasing | St::Showing | St::Loading | St::Spawning | St::Setup) || PLAYER_HELD.load(Relaxed)) => None,
         _ => player(),
+    }
+}
+
+/// Restores movement and AI events on an adopted `Kind::Nearest` ambient ped on every exit path.
+fn release_nearest(h: H) {
+    if (h.0 | h.1) != 0 && exists(h) {
+        let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
+        let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
     }
 }
 
@@ -720,6 +778,11 @@ pub fn on_save_load(base: usize) {
     WANT.store(false, Release);
     PREV_WANT.store(false, Relaxed);
     CLEAN_REQUESTED.store(false, Relaxed);
+    PLAYER_HELD.store(false, Release);
+    OWNER_RETRY.store(0, Relaxed);
+    if let Ok(mut g) = POOL_SCAN.try_lock() {
+        *g = None;
+    }
     crate::coll_dress::drop_all();
     clear_target();
     PARKED_COPY_PED.store(0, Release);
@@ -756,8 +819,7 @@ pub fn on_save_load(base: usize) {
                     }
                 }
                 Kind::Nearest => {
-                    let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[c.h.0, c.h.1, 0]);
-                    let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[c.h.0, c.h.1, 0]);
+                    release_nearest(c.h);
                 }
             }
         }
@@ -774,6 +836,9 @@ pub fn on_save_load(base: usize) {
         LAST_OWNER_MS.store(0, Relaxed);
         *c = NO_COPY;
     } else {
+        if c.kind == Kind::Nearest {
+            release_nearest(c.h);
+        }
         face_hold_release(None);
         crate::anim_play::release(None);
         c.ptr = 0;
@@ -793,10 +858,18 @@ pub fn on_save_load(base: usize) {
 pub(crate) fn on_save_load_done() {
     MANDY_HELD_BY.store(0, Relaxed);
     LAST_OWNER_MS.store(0, Relaxed);
+    PLAYER_HELD.store(false, Release);
+    OWNER_RETRY.store(0, Relaxed);
+    if let Ok(mut g) = POOL_SCAN.lock() {
+        *g = None;
+    }
     PARKED_COPY_PED.store(0, Release);
     PARKED_PARLOR_PED.store(0, Release);
     clear_target();
     if let Ok(mut c) = STATE.try_lock() {
+        if c.kind == Kind::Nearest {
+            release_nearest(c.h);
+        }
         if c.st != St::Off || c.owner != 0 {
             *c = NO_COPY;
         }
@@ -1175,39 +1248,15 @@ fn play_begin(c: &mut Copy, now: u64, in_owner: bool) {
     release_begin(c, now, in_owner, "play as npc");
 }
 
-fn clean_ped(h: H, ptr: usize) {
+fn clean_ped(h: H, ptr: usize, who: &str) {
     if !exists(h) {
         return;
     }
     let args = [h.0, h.1];
     let zero_f = [h.0, h.1, u64::from(0.0f32.to_bits())];
     let b = base();
-    let mut ent_id_called = 0u32;
-    if b != 0 && ptr != 0 {
-        if let Some(ent_id) = crate::mem::u32(ptr + 0x9c) {
-            if ent_id != 0 {
-                let clean_dmg: extern "win64" fn(u32) = unsafe { std::mem::transmute(b + 0x0586_ce30) };
-                if crate::guard::guarded(|| clean_dmg(ent_id)).is_ok() {
-                    ent_id_called = ent_id;
-                }
-            }
-        }
-    }
-    let _ = invoke(nat::CLEAR_PED_BLOOD_DAMAGE, &args);
-    let _ = invoke(nat::CLEAR_PED_ENV_DIRT, &args);
-    let _ = invoke(nat::CLEAR_PED_WETNESS, &args);
-    let _ = invoke(nat::CLEAR_PED_SWEAT, &args);
-    let _ = invoke(nat::SET_OUTFIT_DIRT_LEVEL, &zero_f);
-    let _ = invoke(nat::SET_OUTFIT_WETNESS_LEVEL, &zero_f);
-    let _ = invoke(nat::SET_PED_HAIR_WETNESS, &zero_f);
-    // Whole-body (zone = 17) CPedECS_C36 decal/blood/overlay/wear clears + wetness/sweat setters.
-    let _ = invoke(nat::CLEAR_PED_BLOOD_DAMAGE_BY_ZONE, &[h.0, h.1, 17]);
-    let _ = invoke(nat::CLEAR_PED_DAMAGE_DECAL_BY_ZONE, &[h.0, h.1, 17, 0x4583_5226]);
-    let _ = invoke(nat::CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE, &[h.0, h.1, 17]);
-    let _ = invoke(nat::CLEAR_PED_WEAR_DECALS_BY_ZONE, &[h.0, h.1, 17]);
-    let _ = invoke(nat::SET_PED_WETNESS_AMOUNT, &zero_f);
-    let _ = invoke(nat::SET_PED_SWEAT, &zero_f);
-    // Replicate the in-game shower via PERSCHAR natives (guarded).
+    let dirt_before = invoke(nat::GET_PED_DIRT_LEVEL, &args).map_or(-1.0, |r| f32::from_bits(r[0] as u32));
+    // Replicate the in-game shower via PERSCHAR natives first so persistent dirt zones & timers reset before clearing decals.
     let mut pc_hash_called = 0u64;
     if let Some(r) = gcall(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &args) {
         let pc = (r[0], r[1]);
@@ -1226,7 +1275,52 @@ fn clean_ped(h: H, ptr: usize) {
             }
         }
     }
-    note_with("clean_ped", || format!("cleaned handle={:#x}:{:#x} ptr={:#x} ent_id={:#x} pc_hash={:#x}", h.0, h.1, ptr, ent_id_called, pc_hash_called));
+    let _ = invoke(nat::CLEAR_PED_DECORATIONS, &args);
+    let _ = invoke(nat::CLEAR_PED_BLOOD_DAMAGE, &args);
+    let _ = invoke(nat::CLEAR_PED_ENV_DIRT, &args);
+    let _ = invoke(nat::CLEAR_PED_WETNESS, &args);
+    let _ = invoke(nat::CLEAR_PED_SWEAT, &args);
+    let _ = invoke(nat::SET_OUTFIT_DIRT_LEVEL, &zero_f);
+    let _ = invoke(nat::SET_OUTFIT_WETNESS_LEVEL, &zero_f);
+    let _ = invoke(nat::SET_PED_HAIR_WETNESS, &zero_f);
+    let _ = invoke(nat::SET_PED_WETNESS_HEIGHT, &zero_f);
+    let _ = invoke(nat::SET_PED_WETNESS_AMOUNT, &zero_f);
+    let _ = invoke(nat::SET_PED_SWEAT, &zero_f);
+    // Whole-body (zone 17 covers 0..=14; zones 15 and 16 cover the two remaining zones skipped by 17).
+    for zone in [17u64, 15, 16] {
+        let _ = invoke(nat::CLEAR_PED_BLOOD_DAMAGE_BY_ZONE, &[h.0, h.1, zone]);
+        let _ = invoke(nat::CLEAR_PED_DAMAGE_DECAL_BY_ZONE, &[h.0, h.1, zone, 0x4583_5226]);
+        let _ = invoke(nat::CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE, &[h.0, h.1, zone]);
+        let _ = invoke(nat::CLEAR_PED_WEAR_DECALS_BY_ZONE, &[h.0, h.1, zone]);
+    }
+    // Sweep any remaining damage-pack decals (mud/dirt/bruise/overlay types skipped by CLEAR_PED_*_BY_ZONE) directly
+    // from CPedDamageSet, using the exact remover `_RESET_PERSCHAR_DIRT` uses (works on the preview copy too).
+    let (mut decals_before, mut decals_after) = (0u32, 0u32);
+    if b != 0 && ptr != 0 && site_ok(b, &S_GET_PED_DMG_SET) && site_ok(b, &S_REMOVE_PED_DECAL) {
+        let get_dmg: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(b + S_GET_PED_DMG_SET.rva) };
+        let rem_decal: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(b + S_REMOVE_PED_DECAL.rva) };
+        if let Ok(dmg) = crate::guard::guarded(|| get_dmg(ptr)) {
+            if dmg >= 0x1_0000 {
+                let n = crate::mem::u32(dmg + 0x1414).unwrap_or(0).min(256);
+                decals_before = n;
+                for i in (0..n as usize).rev() {
+                    if let Some(id) = crate::mem::u16(dmg + 0x1418 + i * 2) {
+                        if crate::guard::guarded(|| rem_decal(dmg, u32::from(id))).is_err() {
+                            break;
+                        }
+                    }
+                }
+                decals_after = crate::mem::u32(dmg + 0x1414).unwrap_or(0);
+            }
+        }
+    }
+    let dirt_after = invoke(nat::GET_PED_DIRT_LEVEL, &args).map_or(-1.0, |r| f32::from_bits(r[0] as u32));
+    let dirty_after = invoke(nat::IS_DIRTY, &args).is_some_and(|r| (r[0] as u32) != 0);
+    let muddy_after = invoke(nat::IS_MUDDY_PED, &args).is_some_and(|r| (r[0] as u32) != 0);
+    crate::log(&format!(
+        "clean_ped: {who} handle={:#x}:{:#x} ptr={:#x} pc_hash={:#x} dirt={dirt_before:.2}->{dirt_after:.2} decals={decals_before}->{decals_after} dirty={dirty_after} muddy={muddy_after}",
+        h.0, h.1, ptr, pc_hash_called
+    ));
 }
 
 /// On the game's script thread, through VISE, every script tick.
@@ -1236,20 +1330,32 @@ pub fn tick() {
         return;
     }
     if CLEAN_REQUESTED.swap(false, AcqRel) {
+        // Zero live wet/sweat slider values so `skin_tone::wet_tick()` does not re-wet the ped 500 ms later.
+        {
+            let mut sk = cac_body_pure::skin::lock();
+            let mut changed = false;
+            changed |= sk.values.set(cac_body_pure::skin::I_WET, 0.0);
+            changed |= sk.values.set(cac_body_pure::skin::I_SWEAT, 0.0);
+            if changed {
+                sk.rev += 1;
+            }
+        }
+        let resolve_ptr = |h: H, cached: usize| -> usize {
+            if cached != 0 || b == 0 {
+                return cached;
+            }
+            let m = invoke(nat::GET_ENTITY_MODEL, &handle_args(h)).map_or(0, |r| r[0]);
+            if m != 0 { ped_ptr(b, h, m) } else { 0 }
+        };
         let me = player();
         if let Some(h) = me {
-            let me_ptr = if b != 0 {
-                let m = invoke(nat::GET_ENTITY_MODEL, &handle_args(h)).map_or(0, |r| r[0]);
-                if m != 0 { ped_ptr(b, h, m) } else { 0 }
-            } else {
-                0
-            };
-            clean_ped(h, me_ptr);
+            clean_ped(h, resolve_ptr(h, 0), "player");
         }
-        if let Ok(c) = STATE.try_lock() {
-            for (h, ptr) in [(c.h, c.ptr), (c.parlor.h, c.parlor.ptr)] {
+        let copies = STATE.lock().ok().map(|c| [(c.h, c.ptr, "copy"), (c.parlor.h, c.parlor.ptr, "parlor")]);
+        if let Some(list) = copies {
+            for (h, ptr, who) in list {
                 if Some(h) != me && exists(h) {
-                    clean_ped(h, ptr);
+                    clean_ped(h, resolve_ptr(h, ptr), who);
                 }
             }
         }
@@ -1380,10 +1486,13 @@ pub fn tick() {
                     // 2.9, stood at 3.9; owner 12-10: indoors the copy stood in the ceiling): asked a metre lower
                     let z = f32::from_bits(pos[1] as u32) - 1.0;
                     let zw = (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits());
-                    match spawn_begin(model, [pos[0], zw], heading) {
+                    SPAWNING_COPY.store(true, Release);
+                    let res = spawn_begin(model, [pos[0], zw], heading);
+                    SPAWNING_COPY.store(false, Release);
+                    match res {
                         Ok(None) => {} // no script with a ped task on this thread yet: wait for one
                         Ok(Some(sp)) => {
-                            *c = Copy { st: St::Spawning, since: now, sp, owner: sp.owner, h: (0, 0), player: me, model, kind, source, base_src, base_ped, ..NO_COPY };
+                            *c = Copy { st: St::Spawning, since: now, sp, owner: sp.owner, h: (0, 0), player: me, model, kind, source, base_src, base_ped, parked_gen: PARKED_GEN.load(Relaxed), ..NO_COPY };
                             note_with("asked", || format!("model={model:#x} program={:#x} tls_slot={} target={}", sp.owner, sp.slot, kind.tag()));
                         }
                         Err(e) => {
@@ -1527,6 +1636,9 @@ pub fn tick() {
                         return;
                     }
                     if c.kind.is_npc() {
+                        if c.kind == Kind::Nearest {
+                            release_nearest(c.h);
+                        }
                         let k = c.kind;
                         npc_note("abandoned", "its script stopped before setup; left in the world");
                         npc_done(&mut c);
@@ -1570,6 +1682,7 @@ pub fn tick() {
                         *c = NO_COPY;
                     }
                     Kind::Nearest => {
+                        release_nearest(c.h);
                         npc_note("setup_dropped", "menu closed or target changed before setup");
                         npc_done(&mut c);
                     }
@@ -1619,6 +1732,9 @@ pub fn tick() {
             note_with("standing", || format!("ped={p:#x} target={}", c.kind.tag()));
             if p == 0 {
                 // without its CPed* nothing can dress it: take it away again (a person is let go or deleted as usual)
+                if c.kind == Kind::Nearest {
+                    release_nearest(c.h);
+                }
                 if c.kind.is_npc() {
                     crate::target::tell("This person cannot be dressed (not found in the game's memory).", false);
                     crate::target::ask(Kind::Me);
@@ -1630,8 +1746,17 @@ pub fn tick() {
             c.ptr = p;
             publish_target(&c);
             COPY_PED.store(p, Release);
-            // shown once dressed (coll_dress), not in the model's default clothes; a person of the world is seen already
-            c.shown = c.kind == Kind::Nearest;
+            // Kind::Stand already wears the browsed model's own outfit once render_gate passes: show immediately so
+            // browsing Models does not flash an empty stage for up to SHOW_BY_MS (3 s).
+            if let Kind::Stand(key) = c.kind {
+                crate::pswap::wears::dress_clothed_stand_if_bare(p, key);
+                ent_bool(nat::SET_ENTITY_VISIBLE, c.h, true);
+                if c.kind.hides_player() {
+                    set_hidden(&mut c, true);
+                    PLAYER_HELD.store(false, Relaxed);
+                }
+            }
+            c.shown = matches!(c.kind, Kind::Nearest | Kind::Stand(_));
             c.since = now;
             c.st = St::On;
             if let Kind::Stand(_) = c.kind {
@@ -1776,6 +1901,9 @@ pub fn tick() {
             } else {
                 let last = LAST_OWNER_MS.load(Relaxed);
                 if last != 0 && now.saturating_sub(last) > 3_000 {
+                    if c.kind == Kind::Nearest {
+                        release_nearest(c.h);
+                    }
                     clear_target();
                     crate::coll_dress::drop_all();
                     crate::anim_play::release(None);
@@ -1813,6 +1941,9 @@ pub fn tick() {
             }
             if !in_owner {
                 if now.saturating_sub(c.since) > 8_000 {
+                    if c.kind == Kind::Nearest {
+                        release_nearest(c.h);
+                    }
                     clear_target();
                     crate::coll_dress::drop_all();
                     crate::anim_play::release(None);
@@ -1829,8 +1960,9 @@ pub fn tick() {
             }
             use crate::target_logic::Release as R;
             // a copy is parked only at 0.80 at least, read back (the next open dresses it before the size guard watches
-            // it); one that cannot be put back is deleted instead, decided once (a delete under way stays one)
+            // it), and never while a parlor copy is mid-spawn; one that cannot be put back is deleted instead
             let park = c.del_gate.0 == 0
+                && c.parlor.st != PSt::Spawning
                 && matches!(crate::target_logic::release_of(c.kind, c.kept), R::DeleteCopy)
                 && crate::target_logic::park_on_close(c.kind, KEEP_ALIVE.load(Relaxed), UNLOADING.load(Relaxed))
                 && exists(c.h)
@@ -1860,19 +1992,40 @@ pub fn tick() {
                     ent_bool(nat::SET_ENTITY_VISIBLE, c.h, false);
                     parlor_hide(&mut c); // the parlor copy is parked with it (unseen, frozen, no collision)
                     // owner 12-12: "Fighting invisible NPC when I come out of wear": an unseen ped beside the player is
-                    // still a melee target. Parked 200 m under where it stood (reuse puts it back by the player).
+                    // still a melee target. Parked 200 m under where it stood; delete instead if moving underground fails.
+                    let mut parked_ok = true;
                     for h in [c.h, c.parlor.h].into_iter().filter(|h| (h.0 | h.1) != 0 && exists(*h)) {
-                        if let Some(p) = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) {
+                        let moved = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]).is_some_and(|p| {
                             let z = f32::from_bits(p[1] as u32) - 200.0;
-                            let _ = invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, p[0], u64::from(z.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]);
+                            invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, p[0], u64::from(z.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]).is_some()
+                        });
+                        if !moved {
+                            parked_ok = false;
+                            break;
                         }
                     }
-                    note_with("parked", || format!("ped={:#x} model={:#x} target={} parlor={:#x}", c.ptr, c.model, c.kind.tag(), c.parlor.ptr));
-                    PARKED_COPY_PED.store(c.ptr, Release);
-                    PARKED_PARLOR_PED.store(c.parlor.ptr, Release);
-                    c.park = true;
-                    c.st = St::Showing;
-                    c.since = now;
+                    if parked_ok {
+                        note_with("parked", || format!("ped={:#x} model={:#x} target={} parlor={:#x}", c.ptr, c.model, c.kind.tag(), c.parlor.ptr));
+                        PARKED_COPY_PED.store(c.ptr, Release);
+                        PARKED_PARLOR_PED.store(c.parlor.ptr, Release);
+                        c.park = true;
+                        c.st = St::Showing;
+                        c.since = now;
+                    } else {
+                        parlor_delete(&mut c);
+                        if exists(c.h) {
+                            #[repr(align(16))]
+                            struct A([u64; 2]);
+                            let mut a = A([c.h.0, c.h.1]);
+                            let _ = invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]);
+                        }
+                        note("deleted", "park_move_failed");
+                        crate::size_guard::forget(c.ptr);
+                        c.h = (0, 0);
+                        c.ptr = 0;
+                        c.st = St::Showing;
+                        c.since = now;
+                    }
                 }
                 R::DeleteCopy => {
                     parlor_delete(&mut c);
@@ -2345,6 +2498,9 @@ fn parked(c: &mut Copy, now: u64, base: usize, want: bool, in_owner: bool) {
     };
     if unloading || !KEEP_ALIVE.load(Relaxed) {
         return drop_it(c, if unloading { "dll_unload" } else { "keep_alive_off" });
+    }
+    if c.parked_gen != PARKED_GEN.load(Relaxed) {
+        return drop_it(c, "character_swap_changed");
     }
     if !want {
         if now < c.hide_at {

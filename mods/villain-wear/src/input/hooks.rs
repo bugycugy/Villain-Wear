@@ -110,12 +110,15 @@ pub fn block_title_if_open() {
     }
 }
 
+static PREV_BTN: AtomicU8 = AtomicU8::new(0);
+
 pub fn on_open() {
     crate::truekeys_compat::on_open();
     PENDING_OPEN_UNTIL.store(0, Relaxed);
     POST_CLOSE_PAD_UNTIL.store(0, Relaxed);
     POST_CLOSE_KEY_UNTIL.store(0, Relaxed);
     MOUSE_WHEEL.store(0, Release);
+    PREV_BTN.store(MOUSE_BUTTONS.load(Acquire), Release);
     if let Some(host) = crate::host() {
         let input = host.input();
         let _ = input.focus(true);
@@ -350,8 +353,6 @@ pub fn report_cursor(_pos: Option<(f32, f32)>, _canvas: (f32, f32), _target: Opt
 /// Always true: PengVIn itself lets every key go when its window loses the focus (the Windows hooks have to do it and
 /// return false while away).
 pub fn drain_into_pointer(sink: &InputSink, p: &mut cac_render::cursor::Pointer) -> bool {
-    static PREV_BTN: AtomicU8 = AtomicU8::new(0);
-
     let d = sink.drain();
     if let Some(host) = crate::host() {
         if let Some((px, py)) = host.input().pointer_pos() {

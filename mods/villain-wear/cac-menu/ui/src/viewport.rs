@@ -142,20 +142,74 @@ impl App {
         self.draw_stage_labels(g);
     }
 
-    /// Projected Sims 4 direct-sculpt handle dots over the 3D face (Face tab, Direct Sculpt ON).
+    /// Projected Sims 4 direct-sculpt reticle/badge (Zones mode) or vertex handle dots (Freeform mode) over the 3D face.
     fn draw_face_sculpt_dots(&self, g: &mut Gfx) {
         if self.face_sculpt_rect_px().is_none() {
             return;
         }
-        let dots = {
+        let (guide, dots) = {
             let s = cac_body_pure::face::lock();
-            if !s.sculpt_on || s.sculpt_dots.is_empty() {
+            if !s.sculpt_on {
                 return;
             }
-            s.sculpt_dots.clone()
+            (s.sculpt_guide, s.sculpt_dots.clone())
         };
         let inv_s = 1.0 / g.s.max(0.01);
         let (w, h) = (g.cv.w as f32 * inv_s, g.cv.h as f32 * inv_s);
+
+        if let Some(guide) = guide {
+            let (x, y) = (guide.sx * w, guide.sy * h);
+            let ring_col = if guide.dragging { CHAMPAGNE_HI } else { IVORY.faded(0.92) };
+            let r = if guide.dragging { 12.0 } else { 10.0 };
+            if guide.dragging {
+                g.circle(x, y, r, CHAMPAGNE.faded(0.32));
+            } else {
+                g.circle(x, y, r, Color::rgba(0x000000, 60));
+            }
+            g.ring(x, y, r, 2.2, ring_col);
+            // Directional Sims 4 drag arrows around the reticle.
+            let arm = r + 5.0;
+            let tip = arm + 8.0;
+            let head = 4.0;
+            if guide.dirs & 1 != 0 {
+                // Left arrow
+                g.line(x - arm, y, x - tip, y, 2.0, ring_col);
+                g.line(x - tip, y, x - tip + head, y - head, 2.0, ring_col);
+                g.line(x - tip, y, x - tip + head, y + head, 2.0, ring_col);
+                // Right arrow
+                g.line(x + arm, y, x + tip, y, 2.0, ring_col);
+                g.line(x + tip, y, x + tip - head, y - head, 2.0, ring_col);
+                g.line(x + tip, y, x + tip - head, y + head, 2.0, ring_col);
+            }
+            if guide.dirs & 2 != 0 {
+                // Up arrow
+                g.line(x, y - arm, x, y - tip, 2.0, ring_col);
+                g.line(x, y - tip, x - head, y - tip + head, 2.0, ring_col);
+                g.line(x, y - tip, x + head, y - tip + head, 2.0, ring_col);
+                // Down arrow
+                g.line(x, y + arm, x, y + tip, 2.0, ring_col);
+                g.line(x, y + tip, x - head, y + tip - head, 2.0, ring_col);
+                g.line(x, y + tip, x + head, y + tip - head, 2.0, ring_col);
+            }
+            // Floating zone badge above the reticle.
+            let sub = guide.readout_str();
+            let view_tag = if guide.profile { " (Profile)" } else { "" };
+            let label = if guide.dragging && !sub.is_empty() {
+                format!("{}{view_tag}  •  {sub}", guide.zone)
+            } else {
+                format!("{}{view_tag}  •  {}", guide.zone, guide.axes)
+            };
+            let badge_w = (label.len() as f32 * 8.2 + 28.0).clamp(160.0, 420.0);
+            let badge_h = 30.0;
+            let bx = (x - badge_w * 0.5).clamp(16.0, (w - badge_w - 16.0).max(16.0));
+            let by = (y - tip - badge_h - 10.0).max(16.0);
+            let badge = Rect::new(bx, by, badge_w, badge_h);
+            g.rrect(badge, 15.0, Color::rgba(0x11151B, 215));
+            g.stroke(badge, 15.0, 1.2, if guide.dragging { CHAMPAGNE } else { STEEL_HI });
+            g.text_in(&label, badge, T_BODY - 2.0, Weight::Semibold, if guide.dragging { CHAMPAGNE_HI } else { IVORY }, Align::Center);
+            return;
+        }
+
         for d in dots {
             let (x, y) = (d.sx * w, d.sy * h);
             match d.kind {

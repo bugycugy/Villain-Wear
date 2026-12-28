@@ -476,13 +476,15 @@ pub fn init_registered_addons(data_dir: &Path) {
 // ------------------------------------------------------------------------------------------------ Host C-ABI callbacks
 
 extern "C" fn host_log(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        crate::log(s);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            crate::log(s);
+        }
+    }));
 }
 
 extern "C" fn host_register_bc7(
@@ -492,34 +494,44 @@ extern "C" fn host_register_bc7(
     patch: Bc7PatchFn,
     user_data: usize,
 ) {
-    crate::platform::tex::register_custom_bc7(name_hash, v_min, v_max, patch, user_data);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::platform::tex::register_custom_bc7(name_hash, v_min, v_max, patch, user_data);
+    }));
 }
 
 extern "C" fn host_bump_bc7(name_hash: u64) -> bool {
-    crate::platform::tex::bump_custom_bc7(name_hash)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::platform::tex::bump_custom_bc7(name_hash)
+    }))
+    .unwrap_or(false)
 }
 
 extern "C" fn host_neutralize_material(mat_key: u32, shaders: *const u32, count: usize) {
-    if shaders.is_null() || count != 8 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(shaders, 8) };
-    let mut arr = [0u32; 8];
-    arr.copy_from_slice(slice);
-    crate::mat_override::register_neutralize_material(mat_key, arr);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if shaders.is_null() || count != 8 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(shaders, 8) };
+        let mut arr = [0u32; 8];
+        arr.copy_from_slice(slice);
+        crate::mat_override::register_neutralize_material(mat_key, arr);
+    }));
 }
 
 extern "C" fn host_cat_lookup(ctx: *mut c_void, item: u32, out_buf: *mut u8, out_cap: usize) -> usize {
-    if ctx.is_null() || out_buf.is_null() || out_cap == 0 {
-        return 0;
-    }
-    let f = unsafe { &mut *(ctx as *mut &mut dyn FnMut(u32) -> Option<String>) };
-    let Some(cat) = f(item) else {
-        return 0;
-    };
-    let n = cat.len().min(out_cap);
-    unsafe { std::ptr::copy_nonoverlapping(cat.as_ptr(), out_buf, n) };
-    n
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || out_buf.is_null() || out_cap == 0 {
+            return 0;
+        }
+        let f = unsafe { &mut *(ctx as *mut &mut dyn FnMut(u32) -> Option<String>) };
+        let Some(cat) = f(item) else {
+            return 0;
+        };
+        let n = cat.len().min(out_cap);
+        unsafe { std::ptr::copy_nonoverlapping(cat.as_ptr(), out_buf, n) };
+        n
+    }))
+    .unwrap_or(0)
 }
 
 fn call_preset_look(
@@ -557,6 +569,12 @@ fn call_preset_look(
 }
 
 extern "C" fn host_register_tab(desc_ptr: *const TabDesc) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host_register_tab_inner(desc_ptr);
+    }));
+}
+
+fn host_register_tab_inner(desc_ptr: *const TabDesc) {
     if desc_ptr.is_null() {
         return;
     }
@@ -668,6 +686,10 @@ extern "C" fn host_register_tab(desc_ptr: *const TabDesc) {
 }
 
 extern "C" fn host_register_panel(desc_ptr: *const PanelDesc) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host_register_panel_inner(desc_ptr))).unwrap_or(usize::MAX)
+}
+
+fn host_register_panel_inner(desc_ptr: *const PanelDesc) -> usize {
     if desc_ptr.is_null() {
         return usize::MAX;
     }

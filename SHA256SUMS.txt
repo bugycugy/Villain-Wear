@@ -1,2 +1,2 @@
-41ad75d8ceb0dfb617cc09a9bed8c89501c21be33e6905066d17c9f970fbf8da  Villain-Wear-v0.2.6-beta.1.zip
-03417fb6e8aeef59725f17a9cc5806c189b174358f9d4bb7b7e69526f9fef256  villain-wear.dll
+ac50986b3222fcb7b21f77c30c3201e9b36e8b4226333c76a954f1d491a761d9  Villain-Wear-v0.2.6-beta.2.zip
+62f3f11b83bd4dea21106bcf21af2515bf1043c065b13c6c1ce3bbc2af3540ef  villain-wear.dll

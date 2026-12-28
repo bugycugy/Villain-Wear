@@ -848,6 +848,11 @@ struct LeadState {
     baseline: Option<Appearance>,
     saved_host_baseline: Option<Vec<Piece>>,
     wore_this_session: bool,
+    unworn: bool,
+    full_reset: bool,
+    wearing: bool,
+    wearing_name: Option<(String, u64)>,
+    worn_mark: bool,
 }
 
 /// The height of the card's plate at four cards per row: the garment's picture area across the top of the card (design

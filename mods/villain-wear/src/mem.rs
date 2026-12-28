@@ -258,10 +258,24 @@ pub fn is_writable(address: usize, len: usize) -> bool {
     if address < 0x1_0000 || len == 0 {
         return false;
     }
-    let Some((_, hi, _, w)) = vma_of(address) else {
-        return false;
-    };
-    w && address.saturating_add(len) <= hi
+    if let Some((_, hi, _, w)) = vma_of(address) {
+        if w && address.saturating_add(len) <= hi {
+            return true;
+        }
+    }
+    if let Some(h) = crate::host() {
+        if h.memory().is_readable(address, len) {
+            trigger_async_refresh();
+            if let Some(fresh) = Vmas::read() {
+                let ok = fresh.of(address).is_some_and(|(_, hi, _, w)| w && address.saturating_add(len) <= hi);
+                if let Ok(mut g) = SNAPSHOT.lock() {
+                    *g = Some((Instant::now(), std::sync::Arc::new(fresh)));
+                }
+                return ok;
+            }
+        }
+    }
+    false
 }
 
 /// Writes `data` to `address` using a pre-read [`Vmas`] table (avoids re-reading `/proc/self/maps` per write).

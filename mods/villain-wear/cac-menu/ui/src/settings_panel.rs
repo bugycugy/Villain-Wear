@@ -216,7 +216,7 @@ impl SettingsPanel {
             }
         }
         r.extend((0..DEFS.len())
-            .filter(|i| !is_fur(*i) && !is_random(*i) && *i != ms::EXPERIMENTAL_SLIDERS && !ms::is_character_option(*i))
+            .filter(|i| !is_fur(*i) && !is_random(*i) && *i != ms::EXPERIMENTAL_SLIDERS && *i != ms::SHOW_GARMENT_STUDIO && !ms::is_character_option(*i))
             .filter(|i| *i != ms::NSFW || cac_core::addon::is_present())
             .map(Row::Opt));
         r.push(Row::Fur);
@@ -229,6 +229,9 @@ impl SettingsPanel {
         }
         // last on the page, below the sections
         r.push(Row::Opt(ms::EXPERIMENTAL_SLIDERS));
+        if cac_core::garment_studio::enabled() {
+            r.push(Row::Opt(ms::SHOW_GARMENT_STUDIO));
+        }
         r
     }
 
@@ -444,6 +447,15 @@ impl SettingsPanel {
             }
         }
         g.unclip();
+        let vis = view.bottom() - top;
+        let total = self.content_h();
+        if total > vis + 0.5 && vis > 20.0 {
+            let track = Rect::new(view.right() - 12.0, top + 6.0, 4.0, (vis - 12.0).max(16.0));
+            g.rrect(track, 2.0, STEEL.faded(0.5));
+            let th = (vis / total * track.h).max(36.0).min(track.h);
+            let ty = track.y + (self.scroll / (total - vis)).clamp(0.0, 1.0) * (track.h - th);
+            g.rrect(Rect::new(track.x, ty, 4.0, th), 2.0, MIST_DIM);
+        }
         g.unclip();
     }
 }

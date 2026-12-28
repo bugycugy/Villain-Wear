@@ -579,12 +579,29 @@ impl App {
         }
         self.target_asked = Choice::Me;
         self.body_sliders.clear_drag();
+        self.skin_sliders.clear_drag();
+        self.skin_sliders.stop_typing();
         self.face_sliders.clear_drag();
         self.eye_sliders.release_preview();
         self.hair_colour.clear_drag();
         self.addon_panel.clear_drag();
         self.fur_colour.close();
+        self.grillz_color.close();
+        self.garment_dye_open = false;
+        self.garment_dye.clear_drag();
+        self.sb_drag = None;
+        self.drag_from = None;
+        self.prev_down = false;
+        self.cam_press = None;
+        self.section_out = Default::default();
+        self.rename = None;
+        self.ward_open = false;
+        self.ward_confirm = None;
+        self.confirm_delete = None;
+        self.full_reset = false;
+        self.hover_dwell = None;
         cac_body_pure::haircol::ui_drop_trial();
+        cac_body_pure::garment_rgb::lock().trials = Some(false);
         // the preview copy stops animating (the DLL also stops it when the copy goes)
         crate::anims_panel::apply(crate::anims_panel::Act::Stop);
     }

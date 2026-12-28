@@ -12,8 +12,10 @@
 //! and A presses. Mouse: press and drag on the ring, square or slider; click any game hair swatch, family filter
 //! chip, or recent dot; mouse wheel rotates hue over the wheel or scrolls the swatch deck.
 
+use std::sync::OnceLock;
+
 use cac_body_pure::haircol as hc;
-use cac_core::fur_palette::PaletteTable;
+use cac_core::fur_palette::{PaletteTable, Swatch};
 
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
@@ -21,6 +23,50 @@ use crate::gfx::{Align, Gfx};
 use crate::spectrum_wheel::{self as sw, ReadoutGeo, Recents, SwatchDeck, WheelGeo};
 use crate::text::Weight;
 use crate::theme::*;
+
+/// Virtual palette hash for built-in GTA VI salon hair presets (`hc::SALON_SWATCHES`).
+pub const SALON_PALETTE_HASH: u32 = 0x5A10_4A12;
+
+fn salon_swatches() -> &'static [Swatch] {
+    static ALL: OnceLock<Vec<Swatch>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        hc::SALON_SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                // Show tip/highlight hue on the chip for ombré/highlight presets so black-root ombrés are recognizable.
+                let chip_rgb = s.tip.or(s.hl).map_or(s.rgb, |accent| {
+                    [
+                        ((u16::from(s.rgb[0]) * 2 + u16::from(accent[0]) * 3) / 5) as u8,
+                        ((u16::from(s.rgb[1]) * 2 + u16::from(accent[1]) * 3) / 5) as u8,
+                        ((u16::from(s.rgb[2]) * 2 + u16::from(accent[2]) * 3) / 5) as u8,
+                    ]
+                });
+                Swatch {
+                    row: i as u8,
+                    mid: chip_rgb,
+                    dark: s.rgb,
+                    light: s.tip.or(s.hl).unwrap_or(s.rgb),
+                    family: s.family.to_string(),
+                    label: s.name.to_string(),
+                    palette: SALON_PALETTE_HASH,
+                    items: Vec::new(),
+                }
+            })
+            .collect()
+    })
+}
+
+fn salon_deck_groups() -> Vec<(String, Vec<&'static Swatch>)> {
+    let all = salon_swatches();
+    hc::SALON_FAMILIES
+        .iter()
+        .filter_map(|&fam| {
+            let items: Vec<&'static Swatch> = all.iter().filter(|s| s.family == fam).collect();
+            (!items.is_empty()).then(|| (fam.to_string(), items))
+        })
+        .collect()
+}
 
 /// The chip's name in the Hair tab's category row.
 pub const CHIP: &str = "Any colour";
@@ -253,6 +299,22 @@ impl HairColourPanel {
         ok
     }
 
+    /// Applies a salon hair preset: in Base/Root mode replaces the full recipe (clearing stale tips/highlights/lowlights
+    /// on solid colours, or setting authentic ombré/highlight zones); in Tips/High/Low mode colours only that zone.
+    fn apply_salon_preset(&mut self, idx: usize) -> bool {
+        let Some(preset) = hc::SALON_SWATCHES.get(idx) else { return false };
+        if self.zone == Zone::Root {
+            let col = preset.to_haircol();
+            let ok = hc::ui_try(self.target, col);
+            if ok {
+                self.recents.push(preset.rgb);
+            }
+            ok
+        } else {
+            self.apply_rgb(preset.tip.or(preset.hl).unwrap_or(preset.rgb))
+        }
+    }
+
     /// The pad's selector is on the wheel (sticks may drive it, `App::wheel_sticks_on`).
     pub fn wheel_focused(&self) -> bool {
         self.focus.is_none()
@@ -422,7 +484,7 @@ impl HairColourPanel {
             }
             (Some(_), Key::Up) => {
                 self.focus = match self.focus {
-                    Some(Btn::Target(_)) => self.focus,
+                    Some(Btn::Target(_) | Btn::Advanced) => self.focus,
                     Some(Btn::Zone(_) | Btn::ZoneToggle) => Some(Btn::Target(self.target)),
                     Some(Btn::Streak) => None,
                     _ => Some(Btn::Streak),
@@ -431,7 +493,7 @@ impl HairColourPanel {
             }
             (Some(_), Key::Down) => {
                 self.focus = match self.focus {
-                    Some(Btn::Target(_)) => Some(Btn::Zone(self.zone)),
+                    Some(Btn::Target(_) | Btn::Advanced) => Some(Btn::Zone(self.zone)),
                     Some(Btn::Zone(_) | Btn::ZoneToggle) => None,
                     Some(Btn::Streak) => Some(Btn::Keep),
                     _ => self.focus,
@@ -461,7 +523,7 @@ impl HairColourPanel {
     }
 
     /// Mouse, in design units. True: the pointer was used (the grid underneath does nothing).
-    pub fn update(&mut self, view: Rect, palettes: &PaletteTable, mouse: Option<(f32, f32)>, down: bool, click: bool, wheel: f32) -> bool {
+    pub fn update(&mut self, view: Rect, _palettes: &PaletteTable, mouse: Option<(f32, f32)>, down: bool, click: bool, wheel: f32) -> bool {
         if !enabled() {
             self.drag = None;
             return false;
@@ -496,16 +558,16 @@ impl HairColourPanel {
         let ro_geo = ReadoutGeo::layout(l.readout, self.recents.items().len());
         self.hover_recent = ro_geo.hit_recent(x, y);
 
-        // Right-pane game swatch deck: the title's hair colours only (`ped_tint_hair`, owner 12-17)
+        // Right-pane salon hair swatch deck (real GTA VI salon colours grouped by family)
         if self.drag.is_none() {
-            let groups = palettes.hair_deck();
+            let groups = salon_deck_groups();
             if !groups.is_empty() {
                 let (deck_used, pick) = self.deck.update(l.deck_area, &groups, Some((x, y)), click, wheel);
                 if let Some(pick) = pick {
-                    self.apply_rgb(pick.mid);
+                    self.apply_salon_preset(pick.row as usize);
                     return true;
                 }
-                if deck_used && (click || wheel != 0.0) {
+                if deck_used {
                     return true;
                 }
             }
@@ -682,29 +744,33 @@ impl HairColourPanel {
         self.pill(g, l.game, "Game colour", !c.on, live, Btn::Game, pad);
         self.pill(g, l.keep, if trial { "Keep" } else { "Kept" }, trial, live && trial, Btn::Keep, pad);
 
-        // Right column: game swatches, the title's hair colours (`ped_tint_hair`) by shade
-        let groups = palettes.hair_deck();
-        if !groups.is_empty() {
-            let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
-            let head = format!("GAME SWATCHES ({total})");
-            g.text_in(&head, l.deck_head, T_CAPTION - 2.0, Weight::Semibold, MIST_DIM, Align::Left);
-            // highlight the nearest hair row, resolved to its kept deck swatch when deduped
-            let nearest = c
-                .on
-                .then(|| {
-                    palettes
-                        .hair_palette()
-                        .and_then(|hp| palettes.nearest(hp, cur_rgb))
-                        .and_then(|s| palettes.deck_swatch_in(&groups, s.palette, s.row))
-                        .map(|s| (s.palette, s.row))
+        // Right column: authentic GTA VI salon hair swatches grouped by family
+        let _ = palettes;
+        let groups = salon_deck_groups();
+        let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
+        let head = format!("SALON SWATCHES ({total})");
+        g.text_in(&head, l.deck_head, T_CAPTION - 2.0, Weight::Semibold, MIST_DIM, Align::Left);
+        let active_salon = c.on.then(|| {
+            // Exact salon recipe match first, else nearest solid colour in OKLab.
+            hc::SALON_SWATCHES
+                .iter()
+                .position(|s| s.to_haircol() == c)
+                .or_else(|| {
+                    (!c.tip && !c.hl && !c.lo).then(|| {
+                        hc::SALON_SWATCHES
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.tip.is_none() && s.hl.is_none())
+                            .min_by(|(_, a), (_, b)| {
+                                cac_core::fur_palette::oklab_dist2(a.rgb, cur_rgb)
+                                    .total_cmp(&cac_core::fur_palette::oklab_dist2(b.rgb, cur_rgb))
+                            })
+                            .map(|(i, _)| i)
+                    })?
                 })
-                .flatten();
-            self.deck.draw(g, l.deck_area, &groups, nearest, None, live, view);
-        } else {
-            g.text_in("GAME HAIR SWATCHES", l.deck_head, T_CAPTION - 2.0, Weight::Semibold, MIST_DIM, Align::Left);
-            g.rrect(l.deck_area, 8.0, STEEL.faded(0.28));
-            g.text_in("Load villain-wear-fur-palette.tsv for game swatches.", l.deck_area, T_CAPTION - 1.0, Weight::Regular, MIST_DIM, Align::Center);
-        }
+                .map(|i| (SALON_PALETTE_HASH, i as u8))
+        }).flatten();
+        self.deck.draw(g, l.deck_area, &groups, active_salon, None, live, view);
     }
 
     // ---- Layout query helpers for tests
@@ -717,19 +783,18 @@ impl HairColourPanel {
         self.deck.filter.as_deref()
     }
 
-    /// Screen rect of `ped_tint_hair` row `row` in the deck.
-    pub fn swatch_rect(&self, view: Rect, palettes: &PaletteTable, row: u8) -> Option<Rect> {
-        let hp = palettes.hair_palette()?.hash;
-        self.deck.swatch_rect(lay(view).deck_area, &palettes.hair_deck(), hp, row)
+    /// Screen rect of salon preset index `idx` in the deck.
+    pub fn swatch_rect(&self, view: Rect, _palettes: &PaletteTable, idx: u8) -> Option<Rect> {
+        self.deck.swatch_rect(lay(view).deck_area, &salon_deck_groups(), SALON_PALETTE_HASH, idx)
     }
 
-    /// The deck's section labels in order (garment palette titles, then hair families).
-    pub fn deck_sections(&self, palettes: &PaletteTable) -> Vec<String> {
-        palettes.hair_deck().into_iter().map(|(l, _)| l).collect()
+    /// The deck's section labels in order (salon families).
+    pub fn deck_sections(&self, _palettes: &PaletteTable) -> Vec<String> {
+        salon_deck_groups().into_iter().map(|(l, _)| l).collect()
     }
 
-    pub fn filter_chip_rect(&self, view: Rect, palettes: &PaletteTable, family: Option<&str>) -> Option<Rect> {
-        let groups = palettes.hair_deck();
+    pub fn filter_chip_rect(&self, view: Rect, _palettes: &PaletteTable, family: Option<&str>) -> Option<Rect> {
+        let groups = salon_deck_groups();
         self.deck.filter_chip_rect(lay(view).deck_area, &groups, family)
     }
 
@@ -743,21 +808,11 @@ impl HairColourPanel {
 mod tests {
     use super::*;
 
-    const HAIR_PAL: &str = "\
-ped_tint_hair\t1e64f584\t00\tf9f9f9\t9fa0a0\tffffff\twhite\tWhite\t\n\
-ped_tint_hair\t1e64f584\t08\t4b3222\t20140d\t7c5842\tbrown\tBrown\t\n\
-ped_tint_hair\t1e64f584\t10\td63838\t501010\te87070\tred\tRed\t\n\
-ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
-
-    /// Owner 12-12: one deck section, no palette or family categories; a garment swatch still sets the hair colour
-    /// from its own RGB.
     #[test]
-    fn deck_is_one_section() {
-        let text = format!("ped_tint_garment_vibrant\t1a5e6fbf\t39\td66013\t553c3c\te2bdbd\tcopper\tOrange\t\n{HAIR_PAL}");
-        let (palettes, bad) = PaletteTable::parse(&text);
-        assert!(bad.is_empty());
+    fn deck_shows_salon_families_without_palette_file() {
+        let palettes = PaletteTable::default();
         let panel = HairColourPanel::new();
-        assert_eq!(panel.deck_sections(&palettes), [cac_core::fur_palette::DECK_LABEL]);
+        assert_eq!(panel.deck_sections(&palettes), hc::SALON_FAMILIES);
     }
 
     #[test]
@@ -786,45 +841,74 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
     }
 
     #[test]
-    fn hair_swatch_click_applies_hsv() {
+    fn hair_swatch_click_applies_salon_recipe_and_clears_stale_tips() {
         let _g = crate::GLOBAL_BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (palettes, bad) = PaletteTable::parse(HAIR_PAL);
-        assert!(bad.is_empty());
-        // Enable haircol state for Jason
+        let palettes = PaletteTable::default();
         {
             let mut g = hc::lock();
             g.enabled = true;
             g.ready = true;
             g.edit_lead = Some(hc::JASON);
+            // Seed stale cyan tips + highlights from a prior look.
+            g.leads[hc::JASON].kept[0] = hc::HairCol {
+                on: true,
+                h: 258,
+                s: 80,
+                v: 80,
+                tip: true,
+                th: 182,
+                ts: 93,
+                tv: 77,
+                hl: true,
+                streak: 100,
+                ..Default::default()
+            };
+            g.trial = None;
         }
         let view = Rect::new(0.0, 0.0, 760.0, 960.0);
         let mut panel = HairColourPanel::new();
 
-        // Click Red swatch (0x10 = #d63838)
-        let red_sw = panel.swatch_rect(view, &palettes, 0x10).expect("red swatch visible");
-        assert!(panel.update(view, &palettes, Some((red_sw.x + 8.0, red_sw.y + 8.0)), true, true, 0.0));
-        let (eh, es, ev) = hc::hsv(0xd6, 0x38, 0x38);
+        // Click "Bleach Blonde" (solid salon swatch): must clear stale tips/hl and apply exact HSV.
+        let blonde_idx = hc::SALON_SWATCHES.iter().position(|s| s.name == "Bleach Blonde").unwrap();
+        let blonde_rgb = hc::SALON_SWATCHES[blonde_idx].rgb;
+        let blonde_sw = panel.swatch_rect(view, &palettes, blonde_idx as u8).expect("blonde swatch visible");
+        assert!(panel.update(view, &palettes, Some((blonde_sw.x + 8.0, blonde_sw.y + 8.0)), true, true, 0.0));
+        let (eh, es, ev) = hc::hsv(blonde_rgb[0], blonde_rgb[1], blonde_rgb[2]);
         let cur = hc::lock().shown().unwrap()[0];
-        assert!(cur.on);
-        assert_eq!((cur.h, cur.s, cur.v), (eh, es, ev), "hair Base HSV matches clicked ped_tint_hair swatch");
-        assert_eq!(panel.recents(), &[[0xd6, 0x38, 0x38]]);
+        assert!(cur.on && !cur.tip && !cur.hl && !cur.lo, "solid salon swatch clears stale tips/hl/lo");
+        assert_eq!((cur.h, cur.s, cur.v), (eh, es, ev));
+        assert_eq!(panel.recents(), &[blonde_rgb]);
 
-        // switch to Tips, click Brown swatch (0x08 = #4b3222)
+        // Filter to "Ombré & Highlights" and click "Black-Blonde Ombré": must set root + tips!
+        let ombre_chip = panel.filter_chip_rect(view, &palettes, Some("Ombré & Highlights")).expect("ombre chip");
+        panel.update(view, &palettes, Some((ombre_chip.x + 6.0, ombre_chip.y + 6.0)), true, true, 0.0);
+        let ombre_idx = hc::SALON_SWATCHES.iter().position(|s| s.name == "Black-Blonde Ombré").unwrap();
+        let ombre_sw = panel.swatch_rect(view, &palettes, ombre_idx as u8).expect("ombre swatch visible");
+        panel.update(view, &palettes, Some((ombre_sw.x + 8.0, ombre_sw.y + 8.0)), true, true, 0.0);
+        let cur = hc::lock().shown().unwrap()[0];
+        assert!(cur.on && cur.tip && cur.v < 20 && cur.tv > 75, "ombre swatch applies root + tip colours");
+
+        // Switch to Tips zone, click All filter, then click "Dark Brown" -> sets Tips colour without wiping Root.
+        let all_chip = panel.filter_chip_rect(view, &palettes, None).expect("all chip");
+        panel.update(view, &palettes, Some((all_chip.x + 6.0, all_chip.y + 6.0)), true, true, 0.0);
         let tips_btn = lay(view).edit[1];
         panel.update(view, &palettes, Some((tips_btn.x + 10.0, tips_btn.y + 10.0)), true, true, 0.0);
-        let brown_sw = panel.swatch_rect(view, &palettes, 0x08).expect("brown swatch visible");
+        let brown_idx = hc::SALON_SWATCHES.iter().position(|s| s.name == "Dark Brown").unwrap();
+        let brown_rgb = hc::SALON_SWATCHES[brown_idx].rgb;
+        let brown_sw = panel.swatch_rect(view, &palettes, brown_idx as u8).expect("brown swatch visible");
         panel.update(view, &palettes, Some((brown_sw.x + 8.0, brown_sw.y + 8.0)), true, true, 0.0);
-        let (th, ts, tv) = hc::hsv(0x4b, 0x32, 0x22);
+        let (th, ts, tv) = hc::hsv(brown_rgb[0], brown_rgb[1], brown_rgb[2]);
         let cur = hc::lock().shown().unwrap()[0];
-        assert!(cur.tip);
-        assert_eq!((cur.th, cur.ts, cur.tv), (th, ts, tv), "hair Tips HSV matches clicked brown swatch");
-        assert_eq!(panel.recents(), &[[0x4b, 0x32, 0x22], [0xd6, 0x38, 0x38]]);
+        assert!(cur.tip && cur.v < 20, "Tips pick preserves root");
+        assert_eq!((cur.th, cur.ts, cur.tv), (th, ts, tv));
 
-        // Click second Recent dot (#d63838) -> restores red on Tips
-        let rec1 = panel.recent_rect(view, 1).expect("second recent dot");
-        panel.update(view, &palettes, Some((rec1.x + 5.0, rec1.y + 5.0)), true, true, 0.0);
+        // Click Recent dot for Bleach Blonde -> applies Bleach Blonde to Tips.
+        let rec_idx = panel.recents().iter().position(|&r| r == blonde_rgb).unwrap();
+        let rec_r = panel.recent_rect(view, rec_idx).expect("recent dot");
+        panel.update(view, &palettes, Some((rec_r.x + 5.0, rec_r.y + 5.0)), true, true, 0.0);
         let cur = hc::lock().shown().unwrap()[0];
         assert_eq!((cur.th, cur.ts, cur.tv), (eh, es, ev));
+
         {
             let mut g = hc::lock();
             g.enabled = false;

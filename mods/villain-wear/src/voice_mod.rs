@@ -40,6 +40,9 @@ fn find_voice_dir(mod_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<Pat
         }
     }
     if let Some(d) = data_dir {
+        if !roots.iter().any(|r| r == d) {
+            roots.push(d.to_path_buf());
+        }
         if let Some(p) = d.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             if !roots.iter().any(|r| r == p) {
                 roots.push(p.to_path_buf());

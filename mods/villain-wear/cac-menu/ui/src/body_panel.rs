@@ -22,17 +22,17 @@ use crate::gfx::{Align, Gfx};
 use crate::text::Weight;
 use crate::theme::*;
 
-const SWATCH_H: f32 = 140.0;
+const SWATCH_H: f32 = 118.0;
 const PRESET_COLS: usize = 4;
-const PRESET_LINE: f32 = 50.0;
-const ROW_H: f32 = 64.0;
-/// A section heading (Overall, Upper body, Lower body, Bounce): space above, the rule below.
-const SECT_H: f32 = 70.0;
+const PRESET_LINE: f32 = 40.0;
+const ROW_H: f32 = 44.0;
+/// A section heading (Overall, Upper body, Lower body, Bounce): compact spacing with rule below.
+const SECT_H: f32 = 44.0;
 /// A group heading inside a section (Chest, Legs ...).
-const GROUP_H: f32 = 44.0;
-const LABEL_W: f32 = 270.0;
-const VALUE_W: f32 = 130.0;
-const TOP_H: f32 = 76.0;
+const GROUP_H: f32 = 30.0;
+const LABEL_W: f32 = 250.0;
+const VALUE_W: f32 = 120.0;
+const TOP_H: f32 = 54.0;
 /// Fraction of the track either side of the own-value mark in which a drag snaps to "own".
 const SNAP: f32 = 0.025;
 /// A Left / Right step, as a fraction of the track (smaller than `SNAP`'s span would hide: keys land on own exactly).
@@ -284,16 +284,16 @@ fn walk_live() -> bool {
 
 /// The preset buttons of their line, `PRESET_BTNS` in order.
 fn preset_btn_rects(row: Rect) -> [Rect; 3] {
-    let gap = 14.0;
+    let gap = 12.0;
     let w = ((row.w - 2.0 * gap) / 3.0).min(300.0);
-    [0.0, 1.0, 2.0].map(|i| Rect::new(row.x + i * (w + gap), row.y + 8.0, w, ROW_H - 16.0))
+    [0.0, 1.0, 2.0].map(|i| Rect::new(row.x + i * (w + gap), row.y + 4.0, w, ROW_H - 8.0))
 }
 
 /// The preset chips of the presets row, `PRESET_COLS` to a line.
 fn preset_rects(row: Rect, n: usize) -> Vec<Rect> {
-    let gap = 14.0;
+    let gap = 12.0;
     let w = (row.w - gap * (PRESET_COLS as f32 - 1.0)) / PRESET_COLS as f32;
-    (0..n).map(|i| Rect::new(row.x + (i % PRESET_COLS) as f32 * (w + gap), row.y + 6.0 + (i / PRESET_COLS) as f32 * PRESET_LINE, w, 38.0)).collect()
+    (0..n).map(|i| Rect::new(row.x + (i % PRESET_COLS) as f32 * (w + gap), row.y + 4.0 + (i / PRESET_COLS) as f32 * PRESET_LINE, w, 32.0)).collect()
 }
 
 fn row_live(r: Row) -> bool {
@@ -453,20 +453,20 @@ impl BodyPanel {
     }
 
     fn reset_button(view: Rect) -> Rect {
-        Rect::new(view.right() - PAD - 16.0 - 190.0, view.y + 14.0, 190.0, 44.0)
+        Rect::new(view.right() - PAD - 16.0 - 170.0, view.y + 9.0, 170.0, 36.0)
     }
 
     /// The swatch chips of the swatch row, five to a line.
     fn swatch_rects(row: Rect) -> Vec<Rect> {
-        let (cols, gap) = (5usize, 14.0);
+        let (cols, gap) = (5usize, 12.0);
         let w = ((row.w - gap * (cols as f32 - 1.0)) / cols as f32).min(150.0);
         (0..sk::PRESETS.len())
-            .map(|i| Rect::new(row.x + (i % cols) as f32 * (w + gap), row.y + 6.0 + (i / cols) as f32 * 58.0, w, 30.0))
+            .map(|i| Rect::new(row.x + (i % cols) as f32 * (w + gap), row.y + 4.0 + (i / cols) as f32 * 52.0, w, 26.0))
             .collect()
     }
 
     fn track_rect(r: Rect) -> Rect {
-        Rect::new(r.x + LABEL_W, r.y + 29.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
+        Rect::new(r.x + LABEL_W, r.y + 19.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
     }
 
     /// Pad / keyboard. True when the key was used. `view` = the widget's rectangle (for scrolling the focus into view).
@@ -559,17 +559,23 @@ impl BodyPanel {
             g.unclip();
             return;
         }
-        let note = if !v.ready {
-            if v.reason.is_empty() { "Waiting for the character to stand. Sliders work once it does.".to_string() } else { v.reason.clone() }
+        let (ready, reason) = if self.part == Part::Skin {
+            let s = sk::lock();
+            (s.enabled && s.ready, String::new())
+        } else {
+            (v.ready, v.reason.clone())
+        };
+        let note = if !ready {
+            if reason.is_empty() { "Waiting for the character to stand. Sliders work once it does.".to_string() } else { reason }
         } else if self.part == Part::Body {
             "0 is the character's own body. Changes preview live; press Wear to save.".to_string()
         } else {
             "Changes preview live on the character in front of you; press Wear to save.".to_string()
         };
-        g.text(&note, view.x + PAD, view.y + 24.0, T_BODY - 2.0, Weight::Regular, if v.ready { MIST_DIM } else { WARNING });
+        g.text(&note, view.x + PAD, view.y + 16.0, T_BODY - 2.0, Weight::Regular, if ready { MIST_DIM } else { WARNING });
         let rb = Self::reset_button(view);
         g.rrect(rb, RADIUS, STEEL_HI);
-        g.text_in(if self.part == Part::Skin { "Reset" } else { "Reset all" }, rb, T_BODY, Weight::Semibold, if v.ready { IVORY } else { MIST_DIM }, Align::Center);
+        g.text_in(if self.part == Part::Skin { "Reset" } else { "Reset all" }, rb, T_BODY, Weight::Semibold, if ready { IVORY } else { MIST_DIM }, Align::Center);
         if focus == Some(None) {
             g.stroke(rb.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
@@ -582,14 +588,14 @@ impl BodyPanel {
             }
             match r {
                 Row::Section(sc) => {
-                    g.text(sc.label(), rect.x, rect.y + 30.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
+                    g.text(sc.label(), rect.x, rect.y + 14.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
                     if sc == Sect::Presets {
-                        g.text_in("Add a character's body in the Character tab, under Models", Rect::new(rect.x + 180.0, rect.y + 30.0, (rect.w - 180.0).max(1.0), 28.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
+                        g.text_in("Add a character's body in the Character tab, under Models", Rect::new(rect.x + 180.0, rect.y + 14.0, (rect.w - 180.0).max(1.0), 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
                     }
-                    g.line(rect.x, rect.bottom() - 6.0, rect.right(), rect.bottom() - 6.0, 1.0, STEEL);
+                    g.line(rect.x, rect.bottom() - 4.0, rect.right(), rect.bottom() - 4.0, 1.0, STEEL);
                 }
                 Row::Head(gr) => {
-                    g.text(group_label(gr), rect.x, rect.y + 26.0, T_BODY, Weight::Semibold, IVORY);
+                    g.text(group_label(gr), rect.x, rect.y + 8.0, T_BODY, Weight::Semibold, IVORY);
                 }
                 Row::Presets => {
                     let (names, sel): (Vec<String>, Option<usize>) = {
@@ -686,10 +692,10 @@ impl BodyPanel {
         let t = if hi > lo { ((pos - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
         let mark = v.own_mark(r);
         let held = v.let_go(r);
-        g.text(&label, rect.x, rect.y + 18.0, T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM });
+        g.text(&label, rect.x, rect.y + 11.0, T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM });
         g.rrect(tr, 3.0, STEEL.faded(0.7));
         // the own-value mark
-        g.rrect(Rect::new(tr.x + tr.w * mark - 1.0, tr.y - 7.0, 2.0, 20.0), 1.0, MIST_DIM);
+        g.rrect(Rect::new(tr.x + tr.w * mark - 1.0, tr.y - 6.0, 2.0, 18.0), 1.0, MIST_DIM);
         let changed = match r {
             Row::Size => v.ov.size.is_some(),
             Row::Bounce(i) => (pos - jg::JG_CTLS[i].def).abs() > 1e-6,
@@ -702,7 +708,7 @@ impl BodyPanel {
             g.rrect(Rect::new(a, tr.y, (b - a).max(2.0), tr.h), 3.0, CHAMPAGNE.faded(0.8));
         }
         let knob = if !live { STEEL_HI } else if self.drag == Some(r) { CHAMPAGNE_HI } else if changed { CHAMPAGNE } else { MIST };
-        g.circle(tr.x + tr.w * t, tr.y + 3.0, 11.0, knob);
+        g.circle(tr.x + tr.w * t, tr.y + 3.0, 9.0, knob);
         let text = match r {
             Row::Size => format!("{:.3}x", pos),
             Row::Bounce(_) => format!("{:.2}", pos),
@@ -710,12 +716,12 @@ impl BodyPanel {
             Row::Gait => wk::gait_label(pos.round().clamp(0.0, 3.0) as u8).to_string(),
             _ => format!("{:+.2}", pos),
         };
-        let vr = Rect::new(rect.right() - VALUE_W + 20.0, rect.y, VALUE_W - 20.0, ROW_H);
+        let vr = Rect::new(rect.right() - VALUE_W + 16.0, rect.y, VALUE_W - 16.0, ROW_H);
         g.text_in(&text, vr, T_BODY, Weight::Regular, if held { WARNING } else if changed { IVORY } else { MIST_DIM }, Align::Right);
         if held {
-            g.text("held by the game", rect.x + LABEL_W, rect.y + 46.0, T_CAPTION, Weight::Regular, WARNING);
+            g.text("held by the game", rect.x + LABEL_W, rect.y + 30.0, T_CAPTION, Weight::Regular, WARNING);
         } else if let (Row::Size, Some(why)) = (r, v.size_held) {
-            g.text(why, rect.x + LABEL_W, rect.y + 46.0, T_CAPTION, Weight::Regular, WARNING);
+            g.text(why, rect.x + LABEL_W, rect.y + 30.0, T_CAPTION, Weight::Regular, WARNING);
         }
     }
 

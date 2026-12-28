@@ -96,13 +96,15 @@ pub fn ui_set_slider(idx: usize, pos: f32) -> bool {
     let base: Vec<(u32, f32)> = g.base.clone();
     let Some(kind) = crate::on_body(sl.kind, &base) else { return false };
     let b = move |id: u32| base.iter().find(|(i, _)| *i == id).map_or(0.0, |(_, v)| *v);
+    let before = g.ov.ctl.clone();
     let ok = set_position(kind, &b, &mut g.ov, pos);
-    if ok {
+    let changed = ok && g.ov.ctl != before;
+    if changed {
         g.rev += 1;
         let ids = sl.kind.ids();
         g.moved.extend(ids);
     }
-    ok
+    changed
 }
 
 /// UI: every fat or every muscle slider at once (`pos`: their average, 0 = the character's own).
@@ -112,12 +114,12 @@ pub fn ui_set_mass(mass: crate::Mass, pos: f32) -> bool {
         return false;
     }
     let base = g.base.clone();
-    let ok = crate::set_mass(mass, &base, &mut g.ov, pos);
-    if ok {
+    let changed = crate::set_mass(mass, &base, &mut g.ov, pos);
+    if changed {
         g.rev += 1;
         g.moved.extend(crate::SLIDERS.iter().filter(|s| mass.has(s)).flat_map(|s| s.kind.ids()));
     }
-    ok
+    changed
 }
 
 /// UI: whole-body size (`None` = the character's own).
@@ -127,17 +129,17 @@ pub fn ui_set_size(v: Option<f32>) -> bool {
         return false;
     }
     let own = g.own_size;
-    let ok = set_size(&mut g.ov, v, own);
-    if ok {
+    let changed = set_size(&mut g.ov, v, own);
+    if changed {
         g.rev += 1;
     }
-    ok
+    changed
 }
 
 /// UI: every slider and the size back to the character's own.
 pub fn ui_reset_all() {
     let mut g = lock();
-    if !(g.enabled && g.ready) {
+    if !(g.enabled && g.ready) || g.ov.is_empty() {
         return;
     }
     let ids: Vec<u32> = g.ov.ctl.iter().map(|(i, _)| *i).collect();

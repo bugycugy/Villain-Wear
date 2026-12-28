@@ -3,7 +3,7 @@
 //! material entry setter. Every call into the game goes through `crate::guard::guarded`; a fault sets `FAULT` and
 //! disables every native texture path until restart.
 //!
-//! Adapted from Modmee Character Editor v0.37.1 (`iris_live.inc`, `iris_surface.inc`,
+//! Adapted from Modmee Character Editor v0.43.7 (`iris_live.inc`, `iris_surface.inc`,
 //! GPL-3.0-or-later, <https://github.com/Modmee/modmee-character-editor>).
 //! Villain Wear — Copyright (c) 2026 Villain (Villain-GH), GPL-3.0-or-later.
 
@@ -60,6 +60,10 @@ pub(crate) static MOUNTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static PREVIEW_MOUNTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static ABI_CACHED: AtomicU32 = AtomicU32::new(0); // 0=unchecked, 1=ok, 2=bad
 static MENU_WAS_OPEN: AtomicBool = AtomicBool::new(false);
+static KEPT_FIND_SAID: AtomicBool = AtomicBool::new(false);
+static OWN_LOOKUP_SAID: AtomicBool = AtomicBool::new(false);
+
+const POOL_NAME_MOST: usize = 255;
 
 pub(crate) fn can_mount_preview(already_mounted: bool) -> bool {
     already_mounted
@@ -137,6 +141,53 @@ pub(crate) fn sig(base: usize, rva: usize, want: &[u8]) -> bool {
     mem::bytes(base + rva, &mut buf[..want.len()]) && crate::hook::call_site_ok(&buf[..want.len()], want)
 }
 
+/// Port of Modmee 0.43.7 `pool::kept_find` (`iris_live.inc`, GPL-3.0-or-later): if another mod (e.g. an ASI
+/// using MinHook) detoured `RVA_FIND` with `0xE9 rel32` while keeping the game's original 6-byte prologue +
+/// `jmp [rip+0]` back to `find + 6` in a trampoline page, returns that trampoline address so `engine_find` calls
+/// the original routine instead of entering the foreign detour.
+pub(crate) fn kept_find(base: usize) -> usize {
+    const OWN: [u8; 16] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x80, 0x3d, 0x45, 0x74,
+    ];
+    const FAR_JUMP: [u8; 6] = [0xff, 0x25, 0x00, 0x00, 0x00, 0x00];
+    let find = base.wrapping_add(RVA_FIND);
+    let mut now = [0u8; 16];
+    if !mem::bytes(find, &mut now) || now[0] != 0xe9 || now[5..] != OWN[5..] {
+        return 0;
+    }
+    let dist = i32::from_le_bytes([now[1], now[2], now[3], now[4]]) as isize;
+    let relay = find.wrapping_add(5).wrapping_add_signed(dist);
+    let mut block = [0u8; 34];
+    // MinHook layout: trampoline at `relay - 20` (`OWN[0..6]`, `FF 25 0 <find+6>`, then `FF 25 0 <detour>` at +20).
+    if let Some(at) = relay.checked_sub(20) {
+        if (at >> 12) == ((at + block.len() - 1) >> 12)
+            && mem::bytes(at, &mut block)
+            && block[..6] == OWN[..6]
+            && block[6..12] == FAR_JUMP
+            && block[20..26] == FAR_JUMP
+        {
+            let back = u64::from_le_bytes(block[12..20].try_into().unwrap()) as usize;
+            if back == find.wrapping_add(6) {
+                return at;
+            }
+        }
+    }
+    // larp-loader relay layout: `FF 25 0 <hook>` at `relay`, then `OWN[0..6]` + `FF 25 0 <find+6>` at `relay + 14`.
+    if (relay >> 12) == ((relay.wrapping_add(block.len() - 1)) >> 12)
+        && mem::bytes(relay, &mut block)
+        && block[..6] == FAR_JUMP
+        && block[14..20] == OWN[..6]
+        && block[20..26] == FAR_JUMP
+    {
+        let back = u64::from_le_bytes(block[26..34].try_into().unwrap()) as usize;
+        if back == find.wrapping_add(6) {
+            return relay.wrapping_add(14);
+        }
+    }
+    0
+}
+
 pub(crate) fn find_locked_ok(base: usize) -> bool {
     let mut b = [0u8; 17];
     if !mem::bytes(base + RVA_FIND_LOCKED, &mut b) {
@@ -152,17 +203,37 @@ pub(crate) fn find_locked_ok(base: usize) -> bool {
     b[5..14] == GS || (b[5] == 0xe8 && b[10..14] == NOP4)
 }
 
+/// Port of Modmee 0.43.7 `tex::lookup_ok` (`iris_live.inc`, GPL-3.0-or-later): if `RVA_FIND_LOCKED` is detoured,
+/// do not hard-fail `check_abi`; `engine_find_locked` falls back to `engine_lock(RVA_CHANGE_LOCK) + engine_find(key)`.
+pub(crate) fn lookup_ok(base: usize) -> bool {
+    if find_locked_ok(base) {
+        return true;
+    }
+    let mut b = [0u8; 17];
+    if !mem::bytes(base + RVA_FIND_LOCKED, &mut b) {
+        return false;
+    }
+    if !OWN_LOOKUP_SAID.swap(true, Relaxed) {
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        crate::log(&format!(
+            "native_engine: RVA_FIND_LOCKED (+{RVA_FIND_LOCKED:#x}) detoured ({hex}); falling back to RVA_CHANGE_LOCK + kept_find"
+        ));
+    }
+    true
+}
+
 pub(crate) fn check_abi(base: usize) -> bool {
     if base == 0 || FAULT.load(Acquire) {
         return false;
     }
     let pool_ok = sig(base, RVA_LOAD, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x88])
-        && sig(base, RVA_FIND, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x80, 0x3d, 0x45, 0x74])
+        && (sig(base, RVA_FIND, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x80, 0x3d, 0x45, 0x74])
+            || kept_find(base) != 0)
         && sig(base, RVA_LOCK_FN, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48])
         && sig(base, RVA_UNLOCK_FN, &[0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff]);
     let tex_ok = sig(base, RVA_ADDREF, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xcb])
         && sig(base, RVA_RELEASE, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcf, 0x48, 0x8d, 0x0d])
-        && find_locked_ok(base)
+        && lookup_ok(base)
         && sig(base, RVA_CHECK, &[0x31, 0xc0, 0x81, 0xf9, 0x00, 0x00, 0x00, 0x20, 0x72, 0x57]);
     let bind_ok = sig(base, RVA_BIND, &[0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x89, 0xd1, 0x44, 0x89, 0xca, 0x44, 0x89, 0xc3])
         && sig(base, RVA_MOVE, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x44, 0x38, 0xc2, 0x74, 0x2e]);
@@ -227,7 +298,14 @@ pub(crate) fn engine_lock(base: usize, lock_addr: usize, acquire: bool) -> bool 
 }
 
 pub(crate) fn engine_find(base: usize, key: u64) -> Option<usize> {
-    let f: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(base + RVA_FIND) };
+    let kept = kept_find(base);
+    if kept != 0 && !KEPT_FIND_SAID.swap(true, Relaxed) {
+        crate::log(&format!(
+            "native_engine: foreign detour in front of RVA_FIND (+{RVA_FIND:#x}); calling original trampoline at {kept:#x}"
+        ));
+    }
+    let target = if kept != 0 { kept } else { base + RVA_FIND };
+    let f: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(target) };
     match guarded(|| f(key)) {
         Ok(r) => Some(r),
         Err(_) => {
@@ -238,9 +316,71 @@ pub(crate) fn engine_find(base: usize, key: u64) -> Option<usize> {
 }
 
 pub(crate) fn engine_find_locked(base: usize, key: u64) -> Option<usize> {
-    let f: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(base + RVA_FIND_LOCKED) };
-    match guarded(|| f(key)) {
-        Ok(r) => Some(r),
+    if find_locked_ok(base) {
+        let f: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(base + RVA_FIND_LOCKED) };
+        match guarded(|| f(key)) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                FAULT.store(true, Release);
+                None
+            }
+        }
+    } else {
+        // Modmee 0.43.7 `tex::warm` fallback: never call a detoured `RVA_FIND_LOCKED`; take `RVA_CHANGE_LOCK`
+        // and call `engine_find` (which resolves `kept_find`).
+        if !engine_lock(base, base + RVA_CHANGE_LOCK, true) {
+            return None;
+        }
+        let res = engine_find(base, key);
+        let _ = engine_lock(base, base + RVA_CHANGE_LOCK, false);
+        res
+    }
+}
+
+/// Port of Modmee 0.42.2+ / 0.43.7 `pool::device_name` (`iris_live.inc`, GPL-3.0-or-later):
+/// prefixes a drive-letter path (`G:\...`, `T:\...`, etc.) with `\\.\` so runner-aliased console drives
+/// resolve to the real Windows drive.
+fn device_path_for(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let b = rest.as_bytes();
+    if b.len() <= 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || (b[2] != b'\\' && b[2] != b'/') {
+        return None;
+    }
+    let dev = format!(r"\\.\{rest}");
+    (dev.len() <= POOL_NAME_MOST).then_some(dev)
+}
+
+/// Port of Modmee 0.42.2+ / 0.43.7 `pool::temp_copy` (`iris_live.inc`, GPL-3.0-or-later):
+/// copies a pool file into an ASCII-safe directory under `%TEMP%\villain-wear-pools\<parent-hash>\<name>`
+/// when the game loader rejects the original (or device-prefixed) path (e.g. `G:`/`T:` runner aliases or
+/// non-ASCII / >255-byte user folders). Skips rewriting if an identical copy already exists.
+fn stage_temp_pool(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    let parent_str = path.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in parent_str.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let dir = std::env::temp_dir().join("villain-wear-pools").join(format!("{h:016x}"));
+    let _ = fs::create_dir_all(&dir);
+    let dst = dir.join(file_name);
+    let same = fs::metadata(path)
+        .ok()
+        .zip(fs::metadata(&dst).ok())
+        .is_some_and(|(a, b)| a.len() == b.len() && a.modified().ok() == b.modified().ok());
+    if !same && fs::copy(path, &dst).is_err() {
+        return None;
+    }
+    let s = dst.to_string_lossy().into_owned();
+    (s.len() <= POOL_NAME_MOST && !s.contains('\0')).then_some(s)
+}
+
+fn call_pool_load(base: usize, name: &str) -> Option<bool> {
+    let cpath = CString::new(name.as_bytes()).ok()?;
+    let f: extern "win64" fn(*const i8) -> u8 = unsafe { std::mem::transmute(base + RVA_LOAD) };
+    match guarded(|| f(cpath.as_ptr())) {
+        Ok(v) => Some(v != 0),
         Err(_) => {
             FAULT.store(true, Release);
             None
@@ -253,6 +393,7 @@ pub(crate) fn engine_load_pool(base: usize, path: &Path, key: u64) -> Result<(),
 }
 
 /// Mounts a single- or multi-key `.ttpf` pool file (sorted strictly ascending `keys`) via the title's pool loader.
+/// Includes Modmee 0.42.2+ fallback for `G:`/`T:` runner-aliased drives (`\\.\<drive>:\...` then `%TEMP%\villain-wear-pools\`).
 pub(crate) fn engine_load_pool_multi(base: usize, path: &Path, keys: &[u64]) -> Result<(), String> {
     if keys.is_empty() || !keys.windows(2).all(|w| w[0] < w[1]) {
         return Err("invalid pool key list".into());
@@ -264,39 +405,79 @@ pub(crate) fn engine_load_pool_multi(base: usize, path: &Path, keys: &[u64]) -> 
     if dev != base + RVA_DSTORAGE {
         return Err("pool device is not DirectStorage".into());
     }
-    let n0 = mem::u32(base + RVA_COUNT).unwrap_or(0);
-    if n0 == 0 || n0 >= 0xe8 {
-        return Err(format!("pool count out of range ({n0})"));
+    let n0_init = mem::u32(base + RVA_COUNT).unwrap_or(0);
+    if n0_init == 0 || n0_init >= 0xe8 {
+        return Err(format!("pool count out of range ({n0_init})"));
     }
     if MOUNTS.load(Relaxed) >= MAX_MOUNTS {
         return Err("max session pool mounts reached (16)".into());
     }
-    let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "invalid pool path".to_string())?;
-    if !engine_lock(base, base + RVA_CHANGE_LOCK, true) {
-        return Err("failed to acquire pool-change lock".into());
-    }
-    let resolved_before = keys.iter().filter(|&&k| engine_find(base, k).unwrap_or(0) != 0).count();
-    let all_already = resolved_before == keys.len();
-    let partial_before = resolved_before > 0 && !all_already;
-    let load_res = if !all_already && !partial_before && !FAULT.load(Acquire) {
-        let f: extern "win64" fn(*const i8) -> u8 = unsafe { std::mem::transmute(base + RVA_LOAD) };
-        match guarded(|| f(cpath.as_ptr())) {
-            Ok(v) => Some(v != 0),
-            Err(_) => {
-                FAULT.store(true, Release);
-                None
+    let raw_str = path.to_string_lossy().into_owned();
+    let plain_ok = raw_str.len() <= POOL_NAME_MOST && raw_str.is_ascii() && !raw_str.contains('\0');
+    let dev_str = if plain_ok { device_path_for(&raw_str) } else { None };
+
+    // Phase 1: try plain path, then `\\.\<drive>:\...` device path under `RVA_CHANGE_LOCK`.
+    let try_under_lock = |candidates: &[&str]| -> Result<(bool, bool, Option<bool>, u32, u32, bool, String), String> {
+        if !engine_lock(base, base + RVA_CHANGE_LOCK, true) {
+            return Err("failed to acquire pool-change lock".into());
+        }
+        let n0 = mem::u32(base + RVA_COUNT).unwrap_or(0);
+        let resolved_before = keys.iter().filter(|&&k| engine_find(base, k).unwrap_or(0) != 0).count();
+        let all_already = resolved_before == keys.len();
+        let partial_before = resolved_before > 0 && !all_already;
+        let mut load_res = Some(false);
+        let mut n1 = n0;
+        let mut used = String::new();
+        if !all_already && !partial_before && !FAULT.load(Acquire) {
+            for &cand in candidates {
+                if cand.is_empty() || cand.len() > POOL_NAME_MOST {
+                    continue;
+                }
+                used = cand.to_string();
+                load_res = call_pool_load(base, cand);
+                n1 = mem::u32(base + RVA_COUNT).unwrap_or(n0);
+                if load_res != Some(false) || n1 != n0 {
+                    break;
+                }
             }
         }
-    } else {
-        Some(false)
+        let after_all = if load_res == Some(true) && !FAULT.load(Acquire) {
+            keys.iter().all(|&k| engine_find(base, k).unwrap_or(0) != 0)
+        } else {
+            false
+        };
+        let _ = engine_lock(base, base + RVA_CHANGE_LOCK, false);
+        Ok((all_already, partial_before, load_res, n0, n1, after_all, used))
     };
-    let n1 = mem::u32(base + RVA_COUNT).unwrap_or(0);
-    let after_all = if load_res == Some(true) && !FAULT.load(Acquire) {
-        keys.iter().all(|&k| engine_find(base, k).unwrap_or(0) != 0)
-    } else {
-        false
-    };
-    let _ = engine_lock(base, base + RVA_CHANGE_LOCK, false);
+
+    let mut first_cands: Vec<&str> = Vec::with_capacity(2);
+    if plain_ok {
+        first_cands.push(&raw_str);
+        if let Some(ref d) = dev_str {
+            first_cands.push(d.as_str());
+        }
+    }
+    let (mut all_already, mut partial_before, mut load_res, mut n0, mut n1, mut after_all, mut used) =
+        if !first_cands.is_empty() {
+            try_under_lock(&first_cands)?
+        } else {
+            (false, false, Some(false), n0_init, n0_init, false, String::new())
+        };
+
+    // Phase 2: if plain + device path were rejected with no record added (e.g. G:/T: runner alias or non-ASCII/long
+    // path), stage a copy under `%TEMP%\villain-wear-pools\` OUTSIDE the game lock and retry once.
+    if !all_already && !partial_before && load_res == Some(false) && n1 == n0 && !FAULT.load(Acquire) {
+        if let Some(staged) = stage_temp_pool(path) {
+            let res = try_under_lock(&[staged.as_str()])?;
+            all_already = res.0;
+            partial_before = res.1;
+            load_res = res.2;
+            n0 = res.3;
+            n1 = res.4;
+            after_all = res.5;
+            used = res.6;
+        }
+    }
 
     if FAULT.load(Acquire) || load_res.is_none() {
         crate::log("native_engine: FAULT inside pool loader; disabling native textures for this session");
@@ -326,11 +507,20 @@ pub(crate) fn engine_load_pool_multi(base: usize, path: &Path, keys: &[u64]) -> 
         && k0 == keys[0]
         && after_all
     {
-        crate::log(&format!("native_engine: mounted pool {:016x} (keys={}, {n0}->{n1})", keys[0], keys.len()));
+        let fallback_tag = if used != raw_str && !used.is_empty() {
+            format!(" via fallback `{used}`")
+        } else {
+            String::new()
+        };
+        crate::log(&format!(
+            "native_engine: mounted pool {:016x} (keys={}, {n0}->{n1}){fallback_tag}",
+            keys[0],
+            keys.len()
+        ));
         Ok(())
     } else {
         Err(format!(
-            "pool mount rejected (load={load_res:?} count={n0}->{n1} rn={rn} want={} live={live} mask={mask} after={after_all})",
+            "pool mount rejected (load={load_res:?} count={n0}->{n1} rn={rn} want={} live={live} mask={mask} after={after_all} path={used})",
             keys.len()
         ))
     }

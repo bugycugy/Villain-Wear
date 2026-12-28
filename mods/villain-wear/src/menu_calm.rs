@@ -38,15 +38,22 @@ use crate::preview_copy::{base, H};
 use crate::vise_link::invoke;
 
 const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
+/// `ENTITY::IS_ENTITY_POSITION_FROZEN(Entity) -> BOOL` (Modmee 0.43.7 `creator.inc:8968`, close-unfreeze watchdog).
+const IS_ENTITY_POSITION_FROZEN: u64 = 0xA848_BFF0_F7C2_B682;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
-const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
 const MAX_ARRAY: u64 = 512;
 const MAX_EXAMINED: usize = 64;
 const LOG_PER_EVENT: u32 = 40;
 
 static CFG: OnceLock<cl::Config> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+struct UnfreezeWatch {
+    ped: H,
+    next_ms: u64,
+    step: u8,
+}
 
 struct State {
     m: cl::Machine,
@@ -55,8 +62,11 @@ struct State {
     logged: HashMap<&'static str, u32>,
     /// Calm acts that failed (refused or faulted) since the menu opened, for the off line.
     failed: u32,
-    /// Player ped protected while the menu is open (frozen, invincible, blocking events); restored on close.
+    /// Player ped made invincible while the menu is open, plus whether it was already frozen at open.
     calmed_player: Option<(H, bool)>,
+    /// Post-close watchdog (Modmee 0.43.7 `cc_unfreeze_tick`): checks 1/2/3 s after close that a player who
+    /// opened the menu unfrozen was not left frozen in place.
+    unfreeze: Option<UnfreezeWatch>,
 }
 
 #[derive(Debug)]
@@ -110,6 +120,7 @@ pub fn on_save_load() {
     if let Ok(mut slot) = STATE.lock() {
         if let Some(st) = slot.as_mut() {
             st.calmed_player = None;
+            st.unfreeze = None;
             st.next_scan = 0;
             st.failed = 0;
             let _ = st.m.release_all("save_load");
@@ -122,13 +133,22 @@ pub fn tick() {
     let now = crate::preview_copy::now_ms();
     let Some(cfg) = CFG.get() else { return };
     let Ok(mut slot) = STATE.try_lock() else { return };
-    let st = slot.get_or_insert_with(|| State { m: cl::Machine::new(), next_scan: 0, stopped: false, logged: HashMap::new(), failed: 0, calmed_player: None });
+    let st = slot.get_or_insert_with(|| State {
+        m: cl::Machine::new(),
+        next_scan: 0,
+        stopped: false,
+        logged: HashMap::new(),
+        failed: 0,
+        calmed_player: None,
+        unfreeze: None,
+    });
     if st.m.disabled || st.stopped {
         return;
     }
     if crate::gate_feed::SHUTDOWN.load(Relaxed) {
         st.stopped = true;
-        release_player(st);
+        release_player(st, now);
+        st.unfreeze = None;
         let acts = st.m.release_all("dll_stopping");
         run(st, &acts);
         return;
@@ -137,24 +157,26 @@ pub fn tick() {
     // closing is acted on at once (the next tick), not at the next scan; reopening also scans immediately
     if !open || !cfg.on {
         st.next_scan = 0;
-        release_player(st);
+        release_player(st, now);
+        unfreeze_watchdog_tick(st, now);
         let acts = st.m.plan(cfg, open, &[]);
         run(st, &acts);
         return;
     }
+    st.unfreeze = None;
     if now < st.next_scan {
         return;
     }
     st.next_scan = now + cl::SCAN_MS;
     match scan(st) {
         Ok(Some((me, cands))) => {
-            calm_player(st, me);
+            calm_player(st, me, now);
             let acts = st.m.plan(cfg, true, &cands);
             run(st, &acts);
         }
         Ok(None) => {} // not now (loading, no player, our own peds unreadable): look again later
         Err(b) => {
-            release_player(st);
+            release_player(st, now);
             let acts = st.m.fault();
             run(st, &acts);
             log_ev(st, "menu_calm_fault", vec![("detail", format!("{b:?}; off for this session"))]);
@@ -162,32 +184,60 @@ pub fn tick() {
     }
 }
 
-/// Protects the hidden player ped while the Wear menu is open so nearby NPCs or accidental bumps never pull the
-/// player into combat or deal damage. Skips freezing when `photo_spot` owns the player's freeze (`world_freeze::SESSION`).
-fn calm_player(st: &mut State, me: H) {
+/// Protects the hidden player ped while the Wear menu is open without freezing or blocking player events
+/// (freezing the player while hidden behind the preview copy can leave the player stuck in place after close).
+fn calm_player(st: &mut State, me: H, now: u64) {
     if st.calmed_player.is_some_and(|(h, _)| h == me) {
         return;
     }
-    release_player(st);
-    let freeze = !crate::world_freeze::SESSION.load(Relaxed);
-    let _ = call("CLEAR_PED_TASKS", nat::CLEAR_PED_TASKS, &[me.0, me.1, 0]);
-    let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[me.0, me.1, 1]);
+    release_player(st, now);
+    let was_frozen = yes("IS_ENTITY_POSITION_FROZEN", IS_ENTITY_POSITION_FROZEN, &[me.0, me.1]).unwrap_or(false);
     let _ = call("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, &[me.0, me.1, 1]);
-    if freeze {
-        let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[me.0, me.1, 1]);
-    }
-    st.calmed_player = Some((me, freeze));
+    st.calmed_player = Some((me, was_frozen));
 }
 
-fn release_player(st: &mut State) {
-    let Some((h, froze)) = st.calmed_player.take() else { return };
+fn release_player(st: &mut State, now: u64) {
+    let Some((h, was_frozen_at_open)) = st.calmed_player.take() else { return };
     let alive = yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[h.0, h.1]).unwrap_or(false);
     if alive {
-        if froze && !crate::world_freeze::SESSION.load(Relaxed) {
-            let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
-        }
         let _ = call("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, &[h.0, h.1, 0]);
         let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
+        if !was_frozen_at_open && !crate::world_freeze::SESSION.load(Relaxed) {
+            if yes("IS_ENTITY_POSITION_FROZEN", IS_ENTITY_POSITION_FROZEN, &[h.0, h.1]).unwrap_or(false) {
+                let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
+                crate::log("menu_calm: player was frozen on close; sent FREEZE_ENTITY_POSITION(0)");
+            }
+            st.unfreeze = Some(UnfreezeWatch { ped: h, next_ms: now.saturating_add(1_000), step: 0 });
+        }
+    }
+}
+
+fn unfreeze_watchdog_tick(st: &mut State, now: u64) {
+    let Some(w) = st.unfreeze.as_mut() else { return };
+    if now < w.next_ms {
+        return;
+    }
+    if crate::world_freeze::SESSION.load(Relaxed) || crate::model_swap::BUSY.load(Relaxed) {
+        st.unfreeze = None;
+        return;
+    }
+    let me = call("PLAYER_PED_ID", nat::PLAYER_PED_ID, &[]).ok().map(|r| (r[0], r[1]));
+    if me != Some(w.ped) || !yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[w.ped.0, w.ped.1]).unwrap_or(false) {
+        st.unfreeze = None;
+        return;
+    }
+    if yes("IS_ENTITY_POSITION_FROZEN", IS_ENTITY_POSITION_FROZEN, &[w.ped.0, w.ped.1]).unwrap_or(false) {
+        let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[w.ped.0, w.ped.1, 0]);
+        let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[w.ped.0, w.ped.1, 0]);
+        w.step += 1;
+        crate::log(&format!("menu_calm: post-close watchdog step {} saw player frozen; sent FREEZE_ENTITY_POSITION(0)", w.step));
+        if w.step >= 3 {
+            st.unfreeze = None;
+        } else {
+            w.next_ms = now.saturating_add(1_000);
+        }
+    } else {
+        st.unfreeze = None;
     }
 }
 

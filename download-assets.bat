@@ -1,8 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-echo === Villain Wear Optional HD Card Thumbnails Downloader (Windows) ===
-echo Downloads and verifies villain-wear-captures-cutout (cards.pack plus any cards.N.pack parts, SFW card thumbnails).
-echo All catalogs, wear styles, and local mesh fitting are built into Villain Wear. This pack is 100%% optional.
+echo === Villain Wear Asset Pack Downloader (Windows — Strongly Recommended) ===
+echo Downloads and verifies the companion Villain Wear Asset Pack (~209 MB):
+echo   - villain-wear-captures-cutout (14,436 HD card thumbnails)
+echo   - villain-wear-meshpatch (cross-body hair remeshes: male hair on Lucia, female hair on Jason)
+echo   - villain-wear-styles.tsv (extra style variants)
 echo Source: https://github.com/Villain-GH/villain-wear-assets
 echo.
 
@@ -16,7 +18,7 @@ if not exist "%DEST%" (
     exit /b 1
 )
 
-set "PACK_LABEL=villain-wear-captures-cutout (14,436 HD card thumbnails)"
+set "PACK_LABEL=Villain Wear Asset Pack (HD card thumbnails, cross-body hair remeshes, style variants)"
 set "URL=https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/ffc5928ed04be65e7d65bece7888a8e89fe95381"
 set "WANT_SHA=c0e31cd3042edceeef1eedf9ba3b7fc09e973eeabcce9cb968463087ccfad2f1"
 
@@ -59,7 +61,7 @@ if /i not "%GOT_SHA%"=="%WANT_SHA%" (
 )
 echo SHA-256 OK.
 
-echo Extracting HD card thumbnails (cards.pack)...
+echo Extracting Asset Pack (cards.pack, cross-body hair remeshes, style variants)...
 tar.exe -xzf "%ARCHIVE%" --strip-components=1 -C "%EXTRACTED%"
 if errorlevel 1 (
     echo ERROR: Extraction failed.
@@ -81,7 +83,26 @@ move /y "%EXTRACTED%\villain-wear-captures-cutout" "%DEST%\villain-wear-captures
     exit /b 1
 )
 
+if exist "%EXTRACTED%\villain-wear-meshpatch\index.tsv" (
+    echo Installing villain-wear-meshpatch\ ^(cross-body hair remeshes^) into "%DEST%"...
+    if exist "%DEST%\villain-wear-meshpatch" rmdir /s /q "%DEST%\villain-wear-meshpatch"
+    move /y "%EXTRACTED%\villain-wear-meshpatch" "%DEST%\villain-wear-meshpatch" >nul || (
+        echo ERROR: Could not move villain-wear-meshpatch into "%DEST%".
+        rmdir /s /q "%STAGE%"
+        exit /b 1
+    )
+)
+
+if exist "%EXTRACTED%\villain-wear-styles.tsv" (
+    echo Installing villain-wear-styles.tsv into "%DEST%"...
+    move /y "%EXTRACTED%\villain-wear-styles.tsv" "%DEST%\villain-wear-styles.tsv" >nul || (
+        echo ERROR: Could not move villain-wear-styles.tsv into "%DEST%".
+        rmdir /s /q "%STAGE%"
+        exit /b 1
+    )
+)
+
 rmdir /s /q "%STAGE%"
 echo.
-echo Installed optional HD Card Thumbnails (villain-wear-captures-cutout\cards.pack) into "%DEST%".
+echo Installed Villain Wear Asset Pack ^(card pictures, cross-body hair remeshes, style variants^) into "%DEST%".
 exit /b 0

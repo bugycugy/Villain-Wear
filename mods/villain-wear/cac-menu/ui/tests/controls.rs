@@ -224,7 +224,7 @@ fn the_looks_screen_reaches_the_outfit_buttons_from_the_keyboard() {
     r.key(Key::Right);
     assert_eq!(r.app.ctl_focus_now(), Some(Ctl::PutOn));
     r.key(Key::Back);
-    assert_eq!(r.app.ctl_focus_now(), None);
+    assert!(r.app.take_close() || r.app.wear_card_for_close(), "Esc/B closes Wear menu from top-level Looks");
 }
 
 #[test]

@@ -41,6 +41,8 @@ static PROBE_NOW: AtomicBool = AtomicBool::new(false);
 static MUTED_FAST: AtomicBool = AtomicBool::new(false);
 /// TrueKeys's original `look_pull` redirect targets for slots 0 and 1.
 static ORIG_LOOK: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// TrueKeys's original `ACTION_ROW_READ` redirect targets for `ROW_CUR` (0) and `ROW_PREV` (1).
+static ORIG_ROW: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
@@ -232,12 +234,20 @@ fn install(base: usize, sites: DetectedSites) {
         }
     }
 
-    for (site_opt, site_rva, what) in [
+    let row_wrappers: [usize; 2] = [
+        vw_row_read_0 as unsafe extern "win64" fn(u32, usize, u32) -> usize as usize,
+        vw_row_read_1 as unsafe extern "win64" fn(u32, usize, u32) -> usize as usize,
+    ];
+    for (slot, (site_opt, site_rva, what)) in [
         (sites.row_cur, logic::RVA_ROW_CUR, "truekeys row_cur"),
         (sites.row_prev, logic::RVA_ROW_PREV, "truekeys row_prev"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if let Some(tk) = site_opt {
-            match crate::hook::redirect_call(base + site_rva, tk, before_row_read, true, what) {
+            ORIG_ROW[slot].store(tk, Release);
+            match wrap_look_pull(base + site_rva, tk, row_wrappers[slot], what) {
                 Ok(p) => patches.push(p),
                 Err(e) => skipped.push(e),
             }
@@ -344,62 +354,78 @@ unsafe extern "win64" fn after_input_update(_rcx: usize) {
 /// Refuses key presses (`flags == 7`) pushed into the title's input queue while muted; always
 /// lets releases (`flags == 11`) through.
 unsafe extern "win64" fn before_push_key(regs: *mut crate::hook::Regs) {
-    (*regs).rax = 0;
-    if UNLOADING.load(Relaxed) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    let ev_ptr = (*regs).rdx as usize;
-    if let Some(flags) = crate::mem::u32(ev_ptr.wrapping_add(logic::PUSH_KEY_FLAGS_OFF)) {
-        if logic::should_block_push_key(true, flags) {
-            (*regs).rax = 1;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (*regs).rax = 0;
+        if UNLOADING.load(Relaxed) || !MUTED_FAST.load(Relaxed) {
+            return;
         }
-    }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) {
+            return;
+        }
+        let ev_ptr = (*regs).rdx as usize;
+        if let Some(flags) = crate::mem::u32(ev_ptr.wrapping_add(logic::PUSH_KEY_FLAGS_OFF)) {
+            if logic::should_block_push_key(true, flags) {
+                (*regs).rax = 1;
+            }
+        }
+    }));
 }
 
 /// Refuses calls to `EQUIP`, `HEADING_SET`, and `PITCH_SET` originating outside the stock title
 /// image while muted.
 unsafe extern "win64" fn before_external_only(regs: *mut crate::hook::Regs) {
-    (*regs).rax = 0;
-    if UNLOADING.load(Relaxed) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    let base = BASE.load(Relaxed);
-    if logic::should_block_external_call(true, (*regs).ret as usize, base) {
-        (*regs).rax = 1;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (*regs).rax = 0;
+        if UNLOADING.load(Relaxed) || !MUTED_FAST.load(Relaxed) {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) {
+            return;
+        }
+        let base = BASE.load(Relaxed);
+        if logic::should_block_external_call(true, (*regs).ret as usize, base) {
+            (*regs).rax = 1;
+        }
+    }));
 }
 
-/// Hot-path action-row read wrapper (`ROW_CUR` / `ROW_PREV`). When closed, exits after two relaxed
-/// atomic loads (~1 ns). When muted, invokes the stock `ACTION_ROW_READ` directly and returns its
-/// pointer so TrueKeys's action overrides are skipped.
-unsafe extern "win64" fn before_row_read(regs: *mut crate::hook::Regs) {
-    (*regs).rax = 0;
-    if UNLOADING.load(Relaxed) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) {
-        return;
-    }
-    let base = BASE.load(Relaxed);
-    if base == 0 {
-        return;
-    }
-    type RowReadFn = unsafe extern "win64" fn(u32, usize, u32) -> usize;
-    let stock: RowReadFn = std::mem::transmute(base + logic::RVA_ACTION_ROW_READ);
-    let row = stock((*regs).rcx as u32, (*regs).rdx as usize, (*regs).r8 as u32);
-    (*regs).rax = row as u64;
+/// Hot-path action-row read wrapper (`ROW_CUR` / `ROW_PREV`). Full call wrapper so a NULL return
+/// from stock `ACTION_ROW_READ` while muted returns NULL directly instead of falling through to
+/// TrueKeys's detour.
+unsafe extern "win64" fn vw_row_read_0(a: u32, b: usize, c: u32) -> usize {
+    vw_row_read(0, a, b, c)
+}
+
+unsafe extern "win64" fn vw_row_read_1(a: u32, b: usize, c: u32) -> usize {
+    vw_row_read(1, a, b, c)
+}
+
+unsafe fn vw_row_read(slot: usize, a: u32, b: usize, c: u32) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        type RowReadFn = unsafe extern "win64" fn(u32, usize, u32) -> usize;
+        let base = BASE.load(Acquire);
+        let target = if !UNLOADING.load(Acquire) && MUTED_FAST.load(Relaxed) && base != 0 {
+            base + logic::RVA_ACTION_ROW_READ
+        } else {
+            let tk = ORIG_ROW[slot].load(Acquire);
+            if tk != 0 {
+                tk
+            } else if base != 0 {
+                base + logic::RVA_ACTION_ROW_READ
+            } else {
+                return 0;
+            }
+        };
+        let f: RowReadFn = std::mem::transmute(target);
+        crate::guard::guarded(|| f(a, b, c)).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 unsafe extern "win64" fn vw_look_pull_0(block: usize, flag: usize) -> u64 {
@@ -411,34 +437,37 @@ unsafe extern "win64" fn vw_look_pull_1(block: usize, flag: usize) -> u64 {
 }
 
 unsafe fn vw_look_pull(slot: usize, block: usize, flag: usize) -> u64 {
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    let tk = ORIG_LOOK[slot].load(Acquire);
-    let target = if tk != 0 {
-        tk
-    } else {
-        let base = BASE.load(Acquire);
-        if base == 0 {
-            return 0;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        let tk = ORIG_LOOK[slot].load(Acquire);
+        let target = if tk != 0 {
+            tk
+        } else {
+            let base = BASE.load(Acquire);
+            if base == 0 {
+                return 0;
+            }
+            base + logic::RVA_LOOK_PULL
+        };
+        type LookPullFn = unsafe extern "win64" fn(usize, usize) -> u64;
+        let tk_fn: LookPullFn = std::mem::transmute(target);
+
+        if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) || block < 0x1_0000 || (block & 3) != 0 {
+            return crate::guard::guarded(|| tk_fn(block, flag)).unwrap_or(0);
         }
-        base + logic::RVA_LOOK_PULL
-    };
-    type LookPullFn = unsafe extern "win64" fn(usize, usize) -> u64;
-    let tk_fn: LookPullFn = std::mem::transmute(target);
 
-    if UNLOADING.load(Acquire) || !MUTED_FAST.load(Relaxed) || block < 0x1_0000 || (block & 3) != 0 {
-        return tk_fn(block, flag);
-    }
-
-    // Preserve only the `+0x8C..+0x95` activity flags (NOT `block[0..8]`, which would restore stale
-    // prior-frame deltas). Calling `tk_fn` lets TrueKeys drain its raw delta accumulator every frame
-    // so closing the menu never snaps the camera; then zero `block[0..8]` and restore the flags.
-    let mut saved_flags = [0u8; logic::LOOK_FLAGS_LEN];
-    let had_flags = crate::mem::bytes(block + logic::LOOK_FLAGS_OFF, &mut saved_flags);
-    let r = tk_fn(block, flag);
-    let _ = crate::mem::write_bytes(block, &[0u8; 8]);
-    if had_flags {
-        let _ = crate::mem::write_bytes(block + logic::LOOK_FLAGS_OFF, &saved_flags);
-    }
-    r
+        // Preserve only the `+0x8C..+0x95` activity flags (NOT `block[0..8]`, which would restore stale
+        // prior-frame deltas). Calling `tk_fn` lets TrueKeys drain its raw delta accumulator every frame
+        // so closing the menu never snaps the camera; then zero `block[0..8]` and restore the flags.
+        let mut saved_flags = [0u8; logic::LOOK_FLAGS_LEN];
+        let had_flags = crate::mem::bytes(block + logic::LOOK_FLAGS_OFF, &mut saved_flags);
+        let r = crate::guard::guarded(|| tk_fn(block, flag)).unwrap_or(0);
+        let _ = crate::mem::write_bytes(block, &[0u8; 8]);
+        if had_flags {
+            let _ = crate::mem::write_bytes(block + logic::LOOK_FLAGS_OFF, &saved_flags);
+        }
+        r
+    }))
+    .unwrap_or(0)
 }

@@ -111,7 +111,14 @@ mod off {
             }
         }
     }
-    pub(crate) fn ui_tick(_menu_open: bool, _owner_input: bool) {}
+    pub(crate) fn ui_tick(menu_open: bool, _owner_input: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Release builds still need bone-aimed tattoo cameras and addon panel camera overrides forwarded from MENU_AIM*.
+        let menu_aim = if menu_open { crate::section_cam::MENU_AIM.load(Relaxed) } else { 0 };
+        let menu_ovr = if menu_open { crate::section_cam::MENU_AIM_OVERRIDE.load(Relaxed) } else { 0 };
+        crate::section_cam::AIM.store(menu_aim, Relaxed);
+        crate::section_cam::AIM_OVERRIDE.store(menu_ovr, Relaxed);
+    }
     pub(crate) fn view_override() -> Option<u8> {
         None
     }

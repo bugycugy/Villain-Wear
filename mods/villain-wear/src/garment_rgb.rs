@@ -157,9 +157,13 @@ struct DyeState {
     copy_redye_items: Vec<u32>,
     /// Dyes tried on the copy and not saved yet (`DyeAction::Try`): saved by Wear, dropped otherwise.
     trials: Vec<SavedDye>,
+    /// Debounce timestamp for persisting `saved` to disk (flushed 400 ms after last drag change or immediately on menu close/Wear).
+    book_dirty_at: Option<Instant>,
     /// The preset copies handed to the dye request, per `(render, slot)`.
     presets: Vec<(usize, u32, Box<PresetCopy>)>,
 }
+
+const BOOK_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 static STATE: LazyLock<Mutex<DyeState>> = LazyLock::new(|| Mutex::new(DyeState::default()));
 
@@ -550,6 +554,18 @@ fn save_book(st: &DyeState) {
     let _ = crate::write_beside_atomic(DYE_FILE, &text);
 }
 
+fn mark_book_dirty(st: &mut DyeState) {
+    st.book_dirty_at = Some(Instant::now());
+}
+
+fn flush_book(st: &mut DyeState, force: bool) {
+    let Some(at) = st.book_dirty_at else { return };
+    if force || at.elapsed() >= BOOK_SAVE_DEBOUNCE {
+        st.book_dirty_at = None;
+        save_book(st);
+    }
+}
+
 fn item_label(item: u32, slot: u32) -> String {
     if let Some(cat) = crate::catalog() {
         if let Some(it) = cat.get(item) {
@@ -580,7 +596,18 @@ fn publish_ui(st: &DyeState, model: u64) {
         .iter()
         .map(|s| {
             let base_rgb = pure::u32_to_rgb(pure::base_colour(&s.params, s.route).unwrap_or(0x808080));
-            let dyed_rgb = saved_for(st, model, s);
+            let dyed_rgb = st
+                .trials
+                .iter()
+                .find(|t| {
+                    t.model == model
+                        && t.item == s.g.item
+                        && t.place == s.g.place
+                        && t.flags == s.g.flags
+                        && t.route == s.route
+                })
+                .map(|t| t.rgb)
+                .or_else(|| saved_for(st, model, s));
             WornPieceInfo {
                 slot: s.g.slot,
                 item: s.g.item,
@@ -694,7 +721,8 @@ pub fn tick() {
                 }
             }
             if keep {
-                save_book(&st);
+                mark_book_dirty(&mut st);
+                flush_book(&mut st, true);
                 st.world_applied.clear();
             }
             publish_ui(&st, model);
@@ -735,7 +763,7 @@ pub fn tick() {
                                 route: snap.route,
                                 rgb,
                             });
-                            save_book(&st);
+                            mark_book_dirty(&mut st);
                             st.world_applied.clear();
                             crate::log(&format!(
                                 "garment_rgb: dyed slot={} item={:08x} route={:?} #{:02x}{:02x}{:02x}",
@@ -746,6 +774,7 @@ pub fn tick() {
                 }
                 DyeAction::Restore { slot, item } => {
                     st.trials.retain(|t| t.item != item);
+                    st.copy_applied.retain(|a| a.0 != item);
                     if let Some(snap) = st.worn_copy.iter().find(|s| s.g.slot == slot && s.g.item == item).cloned() {
                         let _ = invoke_dye(base, &mut st, &snap, None);
                         st.saved.retain(|e| {
@@ -755,27 +784,51 @@ pub fn tick() {
                                 && e.flags == snap.g.flags
                                 && e.route == snap.route)
                         });
-                        save_book(&st);
+                        mark_book_dirty(&mut st);
+                        flush_book(&mut st, true);
                         st.world_applied.clear();
                     }
                 }
                 DyeAction::RestoreAll => {
                     st.trials.clear();
+                    st.copy_applied.clear();
                     let all = st.worn_copy.clone();
                     for snap in &all {
                         let _ = invoke_dye(base, &mut st, snap, None);
                     }
                     st.saved.retain(|e| e.model != model);
-                    save_book(&st);
+                    mark_book_dirty(&mut st);
+                    flush_book(&mut st, true);
                     st.world_applied.clear();
                 }
             }
             publish_ui(&st, model);
         }
+        flush_book(&mut st, false);
         return;
     }
 
-    // Menu closed: sync saved dyes onto live player ped
+    // Menu closed: drain any pending Wear/discard trials decision BEFORE clearing st.trials, and flush debounced writes.
+    if let Some(keep) = pure::lock().trials.take() {
+        let tried = std::mem::take(&mut st.trials);
+        if keep && !tried.is_empty() {
+            for t in tried {
+                if st.worn_copy.is_empty() || st.worn_copy.iter().any(|s| s.g.item == t.item) {
+                    st.saved.retain(|e| {
+                        !(e.model == t.model
+                            && e.item == t.item
+                            && e.place == t.place
+                            && e.flags == t.flags
+                            && e.route == t.route)
+                    });
+                    st.saved.push(t);
+                }
+            }
+            mark_book_dirty(&mut st);
+            st.world_applied.clear();
+        }
+    }
+    flush_book(&mut st, true);
     if st.last_copy_ped != 0 {
         st.last_copy_ped = 0;
         st.worn_copy.clear();
@@ -821,13 +874,19 @@ pub fn tick() {
 /// A save load frees the peds: dyes already applied to their addresses say nothing about the next ones.
 pub fn on_save_load() {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    flush_book(&mut st, true);
     st.world_applied.clear();
     st.owned.clear();
     st.presets.clear();
     st.last_copy_ped = 0;
     st.worn_copy.clear();
+    st.copy_applied.clear();
+    st.trials.clear();
 }
 
 pub fn unload() {
+    if let Ok(mut st) = STATE.try_lock() {
+        flush_book(&mut st, true);
+    }
     FAULT.store(true, Release);
 }

@@ -206,6 +206,8 @@ pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String
     };
     let index = usize::from(lead == "jason");
     crate::dress_gate::clear_lead(index);
+    crate::pswap::wears::invalidate_face_caches();
+    crate::preview_copy::invalidate_parked();
     crate::pswap::settings::set_by_id(index, id.unwrap_or(lead))?;
     if id.is_some() {
         crate::pswap::wears::redress(index);

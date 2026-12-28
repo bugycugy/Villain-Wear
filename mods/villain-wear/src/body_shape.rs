@@ -535,6 +535,7 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
             // The story characters share one ped (Modmee plugin.cpp:3675-3697): on a model change on the same ped, what we
             // wrote for the old character and the game left as we wrote it goes back to that character's base first, so
             // it is not read as the new character's own value below.
+            let mut old_size_unrestored = false;
             if let Some(old) = g.as_mut().filter(|p| p.ped == player && p.model != model && !(p.written_ids.is_empty() && !p.written_size)) {
                 let mut back = 0;
                 for &id in &old.written_ids {
@@ -553,8 +554,16 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
                 if old.written_size {
                     if let Some(own) = old.own_size {
                         if !crate::vise_link::cutscene_playing() {
-                            let _ = write_size(player, own);
+                            if !write_size(player, own).complete {
+                                old_size_unrestored = true;
+                            }
+                        } else {
+                            // Never read the matrix as the new lead's own size if the old lead's custom size
+                            // could not be restored during a cutscene.
+                            old_size_unrestored = true;
                         }
+                    } else {
+                        old_size_unrestored = true;
                     }
                 }
                 note_with("model_changed_on_ped", || format!("ped={player:#x} old={:#x} new={model:#x} put_back={back}", old.model));
@@ -566,7 +575,10 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
             let prev_base = if same_ped { g.as_ref().map(|p| p.base.clone()) } else { None };
             let prev_written = if same_ped { g.as_ref().map(|p| p.written_ids.clone()).unwrap_or_default() } else { Vec::new() };
             let prev_wsize = if same_ped { g.as_ref().is_some_and(|p| p.written_size) } else { false };
-            let own_size = loaded.own.or_else(|| g.as_ref().filter(|_| same_ped).and_then(|p| p.own_size)).or_else(|| read_own_size(player));
+            let own_size = loaded
+                .own
+                .or_else(|| g.as_ref().filter(|_| same_ped).and_then(|p| p.own_size))
+                .or_else(|| (!old_size_unrestored).then(|| read_own_size(player)).flatten());
             let base_dofs = prev_base.unwrap_or_else(|| {
                 slots.iter().filter_map(|&(id, s)| read_dof(store, s).map(|v| (id, v))).collect()
             });
@@ -747,6 +759,8 @@ struct OtherLead {
     model: u64,
     /// The controls we changed, with the value each had before.
     own: Vec<(u32, f32)>,
+    own_size: Option<f32>,
+    written_size: bool,
     hold: bp::Hold,
     dresses: u64,
     report_at: Option<u64>,
@@ -756,7 +770,7 @@ struct OtherLead {
 struct Others {
     peds: Vec<OtherLead>,
     /// The saved bodies, read again when `saved_gen` moves.
-    files: Vec<(u64, bp::Overrides)>,
+    files: Vec<(u64, bp::Loaded)>,
     saved_gen: u64,
     scan_at: u64,
     in_cutscene: bool,
@@ -775,7 +789,16 @@ fn other_left(ped: usize, model: u64, own: Vec<(u32, f32)>) {
     }
     let mut o = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
     o.peds.retain(|p| p.ped != ped);
-    o.peds.push(OtherLead { ped, model, own, hold: bp::Hold::new(), dresses: OTHER_DRESSES.load(Relaxed), report_at: None });
+    o.peds.push(OtherLead {
+        ped,
+        model,
+        own,
+        own_size: None,
+        written_size: false,
+        hold: bp::Hold::new(),
+        dresses: OTHER_DRESSES.load(Relaxed),
+        report_at: None,
+    });
 }
 
 fn other_taken(ped: usize, model: u64) -> Vec<(u32, f32)> {
@@ -795,8 +818,7 @@ fn adopt_own(base: &mut Vec<(u32, f32)>, written: &mut Vec<u32>, own: &[(u32, f3
     }
 }
 
-/// Script thread: the saved body controls of the leads who are not played. The whole-body size is left alone, a dress
-/// does not touch it.
+/// Script thread: the saved body controls and safe whole-body size of the leads who are not played.
 fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
     if !open || player < 0x10000 {
         return;
@@ -807,7 +829,7 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
     let saved_gen = SAVED_GEN.load(Relaxed);
     if o.saved_gen != saved_gen {
         o.saved_gen = saved_gen;
-        o.files = [cac_core::LUCIA_KEY, cac_core::JASON_KEY].map(|m| (m, load_file(m).ov)).into();
+        o.files = [cac_core::LUCIA_KEY, cac_core::JASON_KEY].map(|m| (m, load_file(m))).into();
         for p in &mut o.peds {
             p.hold.reset_all();
         }
@@ -832,7 +854,16 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
         o.peds.retain(|p| p.ped == player || live.contains(&(p.ped, p.model)));
         for (ped, model) in live {
             if !o.peds.iter().any(|p| p.ped == ped) {
-                o.peds.push(OtherLead { ped, model, own: Vec::new(), hold: bp::Hold::new(), dresses, report_at: None });
+                o.peds.push(OtherLead {
+                    ped,
+                    model,
+                    own: Vec::new(),
+                    own_size: None,
+                    written_size: false,
+                    hold: bp::Hold::new(),
+                    dresses,
+                    report_at: None,
+                });
             }
         }
     }
@@ -840,7 +871,20 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
         if p.ped == player || p.model == played || model_of(p.ped) != Some(p.model) {
             continue;
         }
-        let Some((_, ov)) = o.files.iter().find(|(m, _)| *m == p.model) else { continue };
+        let Some((_, loaded)) = o.files.iter().find(|(m, _)| *m == p.model) else { continue };
+        let ov = &loaded.ov;
+        if !in_cutscene {
+            if p.own_size.is_none() && !p.written_size {
+                p.own_size = loaded.own.or_else(|| read_own_size(p.ped));
+            }
+            if let Some(sz) = ov.size.and_then(|v| bp::clamp_size(v, p.own_size)).map(|v| bp::safe_size(v, false)) {
+                p.written_size |= write_size(p.ped, sz).changed;
+            } else if p.written_size {
+                if let Some(own) = p.own_size.or(loaded.own) {
+                    p.written_size = !write_size(p.ped, own).complete;
+                }
+            }
+        }
         if ov.ctl.is_empty() && p.own.is_empty() {
             continue;
         }
@@ -881,11 +925,19 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
     }
 }
 
-/// The own values of the controls we changed on the played character, when they are `model`.
+/// The own values of the controls we changed on the played character or unplayed partner, when they are `model`.
 fn player_own_of_written(model: u64) -> Vec<(u32, f32)> {
-    let Ok(g) = PLAYER_ST.try_lock() else { return Vec::new() };
-    let Some(p) = g.as_ref().filter(|p| p.model == model) else { return Vec::new() };
-    p.base.iter().filter(|(id, _)| p.written_ids.contains(id)).copied().collect()
+    if let Ok(g) = PLAYER_ST.try_lock() {
+        if let Some(p) = g.as_ref().filter(|p| p.model == model) {
+            return p.base.iter().filter(|(id, _)| p.written_ids.contains(id)).copied().collect();
+        }
+    }
+    if let Ok(o) = OTHERS.try_lock() {
+        if let Some(p) = o.peds.iter().find(|p| p.model == model && !p.own.is_empty()) {
+            return p.own.clone();
+        }
+    }
+    Vec::new()
 }
 
 /// The played character's own size, as the title made them.
@@ -935,7 +987,11 @@ pub fn chest_morph() -> crate::mesh_patch_logic::ChestMorph {
     }
     if let Ok(pg) = PLAYER_ST.try_lock() {
         if let Some(p) = pg.as_ref() {
-            return build(|id| p.ov.get(id).unwrap_or(0.0));
+            return build(|id| {
+                p.ov.get(id)
+                    .or_else(|| p.base.iter().find(|&&(k, _)| k == id).map(|&(_, v)| v))
+                    .unwrap_or(0.0)
+            });
         }
     }
     crate::mesh_patch_logic::ChestMorph::default()
@@ -994,9 +1050,10 @@ pub fn tick() {
         refused_logged: false,
         small: bp::SmallGate::default(),
     });
-    // Experimental sliders switched: the played character's file is read again under the new limits
+    // Experimental sliders switched: reload both played character and preview copy files under the new limits
     if crate::size_guard::sync_setting() {
         SAVED_GEN.fetch_add(1, Relaxed);
+        RELOAD_PENDING.store(true, Relaxed);
     }
     if RELOAD_PENDING.swap(false, Relaxed) {
         st.dirty_at = None;

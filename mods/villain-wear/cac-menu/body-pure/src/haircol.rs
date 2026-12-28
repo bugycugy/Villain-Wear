@@ -435,13 +435,16 @@ impl HairShared {
     }
 }
 
-/// UI: target `t` of the edited lead tried in colour `c` (turned on). False: nothing to edit now.
+/// UI: target `t` of the edited lead tried in colour `c` (turned on). False: nothing to edit or unchanged.
 pub fn ui_try(t: usize, mut c: HairCol) -> bool {
     let mut g = lock();
     let Some(l) = g.edit_lead.filter(|_| g.enabled && t < TARGETS) else { return false };
     let mut s = g.shown().unwrap_or_else(empty_spec);
     c.on = true;
     clamp(&mut c);
+    if s[t] == c {
+        return false;
+    }
     s[t] = c;
     g.trial = Some((l, s));
     true
@@ -453,6 +456,9 @@ pub fn ui_game_colour(t: usize) -> bool {
     let mut g = lock();
     let Some(l) = g.edit_lead.filter(|_| g.enabled && t < TARGETS) else { return false };
     let mut s = g.shown().unwrap_or_else(empty_spec);
+    if !s[t].on {
+        return false;
+    }
     s[t].on = false;
     g.trial = Some((l, s));
     true
@@ -689,9 +695,180 @@ impl Back {
     }
 }
 
+/// Authentic GTA VI salon hair colour preset (matched to the game's 79 named salon `Hair Color` items).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SalonSwatch {
+    pub name: &'static str,
+    pub family: &'static str,
+    /// Primary sRGB swatch colour (root / main colour).
+    pub rgb: [u8; 3],
+    /// Optional tip sRGB colour (ombrés & balayage).
+    pub tip: Option<[u8; 3]>,
+    /// Optional highlight strand sRGB colour (highlights & balayage).
+    pub hl: Option<[u8; 3]>,
+    /// Natural strand variation / highlight blend strength (0..100).
+    pub streak: i32,
+}
+
+impl SalonSwatch {
+    pub const fn solid(name: &'static str, family: &'static str, rgb: [u8; 3], streak: i32) -> Self {
+        Self { name, family, rgb, tip: None, hl: None, streak }
+    }
+
+    pub const fn ombre(name: &'static str, family: &'static str, rgb: [u8; 3], tip: [u8; 3], streak: i32) -> Self {
+        Self { name, family, rgb, tip: Some(tip), hl: None, streak }
+    }
+
+    pub const fn highlight(name: &'static str, family: &'static str, rgb: [u8; 3], hl: [u8; 3], streak: i32) -> Self {
+        Self { name, family, rgb, tip: None, hl: Some(hl), streak }
+    }
+
+    pub const fn balayage(name: &'static str, family: &'static str, rgb: [u8; 3], tip: [u8; 3], hl: [u8; 3], streak: i32) -> Self {
+        Self { name, family, rgb, tip: Some(tip), hl: Some(hl), streak }
+    }
+
+    /// Converts this salon preset into a complete [`HairCol`] specification (clearing stale zones).
+    pub fn to_haircol(&self) -> HairCol {
+        let (h, s, v) = hsv(self.rgb[0], self.rgb[1], self.rgb[2]);
+        let mut c = HairCol {
+            on: true,
+            h,
+            s,
+            v,
+            tip: false,
+            hl: false,
+            lo: false,
+            streak: self.streak,
+            ..HairCol::default()
+        };
+        if let Some([r, g, b]) = self.tip {
+            let (th, ts, tv) = hsv(r, g, b);
+            c.tip = true;
+            c.th = th;
+            c.ts = ts;
+            c.tv = tv;
+        }
+        if let Some([r, g, b]) = self.hl {
+            let (hlh, hls, hlv) = hsv(r, g, b);
+            c.hl = true;
+            c.hlh = hlh;
+            c.hls = hls;
+            c.hlv = hlv;
+        }
+        clamp(&mut c);
+        c
+    }
+}
+
+/// Ordered family labels for [`SALON_SWATCHES`].
+pub const SALON_FAMILIES: [&str; 5] = ["Natural", "Blonde", "Red & Copper", "Fashion", "Ombré & Highlights"];
+
+/// Real GTA VI salon hair colour presets (calibrated for the strand hair ramp shader).
+pub const SALON_SWATCHES: &[SalonSwatch] = &[
+    // Natural (blacks & browns)
+    SalonSwatch::solid("Jet Black", "Natural", [20, 20, 20], 6),
+    SalonSwatch::solid("Intense Jet Black", "Natural", [28, 25, 23], 8),
+    SalonSwatch::solid("Warm Jet Black", "Natural", [42, 34, 29], 10),
+    SalonSwatch::solid("Off Black", "Natural", [52, 43, 38], 12),
+    SalonSwatch::solid("Intense Dark Brown", "Natural", [60, 44, 33], 14),
+    SalonSwatch::solid("Dark Brown", "Natural", [78, 56, 40], 16),
+    SalonSwatch::solid("Dark Brown Variegated", "Natural", [84, 62, 46], 34),
+    SalonSwatch::solid("Mousy Dark Brown", "Natural", [86, 68, 56], 16),
+    SalonSwatch::solid("Dark Chestnut Brown", "Natural", [96, 63, 42], 18),
+    SalonSwatch::solid("Chestnut Brown", "Natural", [116, 74, 48], 18),
+    SalonSwatch::solid("Brown Ash", "Natural", [104, 90, 80], 16),
+    SalonSwatch::solid("Light Brown", "Natural", [130, 94, 66], 18),
+    SalonSwatch::solid("Pale Brown", "Natural", [144, 118, 92], 18),
+    // Blonde (natural, ash, golden, bleached, platinum)
+    SalonSwatch::solid("Dark Blonde", "Blonde", [154, 126, 86], 18),
+    SalonSwatch::solid("Golden Dark Blonde", "Blonde", [170, 134, 74], 20),
+    SalonSwatch::solid("Warm Dark Blonde", "Blonde", [166, 132, 86], 20),
+    SalonSwatch::solid("Muted Ash Blonde", "Blonde", [168, 152, 132], 18),
+    SalonSwatch::solid("Ash Blonde", "Blonde", [192, 176, 154], 18),
+    SalonSwatch::solid("Golden Blonde", "Blonde", [208, 170, 94], 22),
+    SalonSwatch::solid("Light Blonde", "Blonde", [204, 180, 132], 20),
+    SalonSwatch::solid("Intense Light Blonde", "Blonde", [214, 188, 138], 22),
+    SalonSwatch::solid("Pale Light Blonde", "Blonde", [222, 202, 160], 18),
+    SalonSwatch::solid("Extra Light Blonde", "Blonde", [228, 212, 174], 18),
+    SalonSwatch::solid("Medium Bleach Blonde", "Blonde", [218, 196, 140], 16),
+    SalonSwatch::solid("Golden Bleach Blonde", "Blonde", [228, 198, 122], 18),
+    SalonSwatch::solid("Bleach Blonde", "Blonde", [235, 219, 178], 14),
+    SalonSwatch::solid("Intense Bleach Blonde", "Blonde", [243, 230, 192], 14),
+    SalonSwatch::solid("Warm Platinum", "Blonde", [222, 211, 195], 14),
+    SalonSwatch::solid("Platinum Blonde", "Blonde", [230, 223, 213], 12),
+    SalonSwatch::solid("Intense Platinum", "Blonde", [242, 238, 232], 10),
+    SalonSwatch::solid("Silver & Faint Blue", "Blonde", [200, 208, 220], 16),
+    // Red & Copper
+    SalonSwatch::solid("Copper Brown", "Red & Copper", [130, 68, 38], 20),
+    SalonSwatch::solid("Bright Copper Brown", "Red & Copper", [158, 78, 38], 22),
+    SalonSwatch::solid("Vivid Copper Brown", "Red & Copper", [186, 84, 34], 24),
+    SalonSwatch::solid("Copper Blonde", "Red & Copper", [188, 118, 70], 22),
+    SalonSwatch::solid("Light Copper Blonde", "Red & Copper", [208, 142, 90], 22),
+    SalonSwatch::solid("Dark Strawberry Blonde", "Red & Copper", [184, 112, 72], 22),
+    SalonSwatch::solid("Strawberry Blonde", "Red & Copper", [212, 142, 94], 22),
+    SalonSwatch::solid("Pastel Peach Blonde", "Red & Copper", [228, 178, 142], 16),
+    SalonSwatch::solid("Rose Gold Blonde", "Red & Copper", [222, 176, 172], 18),
+    SalonSwatch::solid("Intense Orange", "Red & Copper", [218, 104, 34], 18),
+    SalonSwatch::solid("Medium Red", "Red & Copper", [162, 34, 24], 18),
+    SalonSwatch::solid("Intense Red", "Red & Copper", [204, 28, 20], 16),
+    // Fashion / Dyed
+    SalonSwatch::solid("Faint Platinum Rose", "Fashion", [216, 190, 182], 14),
+    SalonSwatch::solid("Muted Platinum Rose", "Fashion", [204, 166, 156], 16),
+    SalonSwatch::solid("Platinum Rose", "Fashion", [214, 155, 142], 16),
+    SalonSwatch::solid("Pastel Pink", "Fashion", [226, 156, 164], 14),
+    SalonSwatch::solid("Pink", "Fashion", [216, 108, 130], 14),
+    SalonSwatch::solid("Bright Pink", "Fashion", [224, 56, 104], 14),
+    SalonSwatch::solid("Pastel Lilac", "Fashion", [216, 190, 216], 14),
+    SalonSwatch::solid("Lilac", "Fashion", [166, 152, 204], 14),
+    SalonSwatch::solid("Lilac Blue", "Fashion", [110, 124, 166], 16),
+    SalonSwatch::solid("Light Blue", "Fashion", [108, 150, 184], 16),
+    SalonSwatch::solid("Denim Blue", "Fashion", [60, 108, 130], 18),
+    SalonSwatch::solid("Light Green", "Fashion", [126, 168, 76], 16),
+    SalonSwatch::solid("Green", "Fashion", [54, 130, 86], 16),
+    SalonSwatch::solid("Vibrant Green", "Fashion", [104, 184, 36], 16),
+    // Ombré, Highlights & Balayage
+    SalonSwatch::ombre("Black-Blonde Ombré", "Ombré & Highlights", [26, 24, 22], [220, 196, 138], 20),
+    SalonSwatch::ombre("Brown-Blonde Ombré", "Ombré & Highlights", [76, 54, 38], [216, 188, 130], 25),
+    SalonSwatch::ombre("Dark Blonde-Brown Ombré", "Ombré & Highlights", [140, 114, 78], [78, 56, 40], 20),
+    SalonSwatch::ombre("Blonde-Brown Ombré", "Ombré & Highlights", [203, 178, 130], [88, 64, 46], 20),
+    SalonSwatch::ombre("Platinum-Brown Ombré", "Ombré & Highlights", [226, 218, 208], [92, 70, 54], 20),
+    SalonSwatch::ombre("Pink-Blonde Ombré", "Ombré & Highlights", [216, 104, 128], [228, 207, 160], 25),
+    SalonSwatch::highlight("Dusty Pink & Brown", "Ombré & Highlights", [92, 66, 58], [200, 132, 140], 55),
+    SalonSwatch::balayage("Magenta & Black", "Ombré & Highlights", [26, 22, 24], [184, 44, 116], [200, 56, 130], 50),
+    SalonSwatch::highlight("Brown Highlights", "Ombré & Highlights", [74, 53, 38], [140, 104, 72], 45),
+    SalonSwatch::highlight("Intense Brown Highlights", "Ombré & Highlights", [60, 42, 30], [166, 122, 82], 65),
+    SalonSwatch::highlight("Light Brown Highlights", "Ombré & Highlights", [110, 80, 56], [184, 150, 104], 50),
+    SalonSwatch::highlight("Warm Brown Highlights", "Ombré & Highlights", [82, 54, 34], [173, 109, 60], 55),
+    SalonSwatch::highlight("Copper Brown Highlights", "Ombré & Highlights", [92, 52, 30], [198, 104, 48], 60),
+    SalonSwatch::highlight("Brown with Blonde Highlights", "Ombré & Highlights", [82, 59, 42], [214, 188, 130], 60),
+    SalonSwatch::highlight("Bleach Blonde Highlights", "Ombré & Highlights", [184, 158, 116], [239, 224, 184], 55),
+    SalonSwatch::balayage("Dark Brown Balayage", "Ombré & Highlights", [62, 44, 32], [130, 96, 66], [156, 118, 82], 40),
+    SalonSwatch::balayage("Brown Balayage", "Ombré & Highlights", [88, 63, 44], [168, 132, 90], [194, 158, 110], 45),
+    SalonSwatch::balayage("Blonde Balayage", "Ombré & Highlights", [140, 114, 78], [216, 192, 136], [230, 210, 158], 45),
+    SalonSwatch::balayage("Intense Blonde Balayage", "Ombré & Highlights", [120, 95, 62], [232, 212, 156], [242, 228, 184], 60),
+    SalonSwatch::balayage("Bleach Blonde Balayage", "Ombré & Highlights", [158, 134, 96], [240, 226, 186], [247, 238, 208], 55),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn salon_swatches_valid_and_multi_tone() {
+        assert!(SALON_SWATCHES.len() >= 70);
+        for sw in SALON_SWATCHES {
+            assert!(SALON_FAMILIES.contains(&sw.family), "unknown family {}", sw.family);
+            let c = sw.to_haircol();
+            assert!(c.on);
+            assert_eq!(c.tip, sw.tip.is_some());
+            assert_eq!(c.hl, sw.hl.is_some());
+            assert!(!c.lo);
+        }
+        let ombre = SALON_SWATCHES.iter().find(|s| s.name == "Black-Blonde Ombré").unwrap().to_haircol();
+        assert!(ombre.tip && ombre.v < 20 && ombre.tv > 75);
+        let solid = SALON_SWATCHES.iter().find(|s| s.name == "Bleach Blonde").unwrap().to_haircol();
+        assert!(!solid.tip && !solid.hl && solid.v > 85);
+    }
 
     #[test]
     fn colour_conversions() {

@@ -110,6 +110,7 @@ pub fn install(base: usize) {
 
 /// Unhooks the item-definitions lookup hook on unload.
 pub fn unload() {
+    UNLOADING.store(true, Release);
     DONE.store(true, Release);
     if let Ok(mut g) = HOOK.try_lock() {
         match g.take() {
@@ -121,6 +122,10 @@ pub fn unload() {
             }
             None => {}
         }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while BUSY.load(Acquire) != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
     }
 }
 
@@ -135,43 +140,59 @@ pub fn tick() {
 }
 
 const DEFS_T: usize = l::DEFS;
+static UNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct BusyGuard;
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, AcqRel);
+    }
+}
 
 unsafe extern "win64" fn lookup_entered(regs: *mut Regs) {
-    if DONE.load(Acquire) {
-        return;
-    }
-    let key = unsafe { (*regs).rdx } as u32;
-    let now = now_ms();
-    let npc_asked = NPC_KEYS.get().is_some_and(|k| k.contains(&key));
-    if !npc_asked && now.saturating_sub(LAST_CHECK.load(Relaxed)) < CHECK_MS {
-        return;
-    }
-    LAST_CHECK.store(now, Relaxed);
-    // never wait on a game thread: another lookup is extending
-    let Ok(mut g) = STATE.try_lock() else { return };
-    let st = g.get_or_insert_with(State::default);
-    let base = BASE.load(Relaxed);
-    let Some((_, _, n)) = place(base, &l::TABLES[DEFS_T]) else { return };
-    let Some(cat) = crate::catalog() else { return };
-    let npc = NPC_KEYS.get_or_init(|| {
-        cat.iter_ids().filter(|id| cat.get(*id).is_some_and(|i| i.sources.has(cac_core::Sources::EXTENDEDSHOPS))).collect()
-    });
-    let asked = npc.contains(&key) && n > l::DEFS_FILLED;
-    let steady = l::steady(&mut st.last, n, now);
-    if !steady && !asked {
-        return;
-    }
-    if !steady {
-        crate::log(&format!("npc items: the game asked for NPC kit {key:08x} before the tables were steady (a saved game being read?): extending now"));
-    }
-    if crate::guard::guarded(|| extend_all(base, st, cat, npc)).is_err() {
-        crate::log("npc items: a fault while extending, left off for this session");
-        DONE.store(true, Release);
-        return;
-    }
-    if st.done[DEFS_T] {
-        DONE.store(true, Release);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if UNLOADING.load(Acquire) || DONE.load(Acquire) {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) || DONE.load(Acquire) {
+            return;
+        }
+        let key = unsafe { (*regs).rdx } as u32;
+        let now = now_ms();
+        let npc_asked = NPC_KEYS.get().is_some_and(|k| k.contains(&key));
+        if !npc_asked && now.saturating_sub(LAST_CHECK.load(Relaxed)) < CHECK_MS {
+            return;
+        }
+        LAST_CHECK.store(now, Relaxed);
+        // never wait on a game thread: another lookup is extending
+        let Ok(mut g) = STATE.try_lock() else { return };
+        let st = g.get_or_insert_with(State::default);
+        let base = BASE.load(Relaxed);
+        let Some((_, _, n)) = place(base, &l::TABLES[DEFS_T]) else { return };
+        let Some(cat) = crate::catalog() else { return };
+        let npc = NPC_KEYS.get_or_init(|| {
+            cat.iter_ids().filter(|id| cat.get(*id).is_some_and(|i| i.sources.has(cac_core::Sources::EXTENDEDSHOPS))).collect()
+        });
+        let asked = npc.contains(&key) && n > l::DEFS_FILLED;
+        let steady = l::steady(&mut st.last, n, now);
+        if !steady && !asked {
+            return;
+        }
+        if !steady {
+            crate::log(&format!("npc items: the game asked for NPC kit {key:08x} before the tables were steady (a saved game being read?): extending now"));
+        }
+        if crate::guard::guarded(|| extend_all(base, st, cat, npc)).is_err() {
+            crate::log("npc items: a fault while extending, left off for this session");
+            DONE.store(true, Release);
+            return;
+        }
+        if st.done[DEFS_T] {
+            DONE.store(true, Release);
+        }
+    }));
 }
 
 fn extend_all(base: usize, st: &mut State, cat: &cac_core::Catalog, npc: &std::collections::HashSet<u32>) {

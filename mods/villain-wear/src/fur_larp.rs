@@ -25,6 +25,8 @@ const PACKS: &str = "packs.rpf";
 const LARP_ID: &str = "LARP";
 
 static SETTLED: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static WATCH_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// The merged copy files, by file name; set once, before SETTLED.
 static MERGED: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();
 static SERVED: AtomicU64 = AtomicU64::new(0);
@@ -51,19 +53,37 @@ pub fn begin(furcopies: Option<&Path>) {
         SETTLED.store(true, Release);
         return;
     };
-    if host.world().watch_files(&WATCHER, 0).is_none() {
+    let Some(handle) = host.world().watch_files(&WATCHER, 0) else {
         log("the host refused the file watcher: the copies keep their own shape");
         SETTLED.store(true, Release);
         return;
-    }
+    };
+    WATCH_HANDLE.store(handle, Release);
     std::thread::spawn(move || {
+        if STOPPING.load(Acquire) {
+            SETTLED.store(true, Release);
+            return;
+        }
         let made = std::panic::catch_unwind(|| merge_copies(&mods, &game, &dir)).unwrap_or_else(|_| {
             log("making the merged copies failed: the copies keep their own shape");
             Vec::new()
         });
-        let _ = MERGED.set(made.into_iter().map(|(f, b, _)| (f, b)).collect());
+        if !STOPPING.load(Acquire) {
+            let _ = MERGED.set(made.into_iter().map(|(f, b, _)| (f, b)).collect());
+        }
         SETTLED.store(true, Release);
     });
+}
+
+/// Unregisters PengVIn's file watcher on mod shutdown so the host never invokes unloaded callbacks.
+pub fn shutdown() {
+    STOPPING.store(true, Release);
+    let h = WATCH_HANDLE.swap(0, AcqRel);
+    if h != 0 {
+        if let Some(host) = crate::host() {
+            host.world().unwatch_files(h);
+        }
+    }
 }
 
 /// LARP's mods folder and the game's folder, when LARP is on.
@@ -121,7 +141,8 @@ fn game_folder() -> Result<PathBuf, String> {
     };
     let mut buf = [0u16; 1024];
     // SAFETY: a null module asks for the title's own path; the buffer holds 1024 units.
-    let len = unsafe { mfn(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let len = crate::guard::guarded(|| unsafe { mfn(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) })
+        .map_err(|_| "GetModuleFileNameW faulted".to_string())? as usize;
     if len == 0 || len >= buf.len() {
         return Err("GetModuleFileNameW gave no path".into());
     }
@@ -129,13 +150,14 @@ fn game_folder() -> Result<PathBuf, String> {
     let name = fl::base_name(&path).to_string();
     let wide: Vec<u16> = buf[..len].iter().copied().chain([0]).collect();
     // SAFETY: a nul-terminated path, read-only, existing file only.
-    let h = unsafe { create(wide.as_ptr(), 0x8000_0000, 1, std::ptr::null(), 3, 0x80, std::ptr::null_mut()) };
+    let h = crate::guard::guarded(|| unsafe { create(wide.as_ptr(), 0x8000_0000, 1, std::ptr::null(), 3, 0x80, std::ptr::null_mut()) })
+        .map_err(|_| "CreateFileW faulted".to_string())?;
     if h.is_null() || h as usize == usize::MAX {
         return Err(format!("{path} could not be opened"));
     }
     let found = fl::opened_as(Path::new("/proc/self/fd"), &name);
     // SAFETY: the handle came from the title's CreateFileW and is closed once.
-    unsafe { close(h) };
+    let _ = crate::guard::guarded(|| unsafe { close(h) });
     found?.parent().map(Path::to_path_buf).ok_or_else(|| "the title's file has no folder".into())
 }
 
@@ -208,72 +230,90 @@ pub fn merge_copies(mods: &Path, game: &Path, dir: &Path) -> Vec<(String, Vec<u8
 
 /// The title opened a file: a merged copy file (by name and size) is claimed.
 unsafe extern "C" fn on_open(_user: usize, path: *const u8, len: usize, file_len: u64) -> u64 {
-    let Some(m) = MERGED.get() else { return 0 };
-    if path.is_null() {
+    if STOPPING.load(Acquire) {
         return 0;
     }
-    // SAFETY: the host lends the path for this call.
-    let Ok(p) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path, len) }) else { return 0 };
-    let name = fl::base_name(p);
-    m.iter().position(|(n, b)| n.eq_ignore_ascii_case(name) && b.len() as u64 == file_len).map_or(0, |i| i as u64 + 1)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(m) = MERGED.get() else { return 0 };
+        if path.is_null() {
+            return 0;
+        }
+        // SAFETY: the host lends the path for this call.
+        let Ok(p) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path, len) }) else { return 0 };
+        let name = fl::base_name(p);
+        m.iter().position(|(n, b)| n.eq_ignore_ascii_case(name) && b.len() as u64 == file_len).map_or(0, |i| i as u64 + 1)
+    }))
+    .unwrap_or(0)
 }
 
 /// Before a read of a claimed copy: skip redundant disk I/O for uncompressed reads fully covered by our in-memory
 /// merged copy (the host passes `cookie = 1` straight to `after_read` to fill `out` from `MERGED`).
 unsafe extern "C" fn before_read(_user: usize, token: u64, read: *const ReadInfo) -> pengvin_mod::events::ReadPlan {
     use pengvin_mod::events::ReadPlan;
-    let Some((_, b)) = MERGED.get().and_then(|m| m.get((token as usize).wrapping_sub(1))) else {
-        return ReadPlan::as_usual(0);
-    };
-    if read.is_null() {
+    if STOPPING.load(Acquire) {
         return ReadPlan::as_usual(0);
     }
-    // SAFETY: the host lends `read` for this call.
-    let r = unsafe { &*read };
-    if r.compression == COMPRESSION_NONE {
-        if let Ok(off) = usize::try_from(r.offset) {
-            if off <= b.len() {
-                return ReadPlan::skip(1);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some((_, b)) = MERGED.get().and_then(|m| m.get((token as usize).wrapping_sub(1))) else {
+            return ReadPlan::as_usual(0);
+        };
+        if read.is_null() {
+            return ReadPlan::as_usual(0);
+        }
+        // SAFETY: the host lends `read` for this call.
+        let r = unsafe { &*read };
+        if r.compression == COMPRESSION_NONE {
+            if let Ok(off) = usize::try_from(r.offset) {
+                if off <= b.len() {
+                    return ReadPlan::skip(1);
+                }
             }
         }
-    }
-    ReadPlan::as_usual(0)
+        ReadPlan::as_usual(0)
+    }))
+    .unwrap_or_else(|_| ReadPlan::as_usual(0))
 }
 
 /// After a read of a claimed copy: the merged bytes over the read's range (stored reads only; the copies are stored).
 unsafe extern "C" fn after_read(_user: usize, token: u64, read: *const ReadInfo, out: *mut u8, out_len: usize, filled: usize, cookie: u64) -> i64 {
     let served = filled as i64;
-    let Some((_, b)) = MERGED.get().and_then(|m| m.get((token as usize).wrapping_sub(1))) else { return served };
-    if read.is_null() || out.is_null() {
+    if STOPPING.load(Acquire) {
         return served;
     }
-    // SAFETY: the host lends the read for this call.
-    let r = unsafe { &*read };
-    if r.compression != COMPRESSION_NONE {
-        if !SAID_PACKED.swap(true, Relaxed) {
-            log("a copy file was read packed: served as it is");
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some((_, b)) = MERGED.get().and_then(|m| m.get((token as usize).wrapping_sub(1))) else { return served };
+        if read.is_null() || out.is_null() {
+            return served;
         }
-        return served;
-    }
-    let Ok(off) = usize::try_from(r.offset) else { return served };
-    let want = if cookie == 1 {
-        let req = usize::try_from(r.destination_size).unwrap_or(out_len);
-        out_len.min(req)
-    } else {
-        filled.min(out_len)
-    };
-    let end = off.saturating_add(want).min(b.len());
-    if off < end {
-        // SAFETY: `out` holds `out_len` bytes and `end - off` <= `want <= out_len`.
-        unsafe { std::ptr::copy_nonoverlapping(b[off..end].as_ptr(), out, end - off) };
-        SERVED.fetch_add(1, Relaxed);
-        if cookie == 1 {
-            return (end - off) as i64;
+        // SAFETY: the host lends the read for this call.
+        let r = unsafe { &*read };
+        if r.compression != COMPRESSION_NONE {
+            if !SAID_PACKED.swap(true, Relaxed) {
+                log("a copy file was read packed: served as it is");
+            }
+            return served;
         }
-    } else if cookie == 1 {
-        return 0;
-    }
-    served
+        let Ok(off) = usize::try_from(r.offset) else { return served };
+        let want = if cookie == 1 {
+            let req = usize::try_from(r.destination_size).unwrap_or(out_len);
+            out_len.min(req)
+        } else {
+            filled.min(out_len)
+        };
+        let end = off.saturating_add(want).min(b.len());
+        if off < end {
+            // SAFETY: `out` holds `out_len` bytes and `end - off` <= `want <= out_len`.
+            unsafe { std::ptr::copy_nonoverlapping(b[off..end].as_ptr(), out, end - off) };
+            SERVED.fetch_add(1, Relaxed);
+            if cookie == 1 {
+                return (end - off) as i64;
+            }
+        } else if cookie == 1 {
+            return 0;
+        }
+        served
+    }))
+    .unwrap_or(served)
 }
 
 static WATCHER: FileWatcher = FileWatcher { size: FileWatcher::SIZE_V1, on_open: Some(on_open), on_close: None, before_read: Some(before_read), on_object: None, after_read: Some(after_read) };

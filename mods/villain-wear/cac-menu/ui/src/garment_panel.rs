@@ -166,7 +166,11 @@ impl GarmentPanel {
         true
     }
 
-    /// Pad / keyboard: Up / Down walk the files then Make, A picks or makes. True when used here.
+    pub fn at_top(&self) -> bool {
+        self.focus == 0
+    }
+
+    /// Pad / keyboard: Up / Down walk the files then Make, Left / Right step Wear/Remove, A picks or makes.
     pub fn key(&mut self, view: Rect, k: Key, ctx: &Ctx) -> bool {
         let (n, nm) = {
             let s = gs::lock();
@@ -178,6 +182,8 @@ impl GarmentPanel {
         match k {
             Key::Up => self.focus = self.focus.saturating_sub(1),
             Key::Down => self.focus = (self.focus + 1).min(last),
+            Key::Left if self.focus > n && (self.focus - n - 1) % 2 == 1 => self.focus -= 1,
+            Key::Right if self.focus > n && (self.focus - n - 1) % 2 == 0 && self.focus < last => self.focus += 1,
             Key::Accept if self.focus < n => {
                 let s = gs::lock();
                 self.p.pick(&s, self.focus);
@@ -264,6 +270,13 @@ impl GarmentPanel {
                     g.stroke(b.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
                 }
             }
+        }
+        if l.content_h > view.h + 0.5 && view.h > 20.0 {
+            let track = Rect::new(view.right() - 12.0, view.y + 8.0, 4.0, (view.h - 16.0).max(16.0));
+            g.rrect(track, 2.0, STEEL.faded(0.5));
+            let th = (view.h / l.content_h * track.h).max(36.0).min(track.h);
+            let ty = track.y + (self.p.scroll / (l.content_h - view.h)).clamp(0.0, 1.0) * (track.h - th);
+            g.rrect(Rect::new(track.x, ty, 4.0, th), 2.0, MIST_DIM);
         }
         g.unclip();
     }

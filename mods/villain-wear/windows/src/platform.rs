@@ -68,6 +68,9 @@ pub(crate) mod tex {
     pub(crate) fn bump_custom_bc7(name_hash: u64) -> bool {
         crate::tex_native::bump_custom_bc7(name_hash)
     }
+    pub(crate) fn on_save_load() {
+        crate::tex_native::on_save_load();
+    }
 }
 
 /// The native iris patch (`iris_native`): eye colours on Windows.
@@ -82,6 +85,9 @@ pub(crate) mod iris {
     }
     pub(crate) fn set_want(model: u64, rgb: Option<[u8; 3]>, is_preview: bool) {
         crate::iris_native::set_want(model, rgb, is_preview);
+    }
+    pub(crate) fn on_save_load() {
+        crate::iris_native::on_save_load();
     }
 }
 

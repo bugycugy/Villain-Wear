@@ -443,8 +443,10 @@ fn note_pad_vendor(pad: *mut c_void) {
         }
         let Some(f) = (unsafe { GetProcAddress(sdl, b"SDL_GetGamepadVendor\0".as_ptr()) }) else { return };
         // SAFETY: SDL_GetGamepadVendor(SDL_Gamepad*) -> Uint16, given the pad pointer the game itself just polled.
-        let v = unsafe { std::mem::transmute::<_, SdlVendorFn>(f)(pad) } as u32;
-        PAD_VENDOR.store(v | 0x1_0000, Relaxed);
+        let Ok(v) = crate::guard::guarded(|| unsafe { std::mem::transmute::<_, SdlVendorFn>(f)(pad) }) else {
+            return;
+        };
+        PAD_VENDOR.store(u32::from(v) | 0x1_0000, Relaxed);
     }));
 }
 
@@ -460,32 +462,48 @@ pub fn poll_sdl_pad() {
     let (Some(btn), Some(axis)) = (real!(REAL_SDL_BUTTON, SdlButtonFn), real!(REAL_SDL_AXIS, SdlAxisFn)) else { return };
     let Some((focus, sink)) = ctx() else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // every open pad, OR-ed: the game polls more than one SDL pad, and our per-call writes from its polling
-        // flickered between them (owner 2026-12-10: D-pad, LB and RB needed several presses)
-        let mut pads = open_sdl_pads();
-        if pads.is_empty() {
-            let seen = PAD_SEEN.load(Relaxed) as *mut c_void;
-            if seen.is_null() {
-                return;
+        // Every open pad, OR-ed: the game polls more than one SDL pad, and our per-call writes from its polling
+        // flickered between them (owner 2026-12-10: D-pad, LB and RB needed several presses).
+        // Only fall back to `PAD_SEEN` when `SDL_GetGamepads` is absent; when it succeeded with 0 pads, the
+        // previously seen pointer may be freed after disconnect (UAF).
+        let pads = match open_sdl_pads() {
+            Some(list) => {
+                if list.is_empty() {
+                    PAD_SEEN.store(0, Relaxed);
+                    return;
+                }
+                list
             }
-            pads.push(seen);
-        }
+            None => {
+                let seen = PAD_SEEN.load(Relaxed) as *mut c_void;
+                if seen.is_null() {
+                    return;
+                }
+                vec![seen]
+            }
+        };
         let mut mask = 0u32;
         let mut axes = [0i16; 6];
-        for &pad in &pads {
-            for b in 0..=14 {
-                // SAFETY: SDL_GetGamepadButton(SDL_Gamepad*, button) on a pad SDL lists as open.
-                if unsafe { btn(pad, b) } {
-                    mask |= 1 << b;
+        let polled = crate::guard::guarded(|| {
+            for &pad in &pads {
+                for b in 0..=14 {
+                    // SAFETY: SDL_GetGamepadButton(SDL_Gamepad*, button) on a pad SDL lists as open.
+                    if unsafe { btn(pad, b) } {
+                        mask |= 1 << b;
+                    }
+                }
+                for (a, slot) in axes.iter_mut().enumerate() {
+                    // SAFETY: SDL_GetGamepadAxis(SDL_Gamepad*, axis), same pad.
+                    let v = unsafe { axis(pad, a as i32) };
+                    if v.unsigned_abs() > slot.unsigned_abs() {
+                        *slot = v;
+                    }
                 }
             }
-            for (a, slot) in axes.iter_mut().enumerate() {
-                // SAFETY: SDL_GetGamepadAxis(SDL_Gamepad*, axis), same pad.
-                let v = unsafe { axis(pad, a as i32) };
-                if v.unsigned_abs() > slot.unsigned_abs() {
-                    *slot = v;
-                }
-            }
+        });
+        if polled.is_err() {
+            PAD_SEEN.store(0, Relaxed);
+            return;
         }
         sink.set_sdl_mask(mask);
         for (a, v) in axes.iter().enumerate() {
@@ -505,18 +523,22 @@ type SdlGetGamepadsFn = unsafe extern "C" fn(*mut i32) -> *mut u32;
 type SdlGamepadFromIdFn = unsafe extern "C" fn(u32) -> *mut c_void;
 type SdlFreeFn = unsafe extern "C" fn(*mut c_void);
 
-/// The SDL pads the game has open (SDL_GetGamepads + SDL_GetGamepadFromID, which only returns opened pads).
-fn open_sdl_pads() -> Vec<*mut c_void> {
-    let mut out = Vec::new();
+/// The SDL pads the game has open (`SDL_GetGamepads` + `SDL_GetGamepadFromID`, which only returns opened pads).
+/// Returns `None` ONLY when `SDL_GetGamepads`/`SDL_GetGamepadFromID`/`SDL_free` symbols are absent from `SDL3.dll`;
+/// returns `Some(vec)` when `SDL3.dll` is not loaded or `SDL_GetGamepads` was queried (including 0 open pads).
+fn open_sdl_pads() -> Option<Vec<*mut c_void>> {
     // SAFETY: documented calls with static NUL-terminated names.
     let sdl = unsafe { GetModuleHandleW(SDL3_W.as_ptr()) };
     if sdl.is_null() {
-        return out;
+        return Some(Vec::new());
     }
     let f = |n: &[u8]| unsafe { GetProcAddress(sdl, n.as_ptr()) };
-    let (Some(list), Some(from), Some(free)) = (f(b"SDL_GetGamepads\0"), f(b"SDL_GetGamepadFromID\0"), f(b"SDL_free\0")) else { return out };
-    // SAFETY: SDL3 signatures; the id array is SDL-allocated and freed with SDL_free.
-    unsafe {
+    let (Some(list), Some(from), Some(free)) = (f(b"SDL_GetGamepads\0"), f(b"SDL_GetGamepadFromID\0"), f(b"SDL_free\0")) else {
+        return None;
+    };
+    let mut out = Vec::new();
+    // SAFETY: SDL3 signatures; the id array is SDL-allocated and freed with SDL_free; guarded against faults.
+    let ok = crate::guard::guarded(|| unsafe {
         let (list, from, free) = (
             std::mem::transmute::<_, SdlGetGamepadsFn>(list),
             std::mem::transmute::<_, SdlGamepadFromIdFn>(from),
@@ -525,7 +547,7 @@ fn open_sdl_pads() -> Vec<*mut c_void> {
         let mut n = 0i32;
         let ids = list(&mut n);
         if ids.is_null() {
-            return out;
+            return;
         }
         for i in 0..n.clamp(0, 16) as usize {
             let pad = from(*ids.add(i));
@@ -534,8 +556,12 @@ fn open_sdl_pads() -> Vec<*mut c_void> {
             }
         }
         free(ids as *mut c_void);
+    })
+    .is_ok();
+    if !ok {
+        out.clear();
     }
-    out
+    Some(out)
 }
 
 unsafe extern "C" fn h_sdl_button(pad: *mut c_void, button: i32) -> bool {
@@ -2035,9 +2061,13 @@ mod button_bit_tests {
     }
 }
 
-/// Shift as the sink saw it (PengVIn asks the host's key state).
+const VK_SHIFT: u16 = 0x10;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+
+/// Shift from the sink or live `GetAsyncKeyState(VK_SHIFT / VK_LSHIFT / VK_RSHIFT)` (parity with PengVIn).
 pub fn shift_held(sink: &InputSink) -> bool {
-    sink.shift()
+    sink.shift() || real_key_down(VK_SHIFT) || real_key_down(VK_LSHIFT) || real_key_down(VK_RSHIFT)
 }
 
 /// Title input is blocked by the hooked imports themselves while the studio owns focus; nothing to renew per frame.
