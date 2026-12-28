@@ -163,8 +163,9 @@ impl App {
                     Tab::Face => self.face_sliders.at_top(),
                     Tab::Eyes => self.eye_sliders.at_top(),
                     Tab::Settings => self.settings.at_top(),
-                    // the Models / studio entries sit above the first control (the target block), so Up from that block reaches them first
-                    Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Models | Ctl::Studio)),
+                    Tab::Voice => self.voice.at_top(),
+                    // WHO YOU EDIT sits at the top of Character, so Up from it reaches the TopBar
+                    Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Target(_))),
                     _ => false,
                 };
                 if *k == Key::Up && top {
@@ -268,6 +269,14 @@ impl App {
                 let base = self.garment_base();
                 let ctx = crate::garment_panel::Ctx { base: base.as_ref(), body: self.body };
                 if self.garment.key(self.geo.grid, *k, &ctx) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            // Voice pack switcher (pad / keyboard): Up / Down / Accept
+            if self.tab == Tab::Voice && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Accept) {
+                self.device = Device::Pad;
+                if self.voice.key(self.geo.grid, *k) {
                     self.dirty = true;
                     continue;
                 }
@@ -453,6 +462,13 @@ impl App {
             }
         }
         self.wear_made_garment();
+        if self.tab == Tab::Voice && !self.panel_open {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.voice.update(self.geo.grid, m, input.click, input.wheel);
+            if body_used {
+                self.dirty = true;
+            }
+        }
         if self.tab == Tab::Animations && !self.panel_open {
             let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
             body_used = self.anims.update(self.geo.grid, m, input.click, input.wheel);
@@ -570,6 +586,7 @@ impl App {
             Tab::Addon => self.addon_visible(),
             Tab::Skin => crate::body_panel::skin_enabled() || self.tab == Tab::Skin,
             Tab::Garment => cac_core::garment_studio::enabled() || self.tab == Tab::Garment,
+            Tab::Voice => cac_core::voice::available() || self.tab == Tab::Voice,
             Tab::Fur => !self.fur.is_empty() && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::SHOW_FUR_TAB),
             _ => true,
         }

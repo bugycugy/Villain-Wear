@@ -83,6 +83,8 @@ pub enum Tab {
     Fur,
     /// Garment Studio (garment_panel; on the rail only while `garment_studio = on`).
     Garment,
+    /// Villain-Voice pack switcher (voice_panel; shown on the rail only when VillainVoice is installed).
+    Voice,
     /// Options (settings_panel; cac_core::menu_settings, owner 12-11): last on the rail.
     Settings,
 }
@@ -90,7 +92,7 @@ pub enum Tab {
 /// Height kept under the tabs for the controller note (LB / RB).
 pub const RAIL_NOTE_H: f32 = 96.0;
 
-pub const TABS: [(Tab, &str, Icon); 17] = [
+pub const TABS: [(Tab, &str, Icon); 18] = [
     (Tab::Character, "Character", Icon::Character),
     (Tab::Body, "Body", Icon::Body),
     (Tab::Skin, "Skin", Icon::Skin),
@@ -105,6 +107,7 @@ pub const TABS: [(Tab, &str, Icon); 17] = [
     (Tab::Fur, "Fur", Icon::Mask),
     (Tab::Looks, "Saved outfits", Icon::Looks),
     (Tab::Animations, "Animations", Icon::Dance),
+    (Tab::Voice, "Voice", Icon::Character),
     (Tab::Addon, "Add-on", Icon::Body),
     (Tab::Garment, "Garment Studio", Icon::Clothing),
     (Tab::Settings, "Settings", Icon::Gear),
@@ -345,6 +348,8 @@ pub fn version() -> Option<&'static str> {
 pub enum Ctl {
     ModToggle,
     LookPick(usize),
+    /// Compact look stepper used when a model has many outfits (>10), replacing a multi-page number grid.
+    LookStepper,
     Wardrobe(WardrobeMode),
     SaveOutfit,
     PutOn,
@@ -593,6 +598,8 @@ pub struct App {
     pub(crate) garment: crate::garment_panel::GarmentPanel,
     /// The Settings tab (settings_panel).
     pub(crate) settings: crate::settings_panel::SettingsPanel,
+    /// The Voice tab (voice_panel; shown when VillainVoice is present).
+    pub(crate) voice: crate::voice_panel::VoicePanel,
     /// The scroll the last drawn frame was laid out with (a glide moves `scroll` after layout, before the next input).
     scroll_drawn: f32,
     /// A card to keep where it is on screen across the next layout: (result index, its top before, design units).
@@ -993,10 +1000,13 @@ pub(crate) struct CharLayout {
     pub mod_row: Rect,
     pub look_label: f32,
     pub looks: Vec<Rect>,
+    /// Compact `-  N / M  +` look stepper when `look_count > 10` (empty `looks` grid).
+    pub look_stepper: Option<Rect>,
     pub ward_label: f32,
     pub ward: Vec<Rect>,
     pub ward_desc: Rect,
-    pub commit: Rect,
+    /// Only laid out when the backend reports `controls.commit`.
+    pub commit: Option<Rect>,
     /// Header baseline of the option rows, and the rows (option index, place); empty when none is shown.
     pub options_label: f32,
     pub options: Vec<(usize, Rect)>,

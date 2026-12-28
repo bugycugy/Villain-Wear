@@ -177,6 +177,8 @@ mod appearance_ops_logic;
 mod undress;
 #[path = "../../src/undress_logic.rs"]
 mod undress_logic;
+#[path = "../../src/voice_mod.rs"]
+mod voice_mod;
 #[path = "../../src/dress_gate.rs"]
 mod dress_gate;
 #[path = "../../src/dress_gate_logic.rs"]
@@ -655,6 +657,7 @@ unsafe fn start() -> u32 {
     if let Some(data_dir) = SELF_PATH.get().and_then(|p| p.parent()) {
         data_files::seed_render_config(data_dir, include_str!("../release-render.txt"));
         addon_host::init_registered_addons(data_dir);
+        voice_mod::init(Some(data_dir), Some(data_dir));
     }
     // the overlay level first: the prefetch of the model list and fur palettes runs only in canvas mode
     let ui_cfg = read_render_cfg();

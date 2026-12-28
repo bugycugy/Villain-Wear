@@ -141,19 +141,43 @@ enum EditedTarget {
     Played(u64),
 }
 
-/// The lead the menu edits: the other lead while it is the target (Partner), else the played one. Random character's
-/// pool and Protagonist Swap's line follow it (owner 12-16: Lucia picked from Jason still rolled men).
+fn edited_lead_of(
+    st_kind: Option<crate::target::Kind>,
+    st_lead_male: Option<bool>,
+    wanted: crate::target::Kind,
+    preview_prior: Option<crate::target::Kind>,
+    played: Option<Gender>,
+) -> Option<Gender> {
+    if st_kind == Some(crate::target::Kind::Partner) {
+        if let Some(m) = st_lead_male {
+            return Some(if m { Gender::Male } else { Gender::Female });
+        }
+    }
+    if wanted == crate::target::Kind::Partner || preview_prior == Some(crate::target::Kind::Partner) {
+        return match played {
+            Some(Gender::Female) => Some(Gender::Male),
+            Some(Gender::Male) => Some(Gender::Female),
+            other => other,
+        };
+    }
+    played
+}
+
+/// The lead the menu edits: the other lead while it is the target (Partner) or while a model preview opened from
+/// Partner is active/closing, else the played one. Random character's pool and Protagonist Swap's line follow it.
 pub(crate) fn edited_lead() -> Option<Gender> {
     let st = crate::target::status();
-    match (st.kind, st.lead_male) {
-        (Some(crate::target::Kind::Partner), Some(m)) => Some(if m { Gender::Male } else { Gender::Female }),
-        _ => crate::model_swap::original_lead().or_else(crate::add_items::player_body),
-    }
+    let wanted = crate::target::wanted();
+    let preview_prior = MODEL_PREVIEW.try_lock().ok().and_then(|pv| pv.map(|(prior, _)| prior));
+    let played = crate::model_swap::original_lead().or_else(crate::add_items::player_body);
+    edited_lead_of(st.kind, st.lead_male, wanted, preview_prior, played)
 }
 
 /// Protagonist Swap dresses the edited lead: keep the target on it (Me or Partner).
 fn keep_lead_target() {
-    if !matches!(crate::target::status().kind, Some(crate::target::Kind::Me | crate::target::Kind::Partner)) {
+    if !matches!(crate::target::wanted(), crate::target::Kind::Me | crate::target::Kind::Partner)
+        && !matches!(crate::target::status().kind, Some(crate::target::Kind::Me | crate::target::Kind::Partner))
+    {
         crate::target::ask(crate::target::Kind::Me);
     }
 }
@@ -944,6 +968,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         // the Eyes tab's colour (owner 12-13: live like the rest)
         if presenter.is_open() {
             crate::eye_colour::menu_tick();
+            crate::voice_mod::menu_tick(presenter.app().tab == cac_ui::app::Tab::Voice);
             if crate::addon_host::is_loaded() {
                 let is_female = crate::probe_logic::edited_body() == Some(cac_core::Gender::Female);
                 crate::addon_host::panels_menu_tick(is_female);
@@ -2001,7 +2026,8 @@ fn model_preview(app: &mut App, select: Option<u64>) {
     }
     if let Some((prior, shown)) = *pv {
         if !app.model_browser_open() {
-            if crate::target::wanted() == Kind::Stand(shown) {
+            let cur = crate::target::wanted();
+            if preview_target_matches(cur, prior, shown) {
                 log(&format!("model: preview {shown:#x} closed, target back to {}", prior.tag()));
                 crate::target::ask(prior);
             }
@@ -2010,13 +2036,28 @@ fn model_preview(app: &mut App, select: Option<u64>) {
     }
 }
 
-/// Ends a model preview at once (Apply, Switch back, menu closed): the preview person goes, the target is Me.
+fn preview_target_matches(wanted: crate::target::Kind, prior: crate::target::Kind, shown: u64) -> bool {
+    wanted == crate::target::Kind::Stand(shown)
+        || (wanted == crate::target::Kind::Me && prior == crate::target::Kind::Partner && (shown == cac_core::LUCIA_KEY || shown == cac_core::JASON_KEY))
+}
+
+fn preview_return_target(prior: crate::target::Kind) -> crate::target::Kind {
+    if prior == crate::target::Kind::Partner {
+        crate::target::Kind::Partner
+    } else {
+        crate::target::Kind::Me
+    }
+}
+
+/// Ends a model preview at once (Apply, Switch back, menu closed): the preview person goes, returning to Partner
+/// when the preview was opened while editing the other lead, else Me.
 fn end_model_preview() {
     let Ok(mut pv) = MODEL_PREVIEW.lock() else { return };
-    if let Some((_, shown)) = pv.take() {
-        if crate::target::wanted() == crate::target::Kind::Stand(shown) {
-            log(&format!("model: preview {shown:#x} ended"));
-            crate::target::ask(crate::target::Kind::Me);
+    if let Some((prior, shown)) = pv.take() {
+        if preview_target_matches(crate::target::wanted(), prior, shown) {
+            let back = preview_return_target(prior);
+            log(&format!("model: preview {shown:#x} ended (target back to {})", back.tag()));
+            crate::target::ask(back);
         }
     }
 }
@@ -2208,10 +2249,7 @@ fn model_ops(app: &mut App) {
         match a {
             BrowserAction::Select(key) => {
                 if crate::PROTAG_SWAP_LOADED.load(Relaxed) && cast_id(key).is_some() {
-                    let lead_idx = usize::from(
-                        crate::model_swap::original_lead().or_else(crate::add_items::player_body)
-                            == Some(cac_core::Gender::Male),
-                    );
+                    let lead_idx = usize::from(edited_lead() == Some(cac_core::Gender::Male));
                     crate::pswap::wears::prefetch_story(lead_idx, key);
                 }
                 model_preview(app, Some(key));
@@ -2340,5 +2378,34 @@ mod tests {
             apply_route(cac_core::JASON_KEY, effective, Some("jason".into()), false, true),
             ApplyRoute::WearStory("jason".into())
         );
+    }
+
+    #[test]
+    fn partner_edit_survives_model_preview_and_apply() {
+        use crate::target::Kind;
+        let cal = 0x78b2_6fde_4636_0cd8u64;
+        // Playing as Lucia, opened Edit Jason (Partner), then previewed Cal (status is Stand(cal)):
+        assert_eq!(preview_return_target(Kind::Partner), Kind::Partner);
+        assert_eq!(preview_return_target(Kind::Me), Kind::Me);
+        assert_eq!(preview_return_target(Kind::Nearest), Kind::Me);
+        // While previewing Cal from Partner: edited_lead stays Jason (Male).
+        assert_eq!(
+            edited_lead_of(Some(Kind::Stand(cal)), None, Kind::Stand(cal), Some(Kind::Partner), Some(Gender::Female)),
+            Some(Gender::Male)
+        );
+        // Right after end_model_preview() asks Kind::Partner while status is still Stand(cal): edited_lead stays Jason.
+        assert_eq!(
+            edited_lead_of(Some(Kind::Stand(cal)), None, Kind::Partner, None, Some(Gender::Female)),
+            Some(Gender::Male)
+        );
+        // Playing as Jason, editing Lucia (Partner) and previewing Vicki: edited_lead stays Lucia (Female).
+        assert_eq!(
+            edited_lead_of(Some(Kind::Stand(cac_core::VICKI_KEY)), None, Kind::Partner, None, Some(Gender::Male)),
+            Some(Gender::Female)
+        );
+        // Previewing the played lead (Lucia) while editing Partner sets target=Me temporarily; closing must still return to Partner.
+        assert!(preview_target_matches(Kind::Me, Kind::Partner, cac_core::LUCIA_KEY));
+        assert!(preview_target_matches(Kind::Stand(cal), Kind::Partner, cal));
+        assert!(!preview_target_matches(Kind::Nearest, Kind::Partner, cal));
     }
 }

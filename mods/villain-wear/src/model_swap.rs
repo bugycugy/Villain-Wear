@@ -311,12 +311,15 @@ struct PendingWeapon {
 
 struct Swap {
     st: St,
-    /// The switch back running for a cutscene: the played person is kept, hidden, to be played again after it.
+    /// The switch back running for a cutscene or phone: the played person is kept, hidden, to be played again after it.
     cut_park: bool,
-    /// The person played before a cutscene, hidden and frozen until it ends (0,0 none), and when it was last waited on.
+    /// True when the pending `cut_park` switch-back was triggered by the phone guard (uses shorter resume settle).
+    phone_park: bool,
+    /// The person played before a cutscene or phone, hidden and frozen until it ends (0,0 none), and when it was last waited on.
     parked: H,
     parked_at: u64,
     parked_borrowed: bool,
+    parked_for_phone: bool,
     /// The script program every touch comes from (0 before the first spawn).
     owner: usize,
     /// The exact script thread handle (`vise_link::current_thread()`) that created our ped / hid orig.
@@ -369,9 +372,11 @@ impl Swap {
         Self {
             st: St::Idle,
             cut_park: false,
+            phone_park: false,
             parked: (0, 0),
             parked_at: 0,
             parked_borrowed: false,
+            parked_for_phone: false,
             owner: 0,
             owner_thread: 0,
             owner_thread_seen: 0,
@@ -1342,6 +1347,9 @@ fn swap_blocked(me: H, forward: bool) -> Option<&'static str> {
         if b(invoke(nat::IS_PED_RAGDOLL, &handle_args(me))) {
             return Some("ragdoll");
         }
+        if b(invoke(nat::IS_RUNNING_MOBILE_PHONE, &[me.0, me.1, 0])) {
+            return Some("phone");
+        }
     }
     None
 }
@@ -1419,20 +1427,24 @@ fn start_perschar_recovery(s: &mut Swap, now: u64, kill: bool) -> Result<Option<
     Err("Your story character is gone (the game dropped it and PERSCHAR recovery found no valid character).")
 }
 
-/// The person played before a cutscene, played again once it is over and the screen is up for 1.5 s. True: asked.
+const CUTSCENE_SETTLE_MS: u64 = 1_500;
+const PHONE_SETTLE_MS: u64 = 250;
+
+fn park_settle_ms(for_phone: bool) -> u64 {
+    if for_phone { PHONE_SETTLE_MS } else { CUTSCENE_SETTLE_MS }
+}
+
+/// The person played before a cutscene or phone, played again once it is over and settled. True: asked.
 fn resume_after_cutscene(s: &mut Swap, now: u64) -> bool {
-    const SETTLE_MS: u64 = 1_500;
     let p = s.parked;
     if !exists(p) {
         s.parked = (0, 0);
-        note("parked_gone", "the person kept through the cutscene is gone");
+        s.parked_for_phone = false;
+        note("parked_gone", "the person kept while parked is gone");
         return false;
     }
     if b(invoke(nat::IS_CUTSCENE_PLAYING, &[])) || b(invoke(nat::IS_SCREEN_FADING_OUT, &[])) || b(invoke(nat::IS_SCREEN_FADED_OUT, &[])) {
         s.parked_at = now;
-        return false;
-    }
-    if now.saturating_sub(s.parked_at) < SETTLE_MS {
         return false;
     }
     let Some(me) = player() else { return false };
@@ -1440,7 +1452,11 @@ fn resume_after_cutscene(s: &mut Swap, now: u64) -> bool {
         s.parked_at = now;
         return false;
     }
+    if now.saturating_sub(s.parked_at) < park_settle_ms(s.parked_for_phone) {
+        return false;
+    }
     let Some(at) = snapshot(me) else { return false };
+    let for_phone = std::mem::take(&mut s.parked_for_phone);
     s.parked = (0, 0);
     let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 1, 1, 0]);
     ent_bool(nat::FREEZE_ENTITY_POSITION, p, false);
@@ -1449,7 +1465,7 @@ fn resume_after_cutscene(s: &mut Swap, now: u64) -> bool {
     s.pending_combat = Some(capture_combat(me));
     BUSY.store(true, Relaxed);
     s.st = St::Switch { key: 0, np: p, borrowed: s.parked_borrowed, since: now };
-    note_with("resumed_after_cutscene", || format!("ped={:#x}:{:#x}", p.0, p.1));
+    note_with(if for_phone { "resumed_after_phone" } else { "resumed_after_cutscene" }, || format!("ped={:#x}:{:#x}", p.0, p.1));
     true
 }
 
@@ -1489,6 +1505,7 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     // 2. Delete or release `ours` BEFORE seating `orig` into any vehicle (vacates the seat); for a cutscene it is kept
     // hidden, frozen and without collision, and played again once the cutscene is over
     let park = std::mem::take(&mut s.cut_park) && exists(ours);
+    let for_phone = std::mem::take(&mut s.phone_park);
     if park {
         ent_bool(nat::SET_ENTITY_VISIBLE, ours, false);
         let _ = invoke(nat::SET_ENTITY_COLLISION, &[ours.0, ours.1, 0, 0, 0]);
@@ -1496,7 +1513,8 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
         s.parked = ours;
         s.parked_at = now;
         s.parked_borrowed = was_borrowed;
-        note_with("parked_for_cutscene", || format!("ped={:#x}:{:#x}", ours.0, ours.1));
+        s.parked_for_phone = for_phone;
+        note_with(if for_phone { "parked_for_phone" } else { "parked_for_cutscene" }, || format!("ped={:#x}:{:#x}", ours.0, ours.1));
     } else if ours != (0, 0) {
         if was_borrowed {
             let_go(s, ours);
@@ -2148,6 +2166,7 @@ fn abort_back(s: &mut Swap, msg: &str) {
         hide_orig(s, orig, true, false);
     }
     s.cut_park = false;
+    s.phone_park = false;
     s.switch_at = 0;
     s.at = ([0; 2], 0, (0, 0), -2);
     s.st = St::Idle;
@@ -2227,8 +2246,11 @@ fn resume_lead_model(s: &mut Swap, now: u64) {
     };
     let cur_lead = lead_index(lead_of_char_or_model(char_of(me), model_of(me)).0);
     if let Some(idx) = cur_lead {
-        // If Protagonist Swap was explicitly set for this lead in the meantime, pswap wins.
-        if crate::PROTAG_SWAP_LOADED.load(Relaxed) && crate::pswap::settings::character(idx).key != 0 {
+        // If Protagonist Swap is active for this lead in the meantime, pswap wins.
+        if crate::PROTAG_SWAP_LOADED.load(Relaxed)
+            && !crate::pswap::settings::restore()
+            && crate::pswap::settings::character(idx).key != 0
+        {
             s.lead_models[idx] = 0;
             s.reapply_since = 0;
             return;
@@ -2327,6 +2349,7 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     if b(invoke(nat::IS_CUTSCENE_PLAYING, &[])) {
         // the cutscene needs the story character; the person played is kept and played again after it (owner 12-16)
         s.cut_park = true;
+        s.phone_park = false;
         begin_back(s, now, false);
         note("auto_revert", "cutscene started");
         return;
@@ -2334,6 +2357,7 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     if b(invoke(nat::IS_SCREEN_FADING_OUT, &[])) {
         // a mission's fade usually leads into a cutscene: the person played is kept for after it as well
         s.cut_park = true;
+        s.phone_park = false;
         begin_back(s, now, false);
         note("auto_revert", "screen fading out");
         return;
@@ -2361,11 +2385,14 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         note("auto_revert", "character switch input pressed");
         return;
     }
-    // Kerosene #41 phone-contacts crash guard with rising-edge latch (P1-4)
+    // Kerosene #41 phone-contacts crash guard with rising-edge latch (P1-4): park the swapped ped while the phone is
+    // up and resume automatically once the phone lowers (same parked path as cutscenes/fades).
     let phone_up = b(invoke(nat::IS_RUNNING_MOBILE_PHONE, &[me.0, me.1, 0]));
     if phone_guard_step(&mut s.phone_acted, phone_up) {
+        s.cut_park = true;
+        s.phone_park = true;
         begin_back(s, now, false);
-        note("phone_guard", "switching back to story character while phone is up (Kerosene #41 crash guard)");
+        note("phone_guard", "parking swapped character while phone is up (Kerosene #41 crash guard)");
         return;
     }
     // Death guard with backoff latch (P1-4)
@@ -2417,6 +2444,9 @@ mod tests {
         assert!(!phone_guard_step(&mut acted, true));
         assert!(!phone_guard_step(&mut acted, false), "lowering phone resets latch");
         assert!(phone_guard_step(&mut acted, true), "next open triggers again");
+        assert_eq!(park_settle_ms(true), PHONE_SETTLE_MS);
+        assert_eq!(park_settle_ms(false), CUTSCENE_SETTLE_MS);
+        assert!(PHONE_SETTLE_MS < CUTSCENE_SETTLE_MS);
     }
 
     #[test]

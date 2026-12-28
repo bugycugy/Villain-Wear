@@ -41,11 +41,21 @@ pub fn tick() {
         say("No player character right now.", false);
         return;
     };
-    // only the played lead: the natives act on the player's ped
-    if crate::target::status().kind.is_some_and(|k| k != crate::target::Kind::Me) {
-        say("Only for the lead you play.", false);
-        return;
-    }
+    // Resolve the edited lead's ped (Me or Partner); reject non-lead NPC targets.
+    let target_ped = match crate::target::status().kind {
+        Some(crate::target::Kind::Partner) => match crate::target::resolve_partner(me) {
+            Ok(p) => p.ped,
+            Err(why) => {
+                say(&format!("Other lead unavailable ({why})."), false);
+                return;
+            }
+        },
+        None | Some(crate::target::Kind::Me) => me,
+        Some(_) => {
+            say("Only for Jason or Lucia.", false);
+            return;
+        }
+    };
     if let Some(why) = crate::player_wear::blocked(me) {
         crate::log(&format!("appearance ops: not now ({why})"));
         say("Not now: the game is busy.", false);
@@ -55,7 +65,7 @@ pub fn tick() {
         let kits = al::kits(&crate::undress::removed_now());
         let taken = kits
             .iter()
-            .filter(|&&k| crate::guard::guarded(|| crate::vise_link::invoke(al::REMOVE_OUTFIT_KIT_FROM_PED, &[me.0, me.1, u64::from(k)])).ok().flatten().is_some())
+            .filter(|&&k| crate::guard::guarded(|| crate::vise_link::invoke(al::REMOVE_OUTFIT_KIT_FROM_PED, &[target_ped.0, target_ped.1, u64::from(k)])).ok().flatten().is_some())
             .count();
         if taken > 0 {
             let lead = usize::from(crate::controls::active_lead_gender() == cac_core::Gender::Male);
@@ -68,12 +78,12 @@ pub fn tick() {
         // a restore point first: the game's removal edits the stored outfit and was never seen on a ped (UNVERIFIED),
         // so the look before it must be recoverable (Kerosene failsafe beforeChange, same as Take Off Everything)
         crate::restore_points::snapshot(crate::controls::active_lead_gender());
-        let worn = |me| crate::player_wear::capture(me).ok().map(|p| p.iter().map(|x| x.0).collect::<Vec<u32>>());
-        let before = worn(me);
-        let r = crate::guard::guarded(|| crate::vise_link::invoke(al::REMOVE_PED_RESTRICTED_OUTFIT_ITEMS, &[me.0, me.1])).ok().flatten();
+        let worn = |p| crate::player_wear::capture(p).ok().map(|v| v.iter().map(|x| x.0).collect::<Vec<u32>>());
+        let before = worn(target_ped);
+        let r = crate::guard::guarded(|| crate::vise_link::invoke(al::REMOVE_PED_RESTRICTED_OUTFIT_ITEMS, &[target_ped.0, target_ped.1])).ok().flatten();
         let ok = r.map(|r| (r[0] & 1) != 0);
         // read the worn list back: what came off is what the title says now, not the answer of the call
-        let off = match (before, worn(me)) {
+        let off = match (before, worn(target_ped)) {
             (Some(b), Some(a)) => Some(al::came_off(&b, &a)),
             _ => None,
         };

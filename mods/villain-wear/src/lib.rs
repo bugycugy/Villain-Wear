@@ -98,6 +98,7 @@ mod view_code;
 mod appearance_ops;
 mod appearance_ops_logic;
 mod undress;
+mod voice_mod;
 mod undress_logic;
 mod unwearable;
 mod focus_session;
@@ -416,6 +417,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     let frame_hook_on = wears_logic::parse_flag(&cfg, "frame_hook");
 
     let data_dir = DATA_DIR.get().map(PathBuf::as_path);
+    voice_mod::init(mod_dir(), data_dir);
     startup::configure_features(game, &cfg, frame_hook_on, false, parse_builtin_swap(&cfg), data_dir);
 
     if frame_hook_on && frame::code_ready(game) {

@@ -812,7 +812,10 @@ pub fn tick() {
 fn took_over(cfg: &Config, l: &mut Live, pairs: &[(u32, u32)]) {
     let Some(me) = read_me() else { return };
     let Some(lead) = Lead::of_model(me.model) else { return };
-    if OVER_ONLY.load(Acquire) && crate::pswap::wears::lead_wears_other(lead.index()) {
+    if OVER_ONLY.load(Acquire) {
+        if !crate::pswap::wears::lead_wears_other(lead.index()) {
+            return;
+        }
         let items_over: Vec<u32> = pairs.iter().map(|p| p.0).filter(|i| *i != 0).collect();
         if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
             o[lead.index()] = items_over;

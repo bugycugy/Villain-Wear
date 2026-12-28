@@ -81,6 +81,7 @@ impl App {
             anims: crate::anims_panel::AnimsPanel::new(),
             garment: crate::garment_panel::GarmentPanel::new(),
             settings: crate::settings_panel::SettingsPanel::new(),
+            voice: crate::voice_panel::VoicePanel::new(),
             scroll_drawn: 0.0,
             anchor: None,
             sent: None,
@@ -395,16 +396,22 @@ impl App {
                 v.push(("target_note".into(), l.target_note));
                 v.push(("mod_row".into(), l.mod_row));
                 let iw = g.panel.w - 2.0 * PAD;
-                v.push(("look_label".into(), Rect::new(g.panel.x + PAD, l.look_label - 4.0, iw, 28.0)));
-                for (i, r) in l.looks.iter().enumerate() {
-                    v.push((format!("look{i}"), *r));
+                if let Some(r) = l.look_stepper {
+                    v.push(("look_stepper".into(), r));
+                } else {
+                    v.push(("look_label".into(), Rect::new(g.panel.x + PAD, l.look_label - 4.0, iw, 28.0)));
+                    for (i, r) in l.looks.iter().enumerate() {
+                        v.push((format!("look{i}"), *r));
+                    }
                 }
                 v.push(("ward_label".into(), Rect::new(g.panel.x + PAD, l.ward_label - 4.0, iw, 28.0)));
                 for (i, r) in l.ward.iter().enumerate() {
                     v.push((format!("ward{i}"), *r));
                 }
                 v.push(("ward_desc".into(), l.ward_desc));
-                v.push(("commit".into(), l.commit));
+                if let Some(r) = l.commit {
+                    v.push(("commit".into(), r));
+                }
                 for (i, r) in &l.options {
                     v.push((format!("option{i}"), *r));
                 }

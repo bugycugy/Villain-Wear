@@ -184,7 +184,7 @@ impl App {
             Tab::Looks => StudioArea::Looks,
             // the whole figure moves
             Tab::Animations => StudioArea::Body,
-            Tab::Settings | Tab::Garment => StudioArea::Character,
+            Tab::Settings | Tab::Garment | Tab::Voice => StudioArea::Character,
             Tab::Addon => StudioArea::Body,
             Tab::Fur => StudioArea::Clothing,
         }

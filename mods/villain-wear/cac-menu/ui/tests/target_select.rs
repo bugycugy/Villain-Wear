@@ -313,6 +313,9 @@ fn fix_illegal_combination_and_remove_kit_are_the_played_leads() {
     assert_eq!(r.app.take_target_asks(), vec![TargetAsk::FixCombination]);
     r.click_ctl(Ctl::TargetAction(Action::RemoveKit));
     assert_eq!(r.app.take_target_asks(), vec![TargetAsk::RemoveKit]);
+    let partner = lead_view(true, true);
+    assert!(ts::actions(Choice::Me, &partner).iter().flatten().any(|a| matches!(a, Action::FixCombination)));
+    assert!(ts::actions(Choice::Me, &partner).iter().flatten().any(|a| matches!(a, Action::RemoveKit)));
     let npc = TargetView { current: Some(Current::Nearest), undress: Some(false), ..lead_view(false, false) };
     assert!(!ts::actions(Choice::Nearest, &npc).iter().flatten().any(|a| matches!(a, Action::FixCombination | Action::RemoveKit)));
 }

@@ -499,6 +499,7 @@ fn apply_id(lead: usize, id: &str) -> Result<(), String> {
     let who = character(lead);
     PICK_HOLD[lead].store(who.key != 0, Relaxed);
     if who.key != 0 {
+        RESTORE.store(false, Relaxed);
         SWAPPED[lead].store(true, Relaxed);
         if who.id != "person" {
             if let Ok(mut r) = RECENT.lock() {
@@ -1001,6 +1002,17 @@ mod file_tests {
         assert_eq!(t.matches("story_swap_places =").count(), 1, "{t}");
         assert!(!t.contains("older words") && !t.contains('\u{feff}'), "{t}");
         assert!(t.contains("mask_vignette = on\n"));
+    }
+
+    #[test]
+    fn picking_a_story_character_re_enables_story_mod() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fresh();
+        set_restore(true);
+        assert!(restore());
+        set_by_id(1, "cal").unwrap();
+        assert!(!restore(), "picking Cal while story_mod = off enables Protagonist Swap");
+        assert_eq!(character(1).id, "cal");
     }
 
 }

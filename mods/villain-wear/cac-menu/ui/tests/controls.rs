@@ -187,8 +187,8 @@ fn the_controller_moves_between_controls_and_a_activates() {
     r.mouse = None;
     r.key(Key::Right); // first press focuses the first control: the target selector under Models (owner 12-11)
     assert!(matches!(r.app.ctl_focus_now(), Some(Ctl::Target(_))), "{:?}", r.app.ctl_focus_now());
-    // down past the target block's action row to the look switch
-    for _ in 0..3 {
+    // down past the target block and Models entry to the look switch
+    for _ in 0..4 {
         if r.app.ctl_focus_now() == Some(Ctl::ModToggle) {
             break;
         }
@@ -237,6 +237,32 @@ fn nothing_here_touches_the_try_on_or_the_look_history() {
     r.idle(100);
     assert_eq!(r.app.status_view().status, cac_core::TryOnStatus::Idle);
     assert!(!r.app.can_undo_now(), "settings are not an undo step of the look");
+}
+
+#[test]
+fn large_look_count_uses_compact_look_stepper() {
+    let mut r = rig!();
+    r.ctl.lock().unwrap().state.look_count = 128;
+    r.ctl.lock().unwrap().state.look = 0;
+    r.goto(Tab::Character);
+    assert!(r.app.ctl_pos(Ctl::LookStepper).is_some(), "128 looks must use compact stepper");
+    assert!(r.app.ctl_pos(Ctl::LookPick(0)).is_none(), "grid pills omitted for >15 looks");
+    assert!(r.app.controls_inside_panel());
+    r.mouse = None;
+    r.key(Key::Right);
+    for _ in 0..6 {
+        if r.app.ctl_focus_now() == Some(Ctl::LookStepper) {
+            break;
+        }
+        r.key(Key::Down);
+    }
+    assert_eq!(r.app.ctl_focus_now(), Some(Ctl::LookStepper));
+    r.key(Key::Right);
+    assert_eq!(r.state().look, 1);
+    r.key(Key::Left);
+    assert_eq!(r.state().look, 0);
+    r.key(Key::Left);
+    assert_eq!(r.state().look, 127);
 }
 
 #[test]

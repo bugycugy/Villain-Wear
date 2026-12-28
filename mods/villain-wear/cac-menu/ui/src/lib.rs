@@ -11,6 +11,7 @@ pub mod anim_wheel;
 pub mod anims_panel;
 pub mod garment_panel;
 pub mod settings_panel;
+pub mod voice_panel;
 pub mod app;
 pub mod backend;
 pub mod body_panel;

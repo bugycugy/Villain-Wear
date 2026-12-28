@@ -207,6 +207,15 @@ impl App {
                         self.dirty = true;
                         return;
                     }
+                    if let (Some(Ctl::LookStepper), Key::Left | Key::Right) = (self.ctl_focus, k) {
+                        let n = self.controls.look_count;
+                        if n > 0 {
+                            let cur = self.controls.look.min(n - 1);
+                            let next = if k == Key::Left { (cur + n - 1) % n } else { (cur + 1) % n };
+                            self.ctl_activate(Ctl::LookPick(next));
+                        }
+                        return;
+                    }
                     self.ctl_nav(k);
                 }
                 Tab::Looks => {
@@ -549,6 +558,17 @@ impl App {
                     self.worn_mark = false;
                 }
                 self.note(&format!("Look {i} chosen{}", if on_now { "" } else { ", shown at the next load" }), Tone::Good);
+            }
+            Ctl::LookStepper => {
+                let count = self.controls.look_count;
+                if count > 0 {
+                    let next = (self.controls.look + 1) % count;
+                    if self.backend.controls_mut().set_look(next) {
+                        self.unworn = true;
+                        self.worn_mark = false;
+                    }
+                    self.note(&format!("Look {next} chosen{}", if on_now { "" } else { ", shown at the next load" }), Tone::Good);
+                }
             }
             Ctl::Wardrobe(m) => {
                 self.backend.controls_mut().set_wardrobe(m);
@@ -968,6 +988,23 @@ impl App {
                 if let (Some((x, y)), Some(r)) = (at, row) {
                     if let Some(d) = crate::settings_panel::stepper_click(r, x, y) {
                         cac_body_pure::walk::ui_step(d);
+                    }
+                }
+                self.dirty = true;
+            }
+            Hit::Ctl(Ctl::LookStepper) => {
+                self.ctl_focus = Some(Ctl::LookStepper);
+                let at = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
+                let row = self.geo.ctl.iter().find(|(c, _)| *c == Ctl::LookStepper).map(|(_, r)| *r);
+                let n = self.controls.look_count;
+                if let (Some((x, y)), Some(r)) = (at, row) {
+                    if n > 0 {
+                        if let Some(d) = crate::settings_panel::stepper_click(r, x, y) {
+                            let cur = self.controls.look.min(n - 1);
+                            let next = if d < 0 { (cur + n - 1) % n } else { (cur + 1) % n };
+                            self.ctl_activate(Ctl::LookPick(next));
+                            return;
+                        }
                     }
                 }
                 self.dirty = true;

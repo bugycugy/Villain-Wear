@@ -601,7 +601,7 @@ pub(crate) fn live_worn_items() -> Option<Vec<u32>> {
 fn live_eye_tick() {
     let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
     let eye_on = crate::add_items::EYE_ON.load(Relaxed);
-    if model == 0 || !eye_on || LIVE_EYE_DONE.load(Relaxed) == model || REQUEST.load(Relaxed) {
+    if model == 0 || !eye_on || LIVE_EYE_DONE.load(Relaxed) == model || REQUEST.load(Relaxed) || crate::preview_copy::COPY_PED.load(Acquire) != 0 {
         return;
     }
     let Some(me) = player() else { return };
@@ -845,6 +845,7 @@ fn live_hair_tick() {
         || REQUEST.load(Relaxed)
         || busy()
         || crate::preview_copy::WANT.load(Relaxed)
+        || crate::preview_copy::COPY_PED.load(Acquire) != 0
         || crate::model_swap::playing_other()
     {
         return;
@@ -1083,6 +1084,7 @@ fn kept_look_tick() {
         || REQUEST.load(Relaxed)
         || busy()
         || crate::preview_copy::WANT.load(Relaxed)
+        || crate::preview_copy::COPY_PED.load(Acquire) != 0
         || crate::model_swap::playing_other()
     {
         return;
@@ -1626,6 +1628,13 @@ fn worn_with_slots(who: H, whom: Who) -> Vec<(u32, u32)> {
     pairs.iter().filter_map(|p| Some((p.0, item_cat(p.0)?))).collect()
 }
 
+/// Background live-player dresses (`LIVE_EYE_START`: eye/hair/kept at load) and `undress` always
+/// read the live player's own worn list, so they must never route to `Who::Partner` or bail on an
+/// NPC target even if the menu just closed while the previous Partner/NPC copy is still tearing down.
+fn dress_partner_target(from_live: bool, is_undress: bool, target: Option<crate::target::Kind>) -> bool {
+    !from_live && !is_undress && target == Some(crate::target::Kind::Partner)
+}
+
 fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job> {
     let Some(me) = player() else {
         emit("player_wear_refused", &[("why", "no_player".into())]);
@@ -1637,16 +1646,18 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
         tell(&format!("Wear: not now ({}). Nothing changed.", why.replace('_', " ")), false);
         return None;
     }
+    let from_live = LIVE_EYE_START.load(Acquire);
+    let is_undress = UNDRESS.lock().ok().is_some_and(|u| u.is_some());
     // the menu's target (target.rs): a person is dressed directly already; the other lead is dressed here
     let target = crate::target::status().kind;
-    if target.is_some_and(|k| k.is_npc()) {
+    if !from_live && !is_undress && target.is_some_and(|k| k.is_npc()) {
         RESTORE.store(false, Relaxed);
         emit("target_wear_npc", &[("pieces", BASE.lock().ok().and_then(|b| b.as_ref().map(|b| b.len())).unwrap_or(0).to_string())]);
         tell("This person wears the look now and keeps it when the menu closes (people have no wardrobe to save it in).", true);
         return None;
     }
     let mut partner_lead = None;
-    let (who, whom, name) = if target == Some(crate::target::Kind::Partner) {
+    let (who, whom, name) = if dress_partner_target(from_live, is_undress, target) {
         match crate::target::resolve_partner(me) {
             Ok(p) => {
                 partner_lead = Some(usize::from(p.male));
@@ -2603,5 +2614,14 @@ mod tests {
         assert!(saves_only_needs_eye_wear(false, false, true, false), "pre-saved eye without child triggers dress");
         assert!(!saves_only_needs_eye_wear(false, false, true, true), "already wearing eye child skips dress");
         assert!(!saves_only_needs_eye_wear(false, false, false, false), "no eye colour skips dress");
+    }
+
+    #[test]
+    fn live_and_undress_never_route_to_partner_target() {
+        use crate::target::Kind;
+        assert!(dress_partner_target(false, false, Some(Kind::Partner)));
+        assert!(!dress_partner_target(false, false, Some(Kind::Me)));
+        assert!(!dress_partner_target(true, false, Some(Kind::Partner)), "live_eye/hair/kept always dress player");
+        assert!(!dress_partner_target(false, true, Some(Kind::Partner)), "undress always dresses player");
     }
 }

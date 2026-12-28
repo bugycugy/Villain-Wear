@@ -255,8 +255,7 @@ impl App {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
             let l = self.char_layout(g.panel);
-            // the target block sits right under Models: first in the list, so the first pad press lands under Models
-            // and Up reaches it
+            // Visual top-to-bottom order: Who You Edit -> Models/Studio -> Mod -> Look -> Wardrobe -> Options -> Walk.
             for ((c, _), r) in ts::CHOICES.iter().zip(l.target.iter()) {
                 g.ctl.push((Ctl::Target(*c), *r));
             }
@@ -265,16 +264,20 @@ impl App {
                     g.ctl.push((Ctl::TargetAction(*a), *r));
                 }
             }
-            g.ctl.push((Ctl::ModToggle, l.mod_row));
-            for (i, r) in l.looks.iter().enumerate() {
-                g.ctl.push((Ctl::LookPick(i), *r));
-            }
-            for (m, r) in [WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()) {
-                g.ctl.push((Ctl::Wardrobe(m), *r));
-            }
             g.ctl.push((Ctl::Models, l.models));
             if let Some(r) = l.studio {
                 g.ctl.push((Ctl::Studio, r));
+            }
+            g.ctl.push((Ctl::ModToggle, l.mod_row));
+            if let Some(r) = l.look_stepper {
+                g.ctl.push((Ctl::LookStepper, r));
+            } else {
+                for (i, r) in l.looks.iter().enumerate() {
+                    g.ctl.push((Ctl::LookPick(i), *r));
+                }
+            }
+            for (m, r) in [WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()) {
+                g.ctl.push((Ctl::Wardrobe(m), *r));
             }
             for (i, r) in &l.options {
                 g.ctl.push((Ctl::Option(*i), *r));
@@ -340,7 +343,7 @@ impl App {
             for &(a, r) in &g.look_btns {
                 g.ctl.push((Ctl::LookBtn(a), r));
             }
-        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Garment || self.tab == Tab::Settings {
+        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Garment || self.tab == Tab::Voice || self.tab == Tab::Settings {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
         }
@@ -676,14 +679,37 @@ impl App {
     }
 
     /// The Character screen's controls and their places (design units).
+    /// Order: Who You Edit -> Models/Studio -> Character Swap -> Look -> Game Wardrobe -> Options -> (optional) Commit.
     pub(crate) fn char_layout(&self, panel: Rect) -> CharLayout {
         let (x0, iw) = (panel.x + PAD, panel.w - 2.0 * PAD);
-        // the page scrolls: everything below the header is laid out `scroll` higher than its resting place
         let mut y = panel.y + PAD + 90.0 - self.scroll;
-        // the entry to the model browser sits first, under the header, so it is always on screen and nothing below
-        // it (the look controls, whose keyboard order is unchanged) moves relative to each other. With the studio
-        // entry it shares one row (two buttons side by side) so the look controls lose 88 units, not 176; a panel
-        // too narrow for two readable buttons stacks them instead.
+        // 1. Who You Edit (Me / Nearest NPC / Create NPC + lead switch / actions + status) sits first.
+        let target_label = y + 2.0;
+        y += 34.0;
+        let tg = 12.0;
+        let tw = (iw - 2.0 * tg) / 3.0;
+        let target: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (tw + tg), y, tw, 58.0)).collect();
+        y += 58.0 + tg;
+        let aw = (iw - tg) / 2.0;
+        let acts = ts::actions(self.target_asked, &self.target_view);
+        let row = |a: &[Option<ts::Action>], y: f32| match a {
+            [Some(_), None] => [Rect::new(x0, y, iw, 54.0), Rect::new(x0 + aw + tg, y, aw, 54.0)],
+            [None, Some(_)] => [Rect::new(x0, y, aw, 54.0), Rect::new(x0, y, iw, 54.0)],
+            _ => [Rect::new(x0, y, aw, 54.0), Rect::new(x0 + aw + tg, y, aw, 54.0)],
+        };
+        let mut target_actions = [Rect::new(x0, y, aw, 0.0); ts::ACTION_SLOTS];
+        for (i, pair) in acts.chunks(2).enumerate() {
+            if i > 0 && pair.iter().all(Option::is_none) {
+                continue;
+            }
+            let r = row(pair, y);
+            target_actions[2 * i] = r[0];
+            target_actions[2 * i + 1] = r[1];
+            y += 54.0 + 8.0;
+        }
+        let target_note = Rect::new(x0, y, iw, 48.0);
+        y += 48.0 + 14.0;
+        // 2. Models (+ optional Wardrobe Studio) directly under Who You Edit.
         let gap = 16.0;
         let side_by_side = self.studio_entry && (iw - gap) / 2.0 >= ENTRY_MIN_W;
         let (models, studio) = if side_by_side {
@@ -696,65 +722,44 @@ impl App {
         if !side_by_side && studio.is_some() {
             y += 72.0 + gap;
         }
-        // who the menu edits (owner 12-11): Me / Nearest NPC / Create NPC, the action buttons, one status line
-        let target_label = y + 6.0;
-        y += 40.0;
-        let tg = 12.0;
-        let tw = (iw - 2.0 * tg) / 3.0;
-        let target: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (tw + tg), y, tw, 60.0)).collect();
-        y += 60.0 + tg;
-        let aw = (iw - tg) / 2.0;
-        // one action (the lead swap, Back): the whole row, so Up / Down from it reach the controls above and below
-        let acts = ts::actions(self.target_asked, &self.target_view);
-        let row = |a: &[Option<ts::Action>], y: f32| match a {
-            [Some(_), None] => [Rect::new(x0, y, iw, 56.0), Rect::new(x0 + aw + tg, y, aw, 56.0)],
-            [None, Some(_)] => [Rect::new(x0, y, aw, 56.0), Rect::new(x0, y, iw, 56.0)],
-            _ => [Rect::new(x0, y, aw, 56.0), Rect::new(x0 + aw + tg, y, aw, 56.0)],
-        };
-        // rows of two; the first always, a later row only when it has a button (an empty one is zero height)
-        let mut target_actions = [Rect::new(x0, y, aw, 0.0); ts::ACTION_SLOTS];
-        for (i, pair) in acts.chunks(2).enumerate() {
-            if i > 0 && pair.iter().all(Option::is_none) {
-                continue;
-            }
-            let r = row(pair, y);
-            target_actions[2 * i] = r[0];
-            target_actions[2 * i + 1] = r[1];
-            y += 56.0 + 8.0;
-        }
-        let target_note = Rect::new(x0, y, iw, 56.0);
-        y += 56.0 + 16.0;
         let banner = (!matches!(self.controls.hooks, HookState::Placed) || self.controls.frame_work == crate::backend::FrameWork::Faulted).then(|| {
             let r = Rect::new(x0, y, iw, 108.0);
             y += 124.0;
             r
         });
-        let mod_row = Rect::new(x0, y, iw, 88.0);
-        y += 88.0 + 30.0;
+        // 3. Swapped character master toggle, Look picker, and Game Wardrobe policy.
+        let mod_row = Rect::new(x0, y, iw, 82.0);
+        y += 82.0 + 18.0;
+        // Compact grid for <= 15 outfits (up to 3 rows of 5), single stepper row for > 15 (avoids 26-row 0..127 wall).
         let look_label = y;
-        y += 34.0;
         let gap = 12.0;
-        let cw = (iw - 4.0 * gap) / 5.0;
         let n_looks = self.controls.look_count;
-        let looks: Vec<Rect> = (0..n_looks).map(|i| Rect::new(x0 + (i % 5) as f32 * (cw + gap), y + (i / 5) as f32 * 68.0, cw, 56.0)).collect();
-        let look_rows = n_looks.div_ceil(5).max(1) as f32;
-        y += look_rows * 68.0 + 12.0;
+        let (looks, look_stepper) = if n_looks > 15 {
+            let r = Rect::new(x0, y, iw, crate::settings_panel::OPTION_H);
+            y += crate::settings_panel::OPTION_H + 16.0;
+            (Vec::new(), Some(r))
+        } else {
+            y += 32.0;
+            let cw = (iw - 4.0 * gap) / 5.0;
+            let grid: Vec<Rect> = (0..n_looks).map(|i| Rect::new(x0 + (i % 5) as f32 * (cw + gap), y + (i / 5) as f32 * 64.0, cw, 54.0)).collect();
+            let look_rows = n_looks.div_ceil(5).max(1) as f32;
+            y += look_rows * 64.0 + 12.0;
+            (grid, None)
+        };
         let ward_label = y;
-        y += 34.0;
+        y += 32.0;
         let bw = (iw - 2.0 * gap) / 3.0;
-        let ward: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (bw + gap), y, bw, 60.0)).collect();
-        y += 60.0 + 12.0;
-        let ward_desc = Rect::new(x0, y, iw, 64.0);
-        y += 64.0 + 16.0;
-        let commit = Rect::new(x0, y, iw, 96.0);
-        y += 96.0 + 16.0;
-        // the options that were on the Settings page (Swap places, fighting moves, Keep It On, Match Body)
+        let ward: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (bw + gap), y, bw, 56.0)).collect();
+        y += 56.0 + 10.0;
+        let ward_desc = Rect::new(x0, y, iw, 58.0);
+        y += 58.0 + 16.0;
+        // 5. Options (Swap places, fighting moves, Keep Wear look, Keep It On, Match Body, Walking style).
         let options_label = y;
         let mut options = Vec::new();
         let shown = crate::settings_panel::character_options();
         let walk_on = cac_body_pure::walk::lock().enabled;
         if !shown.is_empty() || walk_on {
-            y += 34.0;
+            y += 32.0;
         }
         for i in shown {
             options.push((i, Rect::new(x0, y, iw, crate::settings_panel::OPTION_H)));
@@ -765,8 +770,18 @@ impl App {
             y += crate::settings_panel::OPTION_H + 10.0;
             r
         });
-        let content_h = walk.or(options.last().map(|(_, r)| *r)).map_or(commit.bottom(), |r| r.bottom()) + self.scroll + PAD - Self::page_top(panel);
-        CharLayout { banner, mod_row, look_label, looks, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
+        // 6. Diagnostic last-commit card only when populated by the backend.
+        let commit = self.controls.commit.as_ref().map(|_| {
+            let r = Rect::new(x0, y + 6.0, iw, 92.0);
+            y += 98.0 + 12.0;
+            r
+        });
+        let last_bottom = commit
+            .or(walk)
+            .or_else(|| options.last().map(|(_, r)| *r))
+            .map_or(ward_desc.bottom(), |r| r.bottom());
+        let content_h = last_bottom + self.scroll + PAD - Self::page_top(panel);
+        CharLayout { banner, mod_row, look_label, looks, look_stepper, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
     }
 
     /// Where the scrolling part of a page screen starts: just above the first block, under the fixed header.

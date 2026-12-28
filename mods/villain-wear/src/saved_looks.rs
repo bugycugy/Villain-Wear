@@ -371,9 +371,14 @@ fn restore_file(lead: Gender) -> &'static str {
     }
 }
 
-/// Puts `look` on the played lead (as the studio's Put on now).
+/// Puts `look` on the edited lead (as the studio's Put on now / restore point).
 pub fn put_on_look(lead: Gender, look: Appearance, why: &'static str) -> Result<(), String> {
-    let own = own_for(crate::coll_dress::PLAYER_MODEL.load(Relaxed), &look);
+    let model = match lead {
+        Gender::Male => cac_core::JASON_KEY,
+        Gender::Female => cac_core::LUCIA_KEY,
+        Gender::Any => crate::coll_dress::PLAYER_MODEL.load(Relaxed),
+    };
+    let own = own_for(model, &look);
     let (items, vars) = split_look_pieces(&look, &own);
     if items.is_empty() {
         return Err("restore point has no pieces".into());

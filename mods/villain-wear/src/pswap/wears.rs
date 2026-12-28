@@ -448,7 +448,9 @@ fn dress_in(player: u64, look: usize, what: &str) -> bool {
         return false;
     };
     say(format_args!("  the game was asked to dress the ped at {player:#x} in {what}: {}", if done != 0 { "taken" } else { "refused" }));
-    if done != 0 && player == local_player() && crate::preview_copy::WANT.load(Relaxed) {
+    let is_base_ped = crate::preview_copy::BASE_SRC.load(Acquire) == crate::preview_copy::BASE_PED_PTR
+        && player as usize == crate::preview_copy::BASE_PED.load(Acquire);
+    if done != 0 && (player == local_player() || is_base_ped) && crate::preview_copy::WANT.load(Relaxed) {
         crate::coll_dress::mark_player_pairs_stale();
         crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
     }
@@ -615,22 +617,58 @@ impl Lead {
         true
     }
 
-    /// Asks the game to dress the player (if a ped of this lead's model) in `look` at once.
+    /// Whether `ped` has this lead's model record (or the swapped character's when `body_theirs` is on).
+    fn matches_ped_model(&self, ped: usize) -> bool {
+        if ped < 0x1_0000 {
+            return false;
+        }
+        let model = mem::u64(ped + 0x20);
+        let rec = self.record.load(Relaxed) as u64;
+        if rec != 0 && model == Some(rec) {
+            return true;
+        }
+        self.body_theirs() && {
+            let other = self.other_record.load(Relaxed) as u64;
+            other != 0 && model == Some(other)
+        }
+    }
+
+    /// Finds the other protagonist's live real ped (`BASE_PED` while editing Partner, else the world ped pool,
+    /// never `local_player()` and never our standing preview copy).
+    fn partner_world_ped(&self, player: u64) -> Option<u64> {
+        if crate::preview_copy::BASE_SRC.load(Acquire) == crate::preview_copy::BASE_PED_PTR {
+            let base_ped = crate::preview_copy::BASE_PED.load(Acquire);
+            if base_ped as u64 != player && !crate::preview_copy::is_lead_copy(base_ped) && self.matches_ped_model(base_ped) {
+                return Some(base_ped as u64);
+            }
+        }
+        let base = BASE.load(Relaxed);
+        if base == 0 {
+            return None;
+        }
+        crate::preview_copy::peds_of_model(base, self.key)
+            .into_iter()
+            .find(|&p| p as u64 != player && !crate::preview_copy::is_lead_copy(p) && self.matches_ped_model(p))
+            .map(|p| p as u64)
+    }
+
+    /// Asks the game to dress the player (or the live partner ped when editing the other lead) in `look` at once.
     fn dress_player(&self, look: usize, what: &str) -> bool {
         if look < 0x1_0000 {
             return false;
         }
         let player = local_player();
-        let model = mem::u64(player as usize + 0x20);
-        let theirs = self.body_theirs() && model == Some(self.other_record.load(Relaxed) as u64);
-        if player == 0 || (model != Some(self.record.load(Relaxed) as u64) && !theirs) {
-            if crate::model_swap::busy() || crate::model_swap::playing_other() {
-                return false;
-            }
-            say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
-            return true;
+        if player != 0 && self.matches_ped_model(player as usize) {
+            return dress_in(player, look, what);
         }
-        dress_in(player, look, what)
+        if let Some(partner) = self.partner_world_ped(player) {
+            return dress_in(partner, look, what);
+        }
+        if crate::model_swap::busy() || crate::model_swap::playing_other() {
+            return false;
+        }
+        say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
+        true
     }
 
     /// After a change of the character or of the look, or the mod turned on: the look asked

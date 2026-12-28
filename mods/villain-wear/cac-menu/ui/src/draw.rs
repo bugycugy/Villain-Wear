@@ -211,6 +211,10 @@ impl App {
                 self.header(g, "Animations", "Plays on the preview character");
                 self.anims.draw(g, self.geo.grid, self.device == Device::Pad);
             }
+            Tab::Voice => {
+                self.header(g, "Voice", "Switch Villain-Voice packs live");
+                self.voice.draw(g, self.geo.grid, self.device == Device::Pad);
+            }
         }
         // the studio panel is docked to the right (over the browser panel and the right third of the stage)
         self.studio_panel_slot(g);
@@ -1614,24 +1618,35 @@ impl App {
         // master switch
         let hov = self.hit == Hit::Ctl(Ctl::ModToggle);
         g.rrect(l.mod_row, RADIUS, if hov { STEEL_HI } else { STEEL });
-        g.text("Wear another look", l.mod_row.x + 20.0, l.mod_row.y + 14.0, T_BODY + 2.0, Weight::Semibold, IVORY);
-        g.text(&if c.mod_on { format!("On: {} is dressed in the chosen look", self.who().0) } else { format!("Off: {} as the game has {}", self.who().0, self.who().2) }, l.mod_row.x + 20.0, l.mod_row.y + 50.0, T_CAPTION + 1.0, Weight::Regular, MIST);
+        g.text("Character swap (global)", l.mod_row.x + 20.0, l.mod_row.y + 12.0, T_BODY + 2.0, Weight::Semibold, IVORY);
+        let mod_sub = if c.mod_on {
+            "On: swapped story-character looks are active"
+        } else {
+            "Off: all leads wear their stock game look"
+        };
+        g.text(mod_sub, l.mod_row.x + 20.0, l.mod_row.y + 46.0, T_CAPTION + 1.0, Weight::Regular, MIST);
         self.switch(g, l.mod_row.right() - 92.0, l.mod_row.y + l.mod_row.h / 2.0, c.mod_on);
         self.focus_ring(g, Ctl::ModToggle, l.mod_row, RADIUS);
-        // look picker (correlates to the chosen model's outfits)
-        let look_hdr = if c.look_count > 0 { format!("LOOK ({})", c.look_count) } else { "LOOK".to_string() };
-        g.text(&look_hdr, p.x + PAD, l.look_label + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
+        // look picker: compact stepper when >10 outfits, numbered grid when <=10
         let when = if c.frame_work == FrameWork::On { "Changes at once" } else { "Shown at the next load" };
-        g.text_in(when, Rect::new(p.x + PAD, l.look_label - 4.0, p.w - 2.0 * PAD, 28.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
-        if l.looks.is_empty() {
-            g.text("Reading outfits for this model...", p.x + PAD, l.look_label + 44.0, T_BODY - 2.0, Weight::Regular, MIST_DIM);
-        }
-        for (i, r) in l.looks.iter().enumerate() {
-            let sel = c.look == i;
-            let hov = self.hit == Hit::Ctl(Ctl::LookPick(i));
-            g.rrect(*r, RADIUS, if sel { CHAMPAGNE } else if hov { STEEL_HI } else { STEEL });
-            g.text_in(&i.to_string(), *r, T_BODY + 2.0, Weight::Semibold, if sel { GRAPHITE } else { IVORY }, Align::Center);
-            self.focus_ring(g, Ctl::LookPick(i), *r, RADIUS);
+        if let Some(r) = l.look_stepper {
+            let val = format!("{} / {}", c.look.min(c.look_count.saturating_sub(1)) + 1, c.look_count);
+            crate::settings_panel::draw_stepper(g, r, "Look", when, &val);
+            self.focus_ring(g, Ctl::LookStepper, r, RADIUS);
+        } else {
+            let look_hdr = if c.look_count > 0 { format!("LOOK ({})", c.look_count) } else { "LOOK".to_string() };
+            g.text(&look_hdr, p.x + PAD, l.look_label + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
+            g.text_in(when, Rect::new(p.x + PAD, l.look_label - 4.0, p.w - 2.0 * PAD, 28.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
+            if l.looks.is_empty() {
+                g.text("Reading outfits for this model...", p.x + PAD, l.look_label + 40.0, T_BODY - 2.0, Weight::Regular, MIST_DIM);
+            }
+            for (i, r) in l.looks.iter().enumerate() {
+                let sel = c.look == i;
+                let hov = self.hit == Hit::Ctl(Ctl::LookPick(i));
+                g.rrect(*r, RADIUS, if sel { CHAMPAGNE } else if hov { STEEL_HI } else { STEEL });
+                g.text_in(&i.to_string(), *r, T_BODY + 2.0, Weight::Semibold, if sel { GRAPHITE } else { IVORY }, Align::Center);
+                self.focus_ring(g, Ctl::LookPick(i), *r, RADIUS);
+            }
         }
         // wardrobe mode (for a swapped character model; Wear look lock sits under Options below)
         g.text("GAME WARDROBE (SWAPPED MODEL)", p.x + PAD, l.ward_label + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
@@ -1649,18 +1664,20 @@ impl App {
             crate::backend::WardrobeMode::On => format!("Game Wins: the game's clothes always win on {him}; the swapped character's face and body stay."),
         };
         g.paragraph(&desc, l.ward_desc, T_BODY - 2.0, Weight::Regular, MIST, 3);
-        // the last look the game committed
-        g.rrect(l.commit, RADIUS, STEEL.faded(0.6));
-        g.text("LAST LOOK THE GAME BUILT", l.commit.x + 20.0, l.commit.y + 14.0, T_CAPTION, Weight::Semibold, MIST_DIM);
-        match &c.commit {
-            Some(ci) if ci.acted > 0 => {
-                g.circle(l.commit.x + 28.0, l.commit.y + 60.0, 6.0, SUCCESS);
-                g.text(&format!("{} pieces, {} body pieces added, {} left out for their category", ci.pieces, ci.body_added, ci.left_out), l.commit.x + 46.0, l.commit.y + 46.0, T_BODY - 2.0, Weight::Regular, IVORY);
-                g.text(&format!("{} completed, {} left alone since the game started", ci.acted, ci.left_alone), l.commit.x + 46.0, l.commit.y + 70.0, T_CAPTION, Weight::Regular, MIST_DIM);
-            }
-            _ => {
-                g.circle(l.commit.x + 28.0, l.commit.y + 60.0, 6.0, MIST_DIM);
-                g.text("Nothing built yet this session", l.commit.x + 46.0, l.commit.y + 50.0, T_BODY - 2.0, Weight::Regular, MIST);
+        // the last look the game committed (shown only when backend provides commit telemetry)
+        if let Some(commit_r) = l.commit {
+            g.rrect(commit_r, RADIUS, STEEL.faded(0.6));
+            g.text("LAST LOOK THE GAME BUILT", commit_r.x + 20.0, commit_r.y + 14.0, T_CAPTION, Weight::Semibold, MIST_DIM);
+            match &c.commit {
+                Some(ci) if ci.acted > 0 => {
+                    g.circle(commit_r.x + 28.0, commit_r.y + 60.0, 6.0, SUCCESS);
+                    g.text(&format!("{} pieces, {} body pieces added, {} left out for their category", ci.pieces, ci.body_added, ci.left_out), commit_r.x + 46.0, commit_r.y + 46.0, T_BODY - 2.0, Weight::Regular, IVORY);
+                    g.text(&format!("{} completed, {} left alone since the game started", ci.acted, ci.left_alone), commit_r.x + 46.0, commit_r.y + 70.0, T_CAPTION, Weight::Regular, MIST_DIM);
+                }
+                _ => {
+                    g.circle(commit_r.x + 28.0, commit_r.y + 60.0, 6.0, MIST_DIM);
+                    g.text("Nothing built yet this session", commit_r.x + 46.0, commit_r.y + 50.0, T_BODY - 2.0, Weight::Regular, MIST);
+                }
             }
         }
         // the entry to the model browser (UI-SPEC 9): what each model would do, before anything is applied. With the
@@ -1670,8 +1687,12 @@ impl App {
         g.rrect(l.models, RADIUS, if hov { STEEL_HI } else { STEEL });
         let inner = |r: Rect, dy: f32, h: f32| Rect::new(r.x + 20.0, r.y + dy, r.w - 40.0, h);
         g.text_in("Models", inner(l.models, 8.0, 30.0), T_BODY + 2.0, Weight::Semibold, IVORY, Align::Left);
-        let sub = if two { "Browse, nothing is applied" } else { "Browse characters and see what works. Nothing is applied from here yet." };
-        g.text_in(sub, inner(l.models, 40.0, 24.0), T_CAPTION, Weight::Regular, MIST, Align::Left);
+        let sub = if two {
+            format!("Browse models for {}", self.who().0)
+        } else {
+            format!("Browse characters and models for {} (preview before applying)", self.who().0)
+        };
+        g.text_in(&sub, inner(l.models, 40.0, 24.0), T_CAPTION, Weight::Regular, MIST, Align::Left);
         self.focus_ring(g, Ctl::Models, l.models, RADIUS);
         if let Some(r) = l.studio {
             let hov = self.hit == Hit::Ctl(Ctl::Studio);

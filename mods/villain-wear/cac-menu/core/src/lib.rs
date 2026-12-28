@@ -55,6 +55,7 @@ pub mod telemetry;
 pub mod tryon;
 pub mod unavailable;
 pub mod bare;
+pub mod voice;
 pub mod wardrobe_reset;
 pub mod world;
 pub mod world_machine;

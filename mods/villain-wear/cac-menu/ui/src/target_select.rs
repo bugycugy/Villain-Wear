@@ -225,16 +225,19 @@ pub fn actions(asked: Choice, v: &TargetView) -> [Option<Action>; ACTION_SLOTS] 
         return [Some(Action::PlayBack), Some(Action::SwapLead), None, None, None, None, None, None];
     }
     match asked {
-        Choice::Me => [
-            Some(Action::SwapLead),
-            v.look.as_ref().map(|(on, _)| if *on { Action::RestoreLook } else { Action::WearLook }),
-            v.undress.map(|_| Action::TakeOffAll),
-            v.undress.map(|_| Action::StayUndressed),
-            Some(Action::CopyNpc),
-            Some(Action::SaveNpc),
-            v.undress.map(|_| Action::FixCombination),
-            v.undress.map(|_| Action::RemoveKit),
-        ],
+        Choice::Me => {
+            let lead_ops = v.undress.is_some() || matches!(v.current, Some(Current::Lead { partner: true, .. }));
+            [
+                Some(Action::SwapLead),
+                v.look.as_ref().map(|(on, _)| if *on { Action::RestoreLook } else { Action::WearLook }),
+                v.undress.map(|_| Action::TakeOffAll),
+                v.undress.map(|_| Action::StayUndressed),
+                Some(Action::CopyNpc),
+                Some(Action::SaveNpc),
+                lead_ops.then_some(Action::FixCombination),
+                lead_ops.then_some(Action::RemoveKit),
+            ]
+        }
         Choice::Nearest => [None, Some(Action::PlayNpc), Some(Action::DressLikeMe), Some(Action::SaveNpc), None, None, None, None],
         Choice::Create => [(!v.kept).then_some(Action::KeepNpc), Some(Action::PlayNpc), None, None, None, None, None, None],
     }
