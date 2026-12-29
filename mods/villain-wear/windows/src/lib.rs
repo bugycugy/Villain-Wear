@@ -142,6 +142,10 @@ mod story_body;
 mod story_body_logic;
 #[path = "../../src/face_sculpt.rs"]
 mod face_sculpt;
+#[path = "../../src/body_mesh.rs"]
+pub(crate) mod body_mesh;
+#[path = "../../src/face_swap.rs"]
+pub(crate) mod face_swap;
 #[path = "../../src/face_mesh.rs"]
 mod face_mesh;
 #[path = "../../src/hair_colour.rs"]
@@ -177,6 +181,8 @@ mod appearance_ops_logic;
 mod undress;
 #[path = "../../src/undress_logic.rs"]
 mod undress_logic;
+#[path = "../../src/voice_mod.rs"]
+mod voice_mod;
 #[path = "../../src/dress_gate.rs"]
 mod dress_gate;
 #[path = "../../src/dress_gate_logic.rs"]
@@ -230,6 +236,8 @@ mod tex_stub;
 mod mask_texture;
 #[path = "../../src/eye_colour.rs"]
 mod eye_colour;
+#[path = "../../src/eye_save_guard.rs"]
+mod eye_save_guard;
 mod face_refresh;
 mod iris_native;
 mod native_engine;
@@ -374,46 +382,16 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, reserved: *m
         CreateThread(std::ptr::null(), 0, Some(worker), std::ptr::null(), 0, std::ptr::null_mut());
     }
     if reason == DLL_PROCESS_DETACH {
-        // Always set atomic shutdown flags first.
+        let _ = reserved;
+        // Loader-lock safe teardown: NEVER acquire game/internal locks, call engine routines, or call SuspendThread
+        // inside DllMain. Set atomic shutdown/unloading flags only; the DLL is pinned for process lifetime once started.
         gate_feed::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         STOP.store(true, std::sync::atomic::Ordering::Release);
-        // When `reserved != null`, the process is terminating (`ExitProcess`): other threads are already terminated
-        // arbitrarily (possibly holding heap/WRITE_LOCK/BUSY). Never acquire locks, suspend threads, sleep, or call
-        // game routines under the loader lock during process exit; the OS reclaims all memory immediately.
-        if !reserved.is_null() {
-            return TRUE;
-        }
-        // Explicit `FreeLibrary` detach: unhook and restore live patches cleanly.
-        #[cfg(feature = "testkit")]
-        recolor_test::unload();
-        pack_hold::unload();
-        #[cfg(feature = "testkit")]
-        fur_probe::unload();
-        addon_host::unload();
-        mat_override::unload();
-        add_items::unload();
-        face_mesh::unload();
-        face_sculpt::unload();
-        hair_hit::unload();
-        grillz::unload();
-        mesh_patch::unload();
-        iris_native::unload();
-        tex_native::unload();
-        garment_rgb::unload();
-        frame::unload();
-        pswap::unload();
-        section_cam::unload();
-        item_alias::unload();
-        item_tables::unload();
-        fur_copies::unload();
-        skin_tone::unload();
-        lead_inventory::unload();
-        tattoo_stack::unload();
-        // the world freeze puts the world back from the next script tick, if one still runs (atomics only here)
+        iris_native::mark_unloading();
+        tex_native::set_enabled(false);
+        vise_link::mark_unloading();
         world_freeze::unload();
-        // a parked or standing preview copy is deleted from its own script on the next tick, if one still runs
         preview_copy::unload();
-        truekeys_compat::unload();
     }
     TRUE
 }
@@ -462,6 +440,10 @@ pub(crate) fn stopping() -> bool {
 pub(crate) fn assets_dir() -> Option<PathBuf> {
     let pack = beside("villain-wear-assets").filter(|p| p.is_dir());
     pack.or_else(|| SELF_PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf))
+}
+
+pub(crate) fn data_dir() -> Option<&'static Path> {
+    SELF_PATH.get().and_then(|p| p.parent())
 }
 
 pub(crate) fn beside(name: &str) -> Option<PathBuf> {
@@ -651,14 +633,15 @@ unsafe fn start() -> u32 {
     }
     log(&format!("game found at {game:#x} (game_scarlett_master.exe 1.0.2.1)"));
     GAME_BASE.store(game, std::sync::atomic::Ordering::Release);
+    let _ = eye_save_guard::ensure_installed(game);
 
     if let Some(data_dir) = SELF_PATH.get().and_then(|p| p.parent()) {
         data_files::seed_render_config(data_dir, include_str!("../release-render.txt"));
         addon_host::init_registered_addons(data_dir);
+        voice_mod::init(Some(data_dir), Some(data_dir));
     }
     // the overlay level first: the prefetch of the model list and fur palettes runs only in canvas mode
     let ui_cfg = read_render_cfg();
-    fur_hostility::configure(&ui_cfg);
     hotkeys::configure(&ui_cfg);
     let canvas = overlay::configure_level(&ui_cfg);
     overlay::prefetch_data();
@@ -764,9 +747,10 @@ unsafe fn start() -> u32 {
 
     startup::start_script_host(game, &cfg);
 
-    // From now on: threads that would not resume after a write are tried again every second until they do.
+    // Keep a lightweight watcher alive until unload so threads that fail to resume after any later
+    // `hook::write_live` (e.g. lazy hooks) are always recovered.
     let mut stuck_logged = 0usize;
-    loop {
+    while !stopping() {
         let stuck = hook::recover_stuck();
         if stuck == 0 {
             frame::INSTALL.recovered();
@@ -775,11 +759,42 @@ unsafe fn start() -> u32 {
             log(&if stuck == 0 { format!("{stuck_logged} thread(s) that would not resume after a write are running again") } else { format!("{stuck} thread(s) still would not resume after a write; trying again every second") });
             stuck_logged = stuck;
         }
-        if stuck == 0 && stuck_logged == 0 {
-            // nothing left to do in this thread
-            return 0;
-        }
         std::thread::sleep(Duration::from_secs(1));
+    }
+    0
+}
+
+/// Streams a module file in 64 KiB chunks with an 18-byte overlap (`"ProtagonistSwapMenu".len() - 1`)
+/// so Protagonist Swap 3.1.1 (~800 MiB voice pack) never spikes RAM via `std::fs::read`.
+fn file_is_protag_swap(path: &Path) -> bool {
+    use std::io::Read;
+    const CHUNK: usize = 64 * 1024;
+    const OVERLAP: usize = 18;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if meta.len() > (2u64 << 30) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut buf = vec![0u8; OVERLAP + CHUNK];
+    let mut keep = 0usize;
+    loop {
+        match f.read(&mut buf[keep..keep + CHUNK]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                let end = keep + n;
+                if startup::is_protag_swap_image(&buf[..end]) {
+                    return true;
+                }
+                if end >= OVERLAP {
+                    buf.copy_within(end - OVERLAP..end, 0);
+                    keep = OVERLAP;
+                } else {
+                    keep = end;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
 }
 
@@ -817,10 +832,10 @@ unsafe fn external_protag_swap(scan: &mut SwapScan) -> Option<PathBuf> {
         let path = PathBuf::from(String::from_utf16_lossy(&e.szExePath[..len]));
         let ours = SELF_PATH.get().is_some_and(|p| p == &path);
         let system = windows_dir.as_ref().is_some_and(|w| path.starts_with(w));
-        if !ours && !system && !scan.checked.contains(&path) {
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 << 20)
-                && std::fs::read(&path).is_ok_and(|b| startup::is_protag_swap_image(&b))
-            {
+        let is_exe = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !ours && !system && !is_exe && !scan.checked.contains(&path) {
+            // Protagonist Swap 3.1.1 bundles Vicki's voice (~800 MB); stream in 64 KiB chunks to avoid RAM spikes.
+            if file_is_protag_swap(&path) {
                 found = Some(path);
             } else {
                 scan.checked.insert(path);

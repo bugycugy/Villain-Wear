@@ -10,6 +10,7 @@
 //! host repeats a held direction), A puts the slider back or presses Reset all.
 
 use cac_body_pure as bp;
+use cac_body_pure::body_mesh as bm;
 use cac_body_pure::jiggle as jg;
 use cac_body_pure::presets as ps;
 use cac_body_pure::shared;
@@ -22,17 +23,17 @@ use crate::gfx::{Align, Gfx};
 use crate::text::Weight;
 use crate::theme::*;
 
-const SWATCH_H: f32 = 140.0;
+const SWATCH_H: f32 = 118.0;
 const PRESET_COLS: usize = 4;
-const PRESET_LINE: f32 = 50.0;
-const ROW_H: f32 = 64.0;
-/// A section heading (Overall, Upper body, Lower body, Bounce): space above, the rule below.
-const SECT_H: f32 = 70.0;
+const PRESET_LINE: f32 = 40.0;
+const ROW_H: f32 = 44.0;
+/// A section heading (Overall, Upper body, Lower body, Bounce): compact spacing with rule below.
+const SECT_H: f32 = 44.0;
 /// A group heading inside a section (Chest, Legs ...).
-const GROUP_H: f32 = 44.0;
-const LABEL_W: f32 = 270.0;
-const VALUE_W: f32 = 130.0;
-const TOP_H: f32 = 76.0;
+const GROUP_H: f32 = 30.0;
+const LABEL_W: f32 = 250.0;
+const VALUE_W: f32 = 120.0;
+const TOP_H: f32 = 54.0;
 /// Fraction of the track either side of the own-value mark in which a drag snaps to "own".
 const SNAP: f32 = 0.025;
 /// A Left / Right step, as a fraction of the track (smaller than `SNAP`'s span would hide: keys land on own exactly).
@@ -59,6 +60,9 @@ enum Row {
     /// buttons (`PRESET_BTNS`).
     Presets,
     PresetBtns,
+    /// Modular Body-Mesh Swap (`Upper` / `Lower` quick pickers + `"Stock Body"` reset button).
+    BodyMeshSlot(bm::BodyMeshSlot),
+    BodyMeshReset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +78,7 @@ const PRESET_BTNS: [PresetBtn; 3] = [PresetBtn::Save, PresetBtn::Rename, PresetB
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sect {
     Presets,
+    BodyMesh,
     Overall,
     Upper,
     Lower,
@@ -83,6 +88,7 @@ enum Sect {
 impl Sect {
     fn label(self) -> &'static str {
         match self {
+            Sect::BodyMesh => "Body Mesh",
             Sect::Overall => "Overall",
             Sect::Upper => "Upper Body",
             Sect::Lower => "Lower Body",
@@ -90,6 +96,36 @@ impl Sect {
             Sect::Presets => "Presets",
         }
     }
+}
+
+/// Lead index (`0` = Lucia female, `1` = Jason male) for same-sex Body-Mesh filtering, or `None` if unknown.
+fn body_mesh_lead() -> Option<usize> {
+    let g = shared::lock();
+    match g.female {
+        Some(true) => Some(bm::LUCIA),
+        Some(false) => Some(bm::JASON),
+        None => match g.model {
+            0x6B13_B6B4_3F95_9856 => Some(bm::LUCIA),
+            0xFBF1_DAE4_1545_B75D => Some(bm::JASON),
+            _ => None,
+        },
+    }
+}
+
+fn body_mesh_picker_rects(row: Rect) -> (Rect, Rect, Rect) {
+    let right = row.right();
+    let x0 = row.x + LABEL_W;
+    let w = (right - x0).max(96.0);
+    let btn_w = 36.0;
+    let gap = 8.0;
+    let prev = Rect::new(x0, row.y + 5.0, btn_w, ROW_H - 10.0);
+    let next = Rect::new(right - btn_w, row.y + 5.0, btn_w, ROW_H - 10.0);
+    let val = Rect::new(prev.right() + gap, row.y + 5.0, (w - 2.0 * (btn_w + gap)).max(24.0), ROW_H - 10.0);
+    (prev, val, next)
+}
+
+fn body_mesh_reset_rect(row: Rect) -> Rect {
+    Rect::new(row.x + LABEL_W, row.y + 5.0, 170.0, ROW_H - 10.0)
 }
 
 /// The slider groups under Upper body and Lower body, in the order shown (together: every group of `bp::Group::ORDER`).
@@ -157,6 +193,19 @@ fn rows(part: Part) -> Vec<Row> {
                 v.push(Row::Presets);
             }
             v.push(Row::PresetBtns);
+        }
+    }
+    if let Some(lead) = body_mesh_lead() {
+        let (up, lo) = bm::lock().catalog.count_for_sex(lead == bm::LUCIA);
+        if up > 0 || lo > 0 {
+            v.push(Row::Section(Sect::BodyMesh));
+            if up > 0 {
+                v.push(Row::BodyMeshSlot(bm::BodyMeshSlot::Upper));
+            }
+            if lo > 0 {
+                v.push(Row::BodyMeshSlot(bm::BodyMeshSlot::Lower));
+            }
+            v.push(Row::BodyMeshReset);
         }
     }
     v.extend([Row::Section(Sect::Overall), Row::Size]);
@@ -234,7 +283,13 @@ impl View {
             Row::Bounce(i) => (jg::lock().values.0[i], jg::JG_CTLS[i].lo, jg::JG_CTLS[i].hi),
             Row::Skin(i) => (sk::lock().values.0[i], sk::SK_CTLS[i].lo, sk::SK_CTLS[i].hi),
             Row::Gait => (f32::from(wk::lock().gait), 0.0, f32::from(wk::GAIT_MAX)),
-            Row::Section(_) | Row::Head(_) | Row::Swatches | Row::Presets | Row::PresetBtns => (0.0, 0.0, 1.0),
+            Row::Section(_)
+            | Row::Head(_)
+            | Row::Swatches
+            | Row::Presets
+            | Row::PresetBtns
+            | Row::BodyMeshSlot(_)
+            | Row::BodyMeshReset => (0.0, 0.0, 1.0),
         }
     }
     /// The row's "own" value: size its own, bounce its default, sliders 0.
@@ -284,16 +339,16 @@ fn walk_live() -> bool {
 
 /// The preset buttons of their line, `PRESET_BTNS` in order.
 fn preset_btn_rects(row: Rect) -> [Rect; 3] {
-    let gap = 14.0;
+    let gap = 12.0;
     let w = ((row.w - 2.0 * gap) / 3.0).min(300.0);
-    [0.0, 1.0, 2.0].map(|i| Rect::new(row.x + i * (w + gap), row.y + 8.0, w, ROW_H - 16.0))
+    [0.0, 1.0, 2.0].map(|i| Rect::new(row.x + i * (w + gap), row.y + 4.0, w, ROW_H - 8.0))
 }
 
 /// The preset chips of the presets row, `PRESET_COLS` to a line.
 fn preset_rects(row: Rect, n: usize) -> Vec<Rect> {
-    let gap = 14.0;
+    let gap = 12.0;
     let w = (row.w - gap * (PRESET_COLS as f32 - 1.0)) / PRESET_COLS as f32;
-    (0..n).map(|i| Rect::new(row.x + (i % PRESET_COLS) as f32 * (w + gap), row.y + 6.0 + (i / PRESET_COLS) as f32 * PRESET_LINE, w, 38.0)).collect()
+    (0..n).map(|i| Rect::new(row.x + (i % PRESET_COLS) as f32 * (w + gap), row.y + 4.0 + (i / PRESET_COLS) as f32 * PRESET_LINE, w, 32.0)).collect()
 }
 
 fn row_live(r: Row) -> bool {
@@ -303,6 +358,7 @@ fn row_live(r: Row) -> bool {
         Row::Size | Row::Mass(_) | Row::Slider(_) => shared::available(),
         Row::Gait => walk_live(),
         Row::Presets | Row::PresetBtns => ps::lock().enabled && shared::available(),
+        Row::BodyMeshSlot(_) | Row::BodyMeshReset => body_mesh_lead().is_some(),
         Row::Section(_) | Row::Head(_) => false,
     }
 }
@@ -453,20 +509,20 @@ impl BodyPanel {
     }
 
     fn reset_button(view: Rect) -> Rect {
-        Rect::new(view.right() - PAD - 16.0 - 190.0, view.y + 14.0, 190.0, 44.0)
+        Rect::new(view.right() - PAD - 16.0 - 170.0, view.y + 9.0, 170.0, 36.0)
     }
 
     /// The swatch chips of the swatch row, five to a line.
     fn swatch_rects(row: Rect) -> Vec<Rect> {
-        let (cols, gap) = (5usize, 14.0);
+        let (cols, gap) = (5usize, 12.0);
         let w = ((row.w - gap * (cols as f32 - 1.0)) / cols as f32).min(150.0);
         (0..sk::PRESETS.len())
-            .map(|i| Rect::new(row.x + (i % cols) as f32 * (w + gap), row.y + 6.0 + (i / cols) as f32 * 58.0, w, 30.0))
+            .map(|i| Rect::new(row.x + (i % cols) as f32 * (w + gap), row.y + 4.0 + (i / cols) as f32 * 52.0, w, 26.0))
             .collect()
     }
 
     fn track_rect(r: Rect) -> Rect {
-        Rect::new(r.x + LABEL_W, r.y + 29.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
+        Rect::new(r.x + LABEL_W, r.y + 19.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
     }
 
     /// Pad / keyboard. True when the key was used. `view` = the widget's rectangle (for scrolling the focus into view).
@@ -484,6 +540,17 @@ impl BodyPanel {
             Key::Left | Key::Right => {
                 if list[self.focus] == Some(Row::PresetBtns) {
                     self.btn = if k == Key::Right { (self.btn + 1).min(PRESET_BTNS.len() - 1) } else { self.btn.saturating_sub(1) };
+                    self.scroll_to_focus(view);
+                    return true;
+                }
+                if let Some(Row::BodyMeshSlot(slot)) = list[self.focus] {
+                    if let Some(lead) = body_mesh_lead() {
+                        bm::ui_cycle(lead, slot, if k == Key::Right { 1 } else { -1 });
+                    }
+                    self.scroll_to_focus(view);
+                    return true;
+                }
+                if list[self.focus] == Some(Row::BodyMeshReset) {
                     self.scroll_to_focus(view);
                     return true;
                 }
@@ -525,6 +592,16 @@ impl BodyPanel {
                     }
                 }
                 Some(Row::PresetBtns) => self.press_preset(PRESET_BTNS[self.btn]),
+                Some(Row::BodyMeshSlot(slot)) => {
+                    if let Some(lead) = body_mesh_lead() {
+                        bm::ui_cycle(lead, slot, 1);
+                    }
+                }
+                Some(Row::BodyMeshReset) => {
+                    if let Some(lead) = body_mesh_lead() {
+                        bm::ui_reset_stock(lead);
+                    }
+                }
                 Some(r) => Self::put(r, None),
             },
             _ => return false,
@@ -559,17 +636,23 @@ impl BodyPanel {
             g.unclip();
             return;
         }
-        let note = if !v.ready {
-            if v.reason.is_empty() { "Waiting for the character to stand. Sliders work once it does.".to_string() } else { v.reason.clone() }
+        let (ready, reason) = if self.part == Part::Skin {
+            let s = sk::lock();
+            (s.enabled && s.ready, String::new())
+        } else {
+            (v.ready, v.reason.clone())
+        };
+        let note = if !ready {
+            if reason.is_empty() { "Waiting for the character to stand. Sliders work once it does.".to_string() } else { reason }
         } else if self.part == Part::Body {
             "0 is the character's own body. Changes preview live; press Wear to save.".to_string()
         } else {
             "Changes preview live on the character in front of you; press Wear to save.".to_string()
         };
-        g.text(&note, view.x + PAD, view.y + 24.0, T_BODY - 2.0, Weight::Regular, if v.ready { MIST_DIM } else { WARNING });
+        g.text(&note, view.x + PAD, view.y + 16.0, T_BODY - 2.0, Weight::Regular, if ready { MIST_DIM } else { WARNING });
         let rb = Self::reset_button(view);
         g.rrect(rb, RADIUS, STEEL_HI);
-        g.text_in(if self.part == Part::Skin { "Reset" } else { "Reset all" }, rb, T_BODY, Weight::Semibold, if v.ready { IVORY } else { MIST_DIM }, Align::Center);
+        g.text_in(if self.part == Part::Skin { "Reset" } else { "Reset all" }, rb, T_BODY, Weight::Semibold, if ready { IVORY } else { MIST_DIM }, Align::Center);
         if focus == Some(None) {
             g.stroke(rb.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
@@ -582,14 +665,16 @@ impl BodyPanel {
             }
             match r {
                 Row::Section(sc) => {
-                    g.text(sc.label(), rect.x, rect.y + 30.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
+                    g.text(sc.label(), rect.x, rect.y + 14.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
                     if sc == Sect::Presets {
-                        g.text_in("Add a character's body in the Character tab, under Models", Rect::new(rect.x + 180.0, rect.y + 30.0, (rect.w - 180.0).max(1.0), 28.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
+                        g.text_in("Add a character's body in the Character tab, under Models", Rect::new(rect.x + 180.0, rect.y + 14.0, (rect.w - 180.0).max(1.0), 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
+                    } else if sc == Sect::BodyMesh {
+                        g.text_in("Same-sex adult torso & legs; skin tone auto-matches", Rect::new(rect.x + 180.0, rect.y + 14.0, (rect.w - 180.0).max(1.0), 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
                     }
-                    g.line(rect.x, rect.bottom() - 6.0, rect.right(), rect.bottom() - 6.0, 1.0, STEEL);
+                    g.line(rect.x, rect.bottom() - 4.0, rect.right(), rect.bottom() - 4.0, 1.0, STEEL);
                 }
                 Row::Head(gr) => {
-                    g.text(group_label(gr), rect.x, rect.y + 26.0, T_BODY, Weight::Semibold, IVORY);
+                    g.text(group_label(gr), rect.x, rect.y + 8.0, T_BODY, Weight::Semibold, IVORY);
                 }
                 Row::Presets => {
                     let (names, sel): (Vec<String>, Option<usize>) = {
@@ -644,6 +729,38 @@ impl BodyPanel {
                         g.stroke(rect.inset(-3.0), RADIUS, 3.0, CHAMPAGNE_HI);
                     }
                 }
+                Row::BodyMeshSlot(slot) => {
+                    let lead = body_mesh_lead().unwrap_or(bm::LUCIA);
+                    let (label, active) = {
+                        let bm_g = bm::lock();
+                        (bm::selected_label(&bm_g, lead, slot), bm_g.selected[lead].get(slot).is_some())
+                    };
+                    let title = match slot {
+                        bm::BodyMeshSlot::Upper => "Upper Body",
+                        bm::BodyMeshSlot::Lower => "Lower Body",
+                    };
+                    g.text(title, rect.x, rect.y + 11.0, T_BODY, Weight::Regular, MIST);
+                    let (prev, val, next) = body_mesh_picker_rects(rect);
+                    g.rrect(prev, RADIUS, STEEL_HI);
+                    g.text_in("<", prev, T_BODY, Weight::Semibold, IVORY, Align::Center);
+                    g.rrect(val, RADIUS, STEEL.faded(0.75));
+                    g.text_in(&label, val, T_BODY - 1.0, if active { Weight::Semibold } else { Weight::Regular }, if active { CHAMPAGNE } else { MIST_DIM }, Align::Center);
+                    g.rrect(next, RADIUS, STEEL_HI);
+                    g.text_in(">", next, T_BODY, Weight::Semibold, IVORY, Align::Center);
+                    if focus == Some(Some(r)) {
+                        g.stroke(rect.inset(-3.0), RADIUS, 3.0, CHAMPAGNE_HI);
+                    }
+                }
+                Row::BodyMeshReset => {
+                    let lead = body_mesh_lead().unwrap_or(bm::LUCIA);
+                    let active = !bm::lock().selected[lead].is_empty();
+                    let btn = body_mesh_reset_rect(rect);
+                    g.rrect(btn, RADIUS, STEEL_HI);
+                    g.text_in("Stock Body", btn, T_BODY, Weight::Semibold, if active { IVORY } else { MIST_DIM }, Align::Center);
+                    if focus == Some(Some(r)) {
+                        g.stroke(btn.inset(-3.0), RADIUS, 3.0, CHAMPAGNE_HI);
+                    }
+                }
                 _ => {
                     self.draw_row(g, &v, r, rect);
                     if focus == Some(Some(r)) {
@@ -673,7 +790,13 @@ impl BodyPanel {
             Row::Bounce(i) => bounce_label(i).to_string(),
             Row::Skin(i) => nice(sk::SK_CTLS[i].label),
             Row::Gait => "Preview gait".to_string(),
-            Row::Section(_) | Row::Head(_) | Row::Swatches | Row::Presets | Row::PresetBtns => return,
+            Row::Section(_)
+            | Row::Head(_)
+            | Row::Swatches
+            | Row::Presets
+            | Row::PresetBtns
+            | Row::BodyMeshSlot(_)
+            | Row::BodyMeshReset => return,
         };
         let live = match r {
             Row::Bounce(_) => jg::lock().enabled,
@@ -686,10 +809,10 @@ impl BodyPanel {
         let t = if hi > lo { ((pos - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
         let mark = v.own_mark(r);
         let held = v.let_go(r);
-        g.text(&label, rect.x, rect.y + 18.0, T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM });
+        g.text(&label, rect.x, rect.y + 11.0, T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM });
         g.rrect(tr, 3.0, STEEL.faded(0.7));
         // the own-value mark
-        g.rrect(Rect::new(tr.x + tr.w * mark - 1.0, tr.y - 7.0, 2.0, 20.0), 1.0, MIST_DIM);
+        g.rrect(Rect::new(tr.x + tr.w * mark - 1.0, tr.y - 6.0, 2.0, 18.0), 1.0, MIST_DIM);
         let changed = match r {
             Row::Size => v.ov.size.is_some(),
             Row::Bounce(i) => (pos - jg::JG_CTLS[i].def).abs() > 1e-6,
@@ -702,7 +825,7 @@ impl BodyPanel {
             g.rrect(Rect::new(a, tr.y, (b - a).max(2.0), tr.h), 3.0, CHAMPAGNE.faded(0.8));
         }
         let knob = if !live { STEEL_HI } else if self.drag == Some(r) { CHAMPAGNE_HI } else if changed { CHAMPAGNE } else { MIST };
-        g.circle(tr.x + tr.w * t, tr.y + 3.0, 11.0, knob);
+        g.circle(tr.x + tr.w * t, tr.y + 3.0, 9.0, knob);
         let text = match r {
             Row::Size => format!("{:.3}x", pos),
             Row::Bounce(_) => format!("{:.2}", pos),
@@ -710,12 +833,12 @@ impl BodyPanel {
             Row::Gait => wk::gait_label(pos.round().clamp(0.0, 3.0) as u8).to_string(),
             _ => format!("{:+.2}", pos),
         };
-        let vr = Rect::new(rect.right() - VALUE_W + 20.0, rect.y, VALUE_W - 20.0, ROW_H);
+        let vr = Rect::new(rect.right() - VALUE_W + 16.0, rect.y, VALUE_W - 16.0, ROW_H);
         g.text_in(&text, vr, T_BODY, Weight::Regular, if held { WARNING } else if changed { IVORY } else { MIST_DIM }, Align::Right);
         if held {
-            g.text("held by the game", rect.x + LABEL_W, rect.y + 46.0, T_CAPTION, Weight::Regular, WARNING);
+            g.text("held by the game", rect.x + LABEL_W, rect.y + 30.0, T_CAPTION, Weight::Regular, WARNING);
         } else if let (Row::Size, Some(why)) = (r, v.size_held) {
-            g.text(why, rect.x + LABEL_W, rect.y + 46.0, T_CAPTION, Weight::Regular, WARNING);
+            g.text(why, rect.x + LABEL_W, rect.y + 30.0, T_CAPTION, Weight::Regular, WARNING);
         }
     }
 
@@ -733,7 +856,8 @@ impl BodyPanel {
         }
         self.clamp_scroll(view);
         let Some((mx, my)) = mouse else { return used };
-        let any_live = if self.part == Part::Skin { sk::lock().enabled } else { shared::available() || jg::lock().enabled || walk_live() };
+        let bm_live = body_mesh_lead().is_some_and(|l| bm::available_for_sex(l == bm::LUCIA));
+        let any_live = if self.part == Part::Skin { sk::lock().enabled } else { shared::available() || jg::lock().enabled || walk_live() || bm_live };
         if !any_live {
             return used || inside && click;
         }
@@ -766,6 +890,25 @@ impl BodyPanel {
                             if let Some(i) = preset_btn_rects(rect).iter().position(|c| c.contains(mx, my)) {
                                 self.btn = i;
                                 self.press_preset(PRESET_BTNS[i]);
+                            }
+                            break;
+                        }
+                        Row::BodyMeshSlot(slot) => {
+                            if let Some(lead) = body_mesh_lead() {
+                                let (prev, val, next) = body_mesh_picker_rects(rect);
+                                if prev.contains(mx, my) {
+                                    bm::ui_cycle(lead, slot, -1);
+                                } else if next.contains(mx, my) || val.contains(mx, my) {
+                                    bm::ui_cycle(lead, slot, 1);
+                                }
+                            }
+                            break;
+                        }
+                        Row::BodyMeshReset => {
+                            if let Some(lead) = body_mesh_lead() {
+                                if body_mesh_reset_rect(rect).contains(mx, my) {
+                                    bm::ui_reset_stock(lead);
+                                }
                             }
                             break;
                         }
@@ -825,7 +968,13 @@ impl BodyPanel {
             Row::Gait => {
                 wk::ui_gait(pos.unwrap_or(0.0));
             }
-            Row::Section(_) | Row::Head(_) | Row::Swatches | Row::Presets | Row::PresetBtns => {}
+            Row::Section(_)
+            | Row::Head(_)
+            | Row::Swatches
+            | Row::Presets
+            | Row::PresetBtns
+            | Row::BodyMeshSlot(_)
+            | Row::BodyMeshReset => {}
         }
     }
 }
@@ -916,7 +1065,7 @@ mod tests {
             if is_head(*x) {
                 let n = r.get(i + 1).copied();
                 let ok = match x {
-                    Row::Section(_) => matches!(n, Some(Row::Head(_) | Row::Size | Row::Bounce(_))),
+                    Row::Section(_) => matches!(n, Some(Row::Head(_) | Row::Size | Row::Bounce(_) | Row::BodyMeshSlot(_))),
                     _ => matches!(n, Some(Row::Slider(_))),
                 };
                 assert!(ok, "orphan heading {x:?}");
@@ -951,5 +1100,49 @@ mod tests {
         assert_eq!(nice("Breast shape: round"), "Breast Roundness");
         assert_eq!(nice("Love handles fat"), "Love Handles Fat");
         assert!(bp::SLIDERS.iter().all(|s| !nice(s.label).contains(':')));
+    }
+
+    #[test]
+    fn body_mesh_section_filters_strictly_by_edited_lead_gender_and_resets_to_stock() {
+        let _g = crate::GLOBAL_BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_female = shared::lock().female;
+        let prev_cat = {
+            let mut bm_g = bm::lock();
+            bm_g.selected = [bm::BodyMeshSelection::stock(), bm::BodyMeshSelection::stock()];
+            bm_g.pending_change = None;
+            std::mem::replace(
+                &mut bm_g.catalog,
+                bm::BodyMeshCatalog::parse(
+                    "733367a8\tupper\tM\tpack\t78b26fde46360cd8\t148\tCal (Smooth Male)\n\
+                     53a75c53\tlower\tM\tpack\t78b26fde46360cd8\t146\tCal Legs\n\
+                     806b7d17\tupper\tF\tpack\t95460bfdb3907738\t149\tMandy (Slim Female)\n",
+                ),
+            )
+        };
+
+        // Jason (male): shows Body Mesh with both Upper and Lower + Stock Body, cycles only male entries.
+        shared::lock().female = Some(false);
+        let r_m = rows(Part::Body);
+        assert!(r_m.contains(&Row::Section(Sect::BodyMesh)));
+        assert!(r_m.contains(&Row::BodyMeshSlot(bm::BodyMeshSlot::Upper)));
+        assert!(r_m.contains(&Row::BodyMeshSlot(bm::BodyMeshSlot::Lower)));
+        assert!(r_m.contains(&Row::BodyMeshReset));
+        assert!(bm::ui_cycle(bm::JASON, bm::BodyMeshSlot::Upper, 1));
+        assert_eq!(bm::lock().selected[bm::JASON].upper, Some((0x7333_67a8, 0x78b2_6fde_4636_0cd8)));
+        assert!(bm::ui_reset_stock(bm::JASON));
+        assert!(bm::lock().selected[bm::JASON].is_empty());
+
+        // Lucia (female): catalog has only female Upper (no female Lower) -> only Upper + Reset shown.
+        shared::lock().female = Some(true);
+        let r_f = rows(Part::Body);
+        assert!(r_f.contains(&Row::Section(Sect::BodyMesh)));
+        assert!(r_f.contains(&Row::BodyMeshSlot(bm::BodyMeshSlot::Upper)));
+        assert!(!r_f.contains(&Row::BodyMeshSlot(bm::BodyMeshSlot::Lower)));
+
+        shared::lock().female = prev_female;
+        let mut bm_g = bm::lock();
+        bm_g.catalog = prev_cat;
+        bm_g.selected = [bm::BodyMeshSelection::stock(), bm::BodyMeshSelection::stock()];
+        bm_g.pending_change = None;
     }
 }

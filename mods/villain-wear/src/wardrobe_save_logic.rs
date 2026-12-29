@@ -214,20 +214,43 @@ pub fn clean_pairs(items: &[u32], vars: &[(u32, u32)], default_variant: u32) -> 
     out
 }
 
-/// Highest item category the wardrobe takes (Modmee `wardrobesave.inc` 167: `p->cat>30` is refused).
-pub const MAX_CATEGORY: u32 = 30;
+/// Returns `true` when `slot` (32-bit metaped JOAAT slot hash at record `+0x18`) is a wearable
+/// clothing/accessory slot — rejecting zero/empty, body/anatomy, person, hair, grooming, makeup,
+/// and tattoo slots.
+pub fn is_wardrobe_slot(slot: u32) -> bool {
+    if slot == 0 {
+        return false;
+    }
+    if crate::appearance_logic::is_person(slot)
+        || crate::appearance_logic::is_hair(slot)
+        || crate::appearance_logic::is_grooming(slot)
+        || crate::probe_logic::MODEL_ANATOMY_SLOTS.contains(&slot)
+        || crate::parlor_logic::is_tattoo_slot(slot)
+        || matches!(slot, 0xd45c_c3ce | 0x1a19_ee85 | 0x129c_4311)
+    {
+        return false;
+    }
+    match crate::probe_logic::worn_slot_category(slot) {
+        Some(cat) => crate::undress_logic::is_clothing(cat),
+        None => true,
+    }
+}
 
 /// What is known of one piece, read by the live side (`wardrobe_save.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     /// One of Villain Wear's own ids, or a synthetic child of a stock item (twin, eye, skin, colourway, fur, kit).
     pub ours: bool,
+    /// Body/anatomy piece (`player_wear::is_body_piece`).
+    pub is_body: bool,
     /// In the title's wardrobe catalogue.
     pub in_catalog: bool,
+    /// Catalogue category is wearable clothing/accessories (not hair, makeup, beard, nails, tattoos, or People's Pieces).
+    pub wearable_catalog: bool,
     /// Has a record in the item table of the played body's type (not the other sex's piece).
     pub fits_body: bool,
-    /// The item's category, None when unreadable.
-    pub category: Option<u32>,
+    /// The item's 32-bit metaped slot hash (+0x18), None when unreadable.
+    pub slot: Option<u32>,
 }
 
 /// Why a piece cannot go into a title wardrobe slot (None: it can). Modmee `wardrobesave.inc` 149-176 refuses these;
@@ -235,11 +258,13 @@ pub struct Facts {
 pub fn drop_reason(f: &Facts) -> Option<&'static str> {
     if f.ours {
         Some("ours")
+    } else if f.is_body {
+        Some("body")
     } else if !f.in_catalog {
         Some("not_in_catalog")
     } else if !f.fits_body {
         Some("wrong_sex")
-    } else if f.category.is_none_or(|c| c > MAX_CATEGORY) {
+    } else if !f.wearable_catalog || f.slot.is_none_or(|s| !is_wardrobe_slot(s)) {
         Some("category")
     } else {
         None
@@ -432,22 +457,59 @@ mod tests {
     }
 
     fn good() -> Facts {
-        Facts { ours: false, in_catalog: true, fits_body: true, category: Some(12) }
+        Facts {
+            ours: false,
+            is_body: false,
+            in_catalog: true,
+            wearable_catalog: true,
+            fits_body: true,
+            slot: Some(0x1b3e_549c), // Shirts (32-bit JOAAT slot hash)
+        }
     }
 
     #[test]
     fn a_stock_catalogue_piece_of_the_body_is_kept() {
         assert_eq!(drop_reason(&good()), None);
-        assert_eq!(drop_reason(&Facts { category: Some(MAX_CATEGORY), ..good() }), None);
+        for clothing_slot in [
+            0x1b3e_549c, // Shirts
+            0x3f50_f104, // T-Shirts & Tops
+            0x1d4c_528a, // Pants
+            0x777e_c6ef, // Shoes
+            0x9925_c067, // Hats & Caps
+            0x7505_ef42, // Masks
+            0x768b_c00a, // Underwear
+        ] {
+            assert_eq!(drop_reason(&Facts { slot: Some(clothing_slot), ..good() }), None, "slot {clothing_slot:#010x}");
+        }
     }
 
     #[test]
     fn each_reason_drops_the_piece() {
         assert_eq!(drop_reason(&Facts { ours: true, ..good() }), Some("ours"));
+        assert_eq!(drop_reason(&Facts { is_body: true, ..good() }), Some("body"));
         assert_eq!(drop_reason(&Facts { in_catalog: false, ..good() }), Some("not_in_catalog"));
         assert_eq!(drop_reason(&Facts { fits_body: false, ..good() }), Some("wrong_sex"));
-        assert_eq!(drop_reason(&Facts { category: Some(MAX_CATEGORY + 1), ..good() }), Some("category"));
-        assert_eq!(drop_reason(&Facts { category: None, ..good() }), Some("category"), "unreadable = refuse");
+        assert_eq!(drop_reason(&Facts { wearable_catalog: false, ..good() }), Some("category"));
+        assert_eq!(drop_reason(&Facts { slot: None, ..good() }), Some("category"), "unreadable = refuse");
+        assert_eq!(drop_reason(&Facts { slot: Some(0), ..good() }), Some("category"), "empty slot = refuse");
+        for rejected_slot in [
+            0x3817_131d, // bodyuppers (person/body)
+            0x4492_5bfd, // bodylowers (person/body)
+            0x378a_d10c, // heads (person/body)
+            0xea24_b45e, // eyes (person/body)
+            0x864b_03ae, // hairstyles (grooming)
+            0x44d2_709f, // beards (grooming)
+            0x83bc_550a, // haircolor (grooming)
+            0x9f7c_e58f, // lipstick (makeup)
+            0xd45c_c3ce, // full-face makeup
+            0x0d1f_1b4d, // tattoo slot (tattoobackfull)
+        ] {
+            assert_eq!(
+                drop_reason(&Facts { slot: Some(rejected_slot), ..good() }),
+                Some("category"),
+                "body/person/grooming slot {rejected_slot:#010x} must be dropped"
+            );
+        }
     }
 
     #[test]

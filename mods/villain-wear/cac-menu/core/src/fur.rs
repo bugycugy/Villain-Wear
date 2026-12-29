@@ -60,9 +60,10 @@ pub fn crossfit(item: u32, is_fur: bool, twin_fits: Option<bool>) -> CrossFit {
     }
 }
 
-/// Items findings/DK-black-materials/affected-items.tsv found drawn (near) jet black on their cards (63, sorted): the
-/// item's colour composite missed at dressing (DK s0, INFERRED strong).
-pub const BLACK_PRONE: [u32; 63] = [0x07ad_e72b, 0x09e2_13de, 0x161f_e7d1, 0x249d_1f28, 0x2987_5780, 0x310c_2f19, 0x324d_2df4, 0x363c_f0eb, 0x378f_d267, 0x452f_8ed0, 0x45b8_d964, 0x45d4_3ef2, 0x483a_60f4, 0x548d_e38c, 0x56c9_e924, 0x588c_7d01, 0x5eef_f974, 0x5fbc_5b9f, 0x5ff8_b2d8, 0x6438_2d50, 0x6976_bd84, 0x6d69_ba21, 0x6d9c_24f7, 0x6f44_e2fa, 0x70ab_c40c, 0x7d1e_b0ba, 0x81cf_aede, 0x8480_7af7, 0x854e_5478, 0x89c8_b24a, 0x8ab7_40ad, 0x8c9a_28f1, 0x8e3d_6460, 0x8f8e_0874, 0x94ee_c470, 0x9aeb_0236, 0x9fa6_4231, 0xa660_c309, 0xacea_802e, 0xb20e_9fb0, 0xb466_16cc, 0xb577_082f, 0xb642_0735, 0xb665_51d9, 0xc0de_f5cb, 0xc41b_0ca9, 0xc9b9_744d, 0xc9db_2102, 0xcd41_88b1, 0xce38_38d5, 0xcef0_c91b, 0xd2a9_a9c6, 0xd40d_69f7, 0xd6d7_f89b, 0xdf52_69a6, 0xe39c_feba, 0xe556_cf37, 0xe832_a1b2, 0xf68d_a49f, 0xf92f_9309, 0xfbf9_0a01, 0xfe83_4c66, 0xfee2_a9d6];
+/// Items findings/DK-black-materials/affected-items.tsv found drawn (near) jet black on their cards, plus white sports
+/// socks (`12510f45`, `1cd3f55f`) sharing the same all-black base map (`ttdb_peds_1_3:1142`) and `a7c8d8e0` palette
+/// (65, sorted): the item's colour composite missed at dressing (DK s0, INFERRED strong).
+pub const BLACK_PRONE: [u32; 65] = [0x07ad_e72b, 0x09e2_13de, 0x1251_0f45, 0x161f_e7d1, 0x1cd3_f55f, 0x249d_1f28, 0x2987_5780, 0x310c_2f19, 0x324d_2df4, 0x363c_f0eb, 0x378f_d267, 0x452f_8ed0, 0x45b8_d964, 0x45d4_3ef2, 0x483a_60f4, 0x548d_e38c, 0x56c9_e924, 0x588c_7d01, 0x5eef_f974, 0x5fbc_5b9f, 0x5ff8_b2d8, 0x6438_2d50, 0x6976_bd84, 0x6d69_ba21, 0x6d9c_24f7, 0x6f44_e2fa, 0x70ab_c40c, 0x7d1e_b0ba, 0x81cf_aede, 0x8480_7af7, 0x854e_5478, 0x89c8_b24a, 0x8ab7_40ad, 0x8c9a_28f1, 0x8e3d_6460, 0x8f8e_0874, 0x94ee_c470, 0x9aeb_0236, 0x9fa6_4231, 0xa660_c309, 0xacea_802e, 0xb20e_9fb0, 0xb466_16cc, 0xb577_082f, 0xb642_0735, 0xb665_51d9, 0xc0de_f5cb, 0xc41b_0ca9, 0xc9b9_744d, 0xc9db_2102, 0xcd41_88b1, 0xce38_38d5, 0xcef0_c91b, 0xd2a9_a9c6, 0xd40d_69f7, 0xd6d7_f89b, 0xdf52_69a6, 0xe39c_feba, 0xe556_cf37, 0xe832_a1b2, 0xf68d_a49f, 0xf92f_9309, 0xfbf9_0a01, 0xfe83_4c66, 0xfee2_a9d6];
 
 /// After this long on the copy, a fur or black-prone pick is dressed once more (DK s5 fix 2: a second apply, with all
 /// assets resident, builds the colour composite a race missed). Once per preview: bounded.

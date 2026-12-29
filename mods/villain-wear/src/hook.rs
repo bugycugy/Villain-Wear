@@ -337,11 +337,11 @@ fn chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str, 
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let thunk = alloc_sealed(entry, &entry_thunk(before, prologue, entry + prologue.len(), refuse))?;
         let mut jump = vec![0xE9];
         jump.extend(rel32(entry + 5, thunk)?);
@@ -360,17 +360,17 @@ pub fn hook_entry_rbx_chainable(entry: usize, prologue: &[u8], before: BeforeRbx
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let code = with_rbx_arg(before_thunk(before as usize, prologue, entry + prologue.len(), false))?;
         let thunk = alloc_sealed(entry, &code)?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let code = with_rbx_arg(before_thunk(before as usize, &[], det.target, false))?;
@@ -385,16 +385,16 @@ pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Bef
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let thunk = alloc_sealed(entry, &before_thunk(before as usize, prologue, entry + prologue.len(), true))?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let thunk = alloc_sealed(entry, &before_thunk(before as usize, &[], det.target, true))?;
@@ -525,17 +525,17 @@ pub fn hook_entry_after_chainable(
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
+    let mut found = vec![0u8; prologue.len().max(14)];
     if !crate::mem::bytes(entry, &mut found) {
         return Err(format!("{what}: unreadable at {entry:#x}"));
     }
-    if found == prologue {
+    if &found[..prologue.len()] == prologue {
         let code = after_stub(0, after as usize, prologue, entry + prologue.len());
         let thunk = alloc_sealed(entry, &code)?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let code = after_stub(0, after as usize, &[], det.target);
@@ -562,6 +562,28 @@ pub fn hook_tail(base: usize, tail: &crate::tail_hook_logic::Tail, after: After,
     new.extend(rel32(at + 5, page)?);
     new.resize(l::PATCH, 0x90);
     Ok(Patch { at, expected: found[..l::PATCH].to_vec(), new, what })
+}
+
+/// Whether the running PengVIn host exposes ABI 1.6+ shared detour chains (`host.detours`).
+/// When true, function-entry hooks join the host's chain and never fall back to raw `stage_patch` during pre-boot
+/// (avoiding `DetourError::OtherCode` aborts when VISE / ViceHook / VISF / ExtendedShops also detour the site).
+pub fn host_has_detours() -> bool {
+    crate::host().is_some_and(|h| h.raw().detours.ctx != 0)
+}
+
+/// Reads the title's own relocated bytes at `at..at + out.len()`, bypassing any live detour chains or patches via
+/// PengVIn ABI 1.6+ `detours_more.original_bytes`, falling back to live memory reads on older hosts.
+pub fn original_bytes(at: usize, out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if let Some(host) = crate::host() {
+        let more = &host.raw().detours_more;
+        if more.ctx != 0 && unsafe { (more.original_bytes)(more.ctx, at, out.as_mut_ptr(), out.len()) } {
+            return true;
+        }
+    }
+    crate::mem::bytes(at, out)
 }
 
 /// Joins PengVIn's detour chain at `entry` (host ABI 1.6), which other mods can share. `detour` calls `original`,
@@ -596,13 +618,38 @@ fn join_chain_on(
     }
 }
 
+fn chain_tail_jmp(code: &mut Vec<u8>, original: &'static AtomicUsize) {
+    code.truncate(code.len() - 14);
+    // Preserve every GPR (including rax) and RFLAGS while jumping indirectly through `*original`.
+    code.extend([0x48, 0x8D, 0x64, 0x24, 0xF8]); // lea rsp, [rsp-8]
+    code.push(0x50); // push rax
+    code.extend([0x48, 0xA1]); // mov rax, [original]
+    code.extend((original.as_ptr() as u64).to_le_bytes());
+    code.extend([0x48, 0x89, 0x44, 0x24, 0x08]); // mov [rsp+8], rax
+    code.push(0x58); // pop rax
+    code.push(0xC3); // ret
+}
+
 /// [`join_chain`] for a `before` observer/mutator hook (no refusal): runs `before`, then jumps through `original`.
 pub fn join_chain_before(entry: usize, prologue: &[u8], before: Before, original: &'static AtomicUsize) -> Result<u64, String> {
     let mut code = before_thunk(before as usize, &[], 0, false);
-    code.truncate(code.len() - 14);
-    code.extend([0x48, 0xA1]); // mov rax, [original]
-    code.extend((original.as_ptr() as u64).to_le_bytes());
-    code.extend([0xFF, 0xE0]); // jmp rax
+    chain_tail_jmp(&mut code, original);
+    let thunk = alloc_sealed(entry, &code)?;
+    join_chain(entry, prologue, thunk, original)
+}
+
+/// [`join_chain`] for a skippable `before` hook: `regs.rax != 0` returns `rax` early; `regs.rax == 0` jumps through `original`.
+pub fn join_chain_skippable(entry: usize, prologue: &[u8], before: Before, original: &'static AtomicUsize) -> Result<u64, String> {
+    let mut code = before_thunk(before as usize, &[], 0, true);
+    chain_tail_jmp(&mut code, original);
+    let thunk = alloc_sealed(entry, &code)?;
+    join_chain(entry, prologue, thunk, original)
+}
+
+/// [`join_chain`] for a `before` hook that also receives untouched `rbx` as its second Win64 argument.
+pub fn join_chain_rbx(entry: usize, prologue: &[u8], before: BeforeRbx, original: &'static AtomicUsize) -> Result<u64, String> {
+    let mut code = with_rbx_arg(before_thunk(before as usize, &[], 0, false))?;
+    chain_tail_jmp(&mut code, original);
     let thunk = alloc_sealed(entry, &code)?;
     join_chain(entry, prologue, thunk, original)
 }
@@ -617,11 +664,52 @@ pub fn join_chain_refusing(entry: usize, prologue: &[u8], before: Before, origin
 /// [`refusing_thunk`] with a jump through `original` in place of the one to a fixed address (rax is spent already).
 fn chain_thunk(before: Before, original: &'static AtomicUsize) -> Vec<u8> {
     let mut code = refusing_thunk(before, &[], 0);
-    code.truncate(code.len() - 14);
-    code.extend([0x48, 0xA1]); // mov rax, [original]
-    code.extend((original.as_ptr() as u64).to_le_bytes());
-    code.extend([0xFF, 0xE0]); // jmp rax
+    chain_tail_jmp(&mut code, original);
     code
+}
+
+/// Around-call thunk for [`join_chain_around`]: calls `swap(ctx, tag)`, invokes `[original]` with `rcx = ctx`,
+/// calls `restore(ctx, saved)`, and returns the original's `rax`.
+pub fn around_stub_chained(swap: usize, restore: usize, tag: u64, original: &'static AtomicUsize) -> Vec<u8> {
+    let mut h = Vec::with_capacity(96);
+    h.extend([0x53, 0x56]); // push rbx; push rsi (rsp stays 8 mod 16)
+    h.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28 (16-aligned + shadow space)
+    h.extend([0x48, 0x89, 0xCB]); // mov rbx, rcx (ctx)
+    h.extend([0x48, 0xBA]);
+    h.extend(tag.to_le_bytes()); // mov rdx, tag
+    h.extend([0x48, 0xB8]);
+    h.extend((swap as u64).to_le_bytes());
+    h.extend([0xFF, 0xD0]); // call swap(ctx, tag)
+    h.extend([0x48, 0x89, 0xC6]); // mov rsi, rax (saved)
+    h.extend([0x48, 0x89, 0xD9]); // mov rcx, rbx
+    h.extend([0x48, 0xA1]);
+    h.extend((original.as_ptr() as u64).to_le_bytes()); // mov rax, [original]
+    h.extend([0xFF, 0xD0]); // call rax
+    h.extend([0x48, 0x89, 0xD9]); // mov rcx, rbx
+    h.extend([0x48, 0x89, 0xF2]); // mov rdx, rsi
+    h.extend([0x48, 0x89, 0xC3]); // mov rbx, rax (its return value)
+    h.extend([0x48, 0xB8]);
+    h.extend((restore as u64).to_le_bytes());
+    h.extend([0xFF, 0xD0]); // call restore(ctx, saved)
+    h.extend([0x48, 0x89, 0xD8]); // mov rax, rbx
+    h.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    h.extend([0x5E, 0x5B, 0xC3]); // pop rsi; pop rbx; ret
+    h
+}
+
+/// [`join_chain`] for an around-native hook (`item_alias.rs`): wraps `entry` in PengVIn's shared detour chain so
+/// VISE, ExtendedShops, ViceHook, and other mods can detour the same native without conflict.
+pub fn join_chain_around(
+    entry: usize,
+    prologue: &[u8],
+    swap: Swap,
+    restore: Restore,
+    tag: u64,
+    original: &'static AtomicUsize,
+) -> Result<u64, String> {
+    let code = around_stub_chained(swap as usize, restore as usize, tag, original);
+    let thunk = alloc_sealed(entry, &code)?;
+    join_chain(entry, prologue, thunk, original)
 }
 
 /// Leaves the chain; `original` stays callable for threads still inside the detour.
@@ -1129,5 +1217,24 @@ mod tests {
         assert_eq!(original.load(Ordering::Relaxed), 0x3000);
         assert!(join_chain_on(&host, 0x1000, &[0x90; 5], 0x2000, &original).unwrap_err().contains("status 2"));
         assert!(join_chain_on(&old_host, 0x1000, &PROLOGUE, 0x2000, &original).is_err());
+    }
+
+    #[test]
+    fn chained_around_and_skippable_thunks_invoke_original_slot() {
+        static ORIG: AtomicUsize = AtomicUsize::new(0);
+        let around = around_stub_chained(0x1111, 0x2222, 42, &ORIG);
+        assert_eq!(&around[..2], &[0x53, 0x56]);
+        let mut orig_call = vec![0x48, 0xA1];
+        orig_call.extend((ORIG.as_ptr() as u64).to_le_bytes());
+        orig_call.extend([0xFF, 0xD0]);
+        assert!(around.windows(orig_call.len()).any(|w| w == orig_call.as_slice()));
+        assert_eq!(&around[around.len() - 3..], &[0x5E, 0x5B, 0xC3]);
+
+        let mut skip = before_thunk(0x3333, &[], 0, true);
+        chain_tail_jmp(&mut skip, &ORIG);
+        let mut tail = vec![0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3, 0x48, 0x8D, 0x64, 0x24, 0xF8, 0x50, 0x48, 0xA1];
+        tail.extend((ORIG.as_ptr() as u64).to_le_bytes());
+        tail.extend([0x48, 0x89, 0x44, 0x24, 0x08, 0x58, 0xC3]);
+        assert!(skip.ends_with(&tail));
     }
 }

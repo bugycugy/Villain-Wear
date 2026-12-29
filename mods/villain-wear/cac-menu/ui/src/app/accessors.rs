@@ -4,6 +4,7 @@ impl App {
     pub fn new(backend: Box<dyn Backend>, tx: Text, body: Gender) -> App {
         let view = backend.view();
         let backend_controls = backend.controls();
+        let face_swap_state = backend.face_swap_state();
         let mut models = models::build(backend.catalog());
         // the None / Default cards of every chip (Modmee ui2, cac_core::wardrobe_reset)
         let resets = models::reset_cards(&models, backend.catalog(), "Your character", false);
@@ -36,6 +37,7 @@ impl App {
             random_queued: false,
             model_tried: false,
             model_revert: false,
+            apply_from_random: false,
             random_dyes: (Vec::new(), 0),
             btn_flash: None,
             wore_this_session: false,
@@ -81,6 +83,7 @@ impl App {
             anims: crate::anims_panel::AnimsPanel::new(),
             garment: crate::garment_panel::GarmentPanel::new(),
             settings: crate::settings_panel::SettingsPanel::new(),
+            voice: crate::voice_panel::VoicePanel::new(),
             scroll_drawn: 0.0,
             anchor: None,
             sent: None,
@@ -109,6 +112,7 @@ impl App {
             saved_dirty: Vec::new(),
             saved_unwritten: Vec::new(),
             applied_look: None,
+            look_scope: LookScope::default(),
             save_look: None,
             save_read: 0,
             full_reset: false,
@@ -142,6 +146,7 @@ impl App {
             system_cursor: false,
             look_actions: Vec::new(),
             kept: Vec::new(),
+            kept_hc_checked: 0,
             kind_changes: Vec::new(),
             fur: HashSet::new(),
             unshown: HashSet::new(),
@@ -175,6 +180,18 @@ impl App {
             section_cam: false,
             section_out: SectionCamInput::default(),
             section_view: None,
+            studio_bar_state: StudioBarState {
+                framing: FramingPreset::FullBody,
+                back: false,
+                lighting: StudioLighting::from_index(
+                    cac_core::menu_settings::snapshot()
+                        .0
+                        .get(cac_core::menu_settings::STUDIO_LIGHTING)
+                        .round()
+                        .clamp(0.0, 4.0) as u8,
+                ),
+            },
+            studio_camera_ask: None,
             cam_acc: 0.0,
             cam_pending: CameraInput::default(),
             cam_press: None,
@@ -207,6 +224,8 @@ impl App {
             photo_spot_asked: false,
             export_asked: None,
             import_asked: false,
+            copy_code_asked: None,
+            paste_code_asked: false,
             bug_report_asked: false,
             spawn_asked: None,
             dress_asked: None,
@@ -230,6 +249,17 @@ impl App {
             target_asks: Vec::new(),
             target_confirm: None,
             lead_book: Vec::new(),
+            char_sub_tab: CharacterSubTab::Overview,
+            face_filter: FaceFilter::All,
+            face_search: String::new(),
+            face_search_focus: false,
+            face_swap_state,
+            face_catalog_cache: None,
+            face_filtered: Vec::new(),
+            face_filter_key: (0, 0, Gender::Any, FaceFilter::All, String::new()),
+            face_hover_pending: None,
+            face_preview_sent: None,
+            face_card_focus: 0,
         }
     }
 
@@ -359,6 +389,9 @@ impl App {
     }
     /// Test hook: the scrolling viewport of the current screen (Character, Body, Face, Looks), if it scrolls.
     pub fn page_view(&self) -> Option<Rect> {
+        if self.is_face_swap() {
+            return None;
+        }
         matches!(self.tab, Tab::Character | Tab::Looks | Tab::Body | Tab::Skin | Tab::Face | Tab::Eyes).then(|| Self::page_view_of(self.geo.panel))
     }
     /// How far the current page screen is scrolled (design units).
@@ -374,8 +407,26 @@ impl App {
         let g = &self.geo;
         let mut v: Vec<(String, Rect)> = Vec::new();
         match self.tab {
+            Tab::Character if self.char_sub_tab == CharacterSubTab::FaceSwap => {
+                for &(c, r) in &g.ctl {
+                    v.push((format!("{c:?}"), r));
+                }
+                if let Some(r) = g.face_status {
+                    v.push(("face_status".into(), r));
+                }
+                if let Some(r) = g.face_blocked {
+                    v.push(("face_blocked".into(), r));
+                }
+                if let Some(r) = g.face_count {
+                    v.push(("face_count".into(), r));
+                }
+                v.push(("face_grid".into(), g.grid));
+            }
             Tab::Character => {
                 let l = self.char_layout(g.panel);
+                for (i, r) in l.subtabs.iter().enumerate() {
+                    v.push((format!("subtab{i}"), *r));
+                }
                 if let Some(b) = l.banner {
                     v.push(("banner".into(), b));
                 }
@@ -395,16 +446,22 @@ impl App {
                 v.push(("target_note".into(), l.target_note));
                 v.push(("mod_row".into(), l.mod_row));
                 let iw = g.panel.w - 2.0 * PAD;
-                v.push(("look_label".into(), Rect::new(g.panel.x + PAD, l.look_label - 4.0, iw, 28.0)));
-                for (i, r) in l.looks.iter().enumerate() {
-                    v.push((format!("look{i}"), *r));
+                if let Some(r) = l.look_stepper {
+                    v.push(("look_stepper".into(), r));
+                } else {
+                    v.push(("look_label".into(), Rect::new(g.panel.x + PAD, l.look_label - 4.0, iw, 28.0)));
+                    for (i, r) in l.looks.iter().enumerate() {
+                        v.push((format!("look{i}"), *r));
+                    }
                 }
                 v.push(("ward_label".into(), Rect::new(g.panel.x + PAD, l.ward_label - 4.0, iw, 28.0)));
                 for (i, r) in l.ward.iter().enumerate() {
                     v.push((format!("ward{i}"), *r));
                 }
                 v.push(("ward_desc".into(), l.ward_desc));
-                v.push(("commit".into(), l.commit));
+                if let Some(r) = l.commit {
+                    v.push(("commit".into(), r));
+                }
                 for (i, r) in &l.options {
                     v.push((format!("option{i}"), *r));
                 }
@@ -421,7 +478,7 @@ impl App {
                     v.push((n.to_string(), *r));
                 }
                 v.push(("saved_label".into(), Rect::new(sp.x + PAD, sp.y + 358.0, sp.w - 2.0 * PAD, 22.0)));
-                let (looks, btns, _) = self.looks_layout(sp);
+                let (looks, scope, btns, _) = self.looks_layout(sp);
                 for (i, r) in looks.iter().enumerate() {
                     v.push((format!("saved{i}"), *r));
                 }
@@ -429,6 +486,12 @@ impl App {
                     v.push(("empty_card".into(), Rect::new(sp.x + PAD, sp.y + 392.0, sp.w - 2.0 * PAD, 160.0)));
                     v.push(("save_new".into(), btns[0]));
                 } else {
+                    if let Some((lbl, pills)) = scope {
+                        v.push(("scope_label".into(), lbl));
+                        for (i, r) in pills.iter().enumerate() {
+                            v.push((format!("scope{i}"), *r));
+                        }
+                    }
                     for (n, r) in ["apply", "overwrite", "delete", "new"].iter().zip(btns.iter()) {
                         v.push((n.to_string(), *r));
                     }
@@ -437,10 +500,10 @@ impl App {
                 }
                 #[cfg(feature = "testkit")]
                 v.push(("photo_spot".to_string(), btns[4]));
-                // the Export row, Full reset and To wardrobe (with Rename and Dress target) and the wardrobe slots
+                // the Export row, Full reset, To wardrobe (with Rename and Dress target), Copy/Paste code and the wardrobe slots
                 for (a, r) in &self.geo.look_btns {
                     if matches!(a, LookAct::Export | LookAct::Import | LookAct::BugReport | LookAct::FullReset | LookAct::Wardrobe
-                        | LookAct::Rename | LookAct::DressTarget | LookAct::WardSlot(_))
+                        | LookAct::Rename | LookAct::DressTarget | LookAct::CopyCode | LookAct::PasteCode | LookAct::WardSlot(_))
                     {
                         v.push((format!("{a:?}"), *r));
                     }
@@ -501,6 +564,15 @@ impl App {
             self.body = body;
             let who = if body == Gender::Female { Protagonist::Lucia } else { Protagonist::Jason };
             self.presenter.set_character(who, who.key(), Some(Kind::Player));
+            self.clear_face_preview();
+            if self.is_face_swap() {
+                self.scroll = 0.0;
+                self.scroll_target = 0.0;
+                self.face_card_focus = 0;
+                if matches!(self.ctl_focus, Some(Ctl::FaceCard(_))) {
+                    self.ctl_focus = Some(Ctl::FaceCard(0));
+                }
+            }
             self.rebuild();
         }
     }
@@ -541,10 +613,16 @@ impl App {
         self.results.get(idx).map(|&m| self.models[m].name.as_str())
     }
 
+    /// Whether `lead`'s saved looks have unsaved in-memory edits not yet written to disk.
+    pub fn is_saved_dirty(&self, lead: Gender) -> bool {
+        self.saved_dirty.contains(&lead) || self.saved_unwritten.contains(&lead)
+    }
+
     /// The studio closed (or lost input): any trial is dropped, the session restores the committed look.
     pub fn on_close(&mut self) {
         self.backend.send(TryOnInput::Interrupt(cac_core::Interrupt::MenuClosed));
         self.model_revert |= std::mem::take(&mut self.model_tried);
+        self.apply_from_random = false;
         self.unworn = false;
         self.wear_on_close = false;
         self.close_ready = false;
@@ -572,12 +650,31 @@ impl App {
         }
         self.target_asked = Choice::Me;
         self.body_sliders.clear_drag();
+        self.skin_sliders.clear_drag();
+        self.skin_sliders.stop_typing();
         self.face_sliders.clear_drag();
         self.eye_sliders.release_preview();
         self.hair_colour.clear_drag();
         self.addon_panel.clear_drag();
         self.fur_colour.close();
-        cac_body_pure::haircol::ui_drop_trial();
+        self.grillz_color.close();
+        self.garment_dye_open = false;
+        self.garment_dye.clear_drag();
+        self.sb_drag = None;
+        self.drag_from = None;
+        self.prev_down = false;
+        self.cam_press = None;
+        self.section_out = Default::default();
+        self.rename = None;
+        self.ward_open = false;
+        self.ward_confirm = None;
+        self.confirm_delete = None;
+        self.full_reset = false;
+        self.hover_dwell = None;
+        self.face_search_focus = false;
+        self.clear_face_preview();
+        let _ = cac_body_pure::haircol::revert_unworn_all();
+        cac_body_pure::garment_rgb::lock().trials = Some(false);
         // the preview copy stops animating (the DLL also stops it when the copy goes)
         crate::anims_panel::apply(crate::anims_panel::Act::Stop);
     }
@@ -593,6 +690,111 @@ impl App {
 
     pub fn backend_mut(&mut self) -> &mut dyn Backend {
         &mut *self.backend
+    }
+
+    // ---- Character -> Face Swap public accessors & helpers
+
+    pub fn is_face_swap(&self) -> bool {
+        self.tab == Tab::Character && self.char_sub_tab == CharacterSubTab::FaceSwap
+    }
+
+    pub fn character_sub_tab(&self) -> CharacterSubTab {
+        self.char_sub_tab
+    }
+
+    pub fn set_character_sub_tab(&mut self, sub: CharacterSubTab) {
+        if self.char_sub_tab == sub {
+            return;
+        }
+        self.clear_face_preview();
+        self.face_search_focus = false;
+        self.char_sub_tab = sub;
+        self.scroll = 0.0;
+        self.scroll_target = 0.0;
+        self.scroll_floor = 0.0;
+        self.face_card_focus = 0;
+        if matches!(self.ctl_focus, Some(Ctl::CharSubTab(_))) || self.device == Device::Pad {
+            self.ctl_focus = Some(Ctl::CharSubTab(sub));
+        } else {
+            self.ctl_focus = None;
+        }
+        self.dirty = true;
+    }
+
+    pub fn face_filter(&self) -> FaceFilter {
+        self.face_filter
+    }
+
+    pub fn face_search(&self) -> &str {
+        &self.face_search
+    }
+
+    pub fn face_search_focused(&self) -> bool {
+        self.face_search_focus
+    }
+
+    pub fn face_swap_state(&self) -> &FaceSwapState {
+        &self.face_swap_state
+    }
+
+    /// Number of filtered catalog faces currently matching gender, source filter, and search (excludes pinned Stock Face).
+    pub fn face_result_count(&self) -> usize {
+        self.face_filtered.len()
+    }
+
+    /// Filtered catalog face at 0-based `idx` (card index `idx + 1` in the grid).
+    pub fn face_result_entry(&self, idx: usize) -> Option<&FaceEntry> {
+        let cat = self.face_catalog_cache.as_deref()?;
+        let &entry_idx = self.face_filtered.get(idx)?;
+        cat.entries().get(entry_idx)
+    }
+
+    /// Canvas-pixel centre of a Face Swap card (`0` = pinned Stock Face, `1..` = filtered catalog entries).
+    pub fn face_card_pos(&self, card_idx: usize) -> Option<(f32, f32)> {
+        self.geo
+            .face_cards
+            .iter()
+            .find(|(i, _)| *i == card_idx)
+            .map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    }
+
+    /// Canvas-pixel centre of the Face Swap search clear `"x"` button when visible.
+    pub fn face_search_x_pos(&self) -> Option<(f32, f32)> {
+        self.geo
+            .face_search_x
+            .map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    }
+
+    /// Whether there are unworn changes staged on the preview copy (prompting Wear on close).
+    pub fn unworn(&self) -> bool {
+        self.unworn
+    }
+
+    /// Marks the current preview as having unworn changes (e.g. after a Body-Mesh Swap change).
+    pub fn mark_unworn(&mut self) {
+        self.unworn = true;
+        self.worn_mark = false;
+    }
+
+    /// Current Studio Bar camera & lighting state.
+    pub fn studio_bar_state(&self) -> StudioBarState {
+        self.studio_bar_state
+    }
+
+    /// Drains a queued Studio Bar camera preset click `(framing, back)` once for the host.
+    pub fn take_studio_camera_ask(&mut self) -> Option<(FramingPreset, bool)> {
+        self.studio_camera_ask.take()
+    }
+
+    /// Canvas-pixel centre of a Studio Bar control when visible (for tests).
+    pub fn studio_bar_btn_pos(&self, action: StudioBarAction) -> Option<(f32, f32)> {
+        let l = self.studio_bar_layout()?;
+        let r = match action {
+            StudioBarAction::Camera(_, _) => l.camera_pills.iter().find(|(a, _, _)| *a == action).map(|(_, _, r)| *r)?,
+            StudioBarAction::LightingPrev => l.light_prev,
+            StudioBarAction::LightingNext => l.light_next,
+        };
+        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
     }
 }
 
@@ -613,6 +815,8 @@ impl App {
             || !self.wear_pending.is_empty()
             || !self.wear_failed.is_empty()
             || self.hover_dwell.is_some()
+            || self.face_hover_pending.is_some()
+            || (self.is_face_swap() && self.face_swap_state.loading)
             || self.cam_press.is_some()
             || self.colourways_dirty
             || self.now < self.confirm_clear_until

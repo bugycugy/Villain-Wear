@@ -12,6 +12,8 @@ use std::sync::Mutex;
 pub const LEADS: usize = 2;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `cac_core::menu_settings::KEEP_WEAR_LOOK` (read inside `APPLY_OUTFIT` hook without locking).
+static KEEP_WEAR_LOCK: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU32 = AtomicU32::new(0);
 /// Per-lead active generation (0: no set for this lead). Read lock-free by the dress hook so lock contention never
 /// reads as 0 and wipes the active set.
@@ -21,7 +23,7 @@ static LIVE_GEN: [AtomicU32; LEADS] = [AtomicU32::new(0), AtomicU32::new(0)];
 struct Published {
     generation: u32,
     pairs: Vec<(u32, u32)>,
-    before: Vec<u32>,
+    before: Vec<(u32, u32)>,
     story: u32,
 }
 
@@ -39,17 +41,114 @@ pub fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// player_wear: a look went on the played character, lead `lead` (0 Lucia, 1 Jason), over the items the character wore
-/// before it (`before`) and active story outfit `story` (0: none).
-pub fn publish(pairs: &[(u32, u32)], before: &[u32], lead: usize, story: u32) {
-    if !on() || pairs.is_empty() || lead >= LEADS {
+/// True when the user enabled "Keep Wear look" on the Character/Model tab (locks Wear look through story missions,
+/// trunk, wardrobe, mirror, salon & stores; off by default so cutscenes keep Wear items while game updates apply).
+pub fn keep_wear_look() -> bool {
+    KEEP_WEAR_LOCK.load(Acquire)
+}
+
+/// Syncs `KEEP_WEAR_LOCK` from `cac_core::menu_settings` (safe on script/frame thread, never inside `APPLY_OUTFIT`).
+/// Bumps active lead generations on change so cached `GATE_MADE` verdicts from the opposite mode are invalidated.
+pub fn sync_keep_wear_look() -> bool {
+    let want = cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::KEEP_WEAR_LOOK);
+    let prev = KEEP_WEAR_LOCK.swap(want, AcqRel);
+    if prev != want {
+        if let Ok(mut p) = PUBLISHED.lock() {
+            for (lead, slot) in p.iter_mut().enumerate() {
+                if let Some(s) = slot.as_mut() {
+                    let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+                    s.generation = g;
+                    LIVE_GEN[lead].store(g, Release);
+                }
+            }
+        }
+    }
+    want
+}
+
+/// Updates the stored variant of `item` in `lead`'s active set and baseline (e.g. after a mirror hair restyle).
+pub fn update_item_var(lead: usize, item: u32, var: u32) -> Option<u32> {
+    if lead >= LEADS || item == 0 || var == 0 {
+        return None;
+    }
+    let mut p = PUBLISHED.lock().ok()?;
+    let s = p[lead].as_mut()?;
+    let entry = s.pairs.iter_mut().find(|(i, _)| *i == item)?;
+    if entry.1 == var {
+        return None;
+    }
+    entry.1 = var;
+    if let Some(base_entry) = s.before.iter_mut().find(|(i, _)| *i == item) {
+        base_entry.1 = var;
+    }
+    let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+    s.generation = g;
+    LIVE_GEN[lead].store(g, Release);
+    Some(g)
+}
+
+/// player_wear: a look went on the played character, lead `lead` (0 Lucia, 1 Jason), over the `(item, pack)` pairs the
+/// character wore before it (`before`) and active story outfit `story` (0: none). Consecutive publishes preserve the
+/// title's underlying baseline items across Wear picks so cutscenes never treat stock items as new changes.
+pub fn publish(
+    pairs: &[(u32, u32)],
+    before: &[(u32, u32)],
+    lead: usize,
+    story: u32,
+    kind_of: &dyn Fn(u32) -> u32,
+    is_grooming_kind: &dyn Fn(u32) -> bool,
+) {
+    if !on() || lead >= LEADS {
         return;
     }
+    let pairs: Vec<(u32, u32)> = pairs
+        .iter()
+        .copied()
+        .filter(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let before: Vec<(u32, u32)> = before
+        .iter()
+        .copied()
+        .filter(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item))
+        .collect();
     if let Ok(mut p) = PUBLISHED.lock() {
+        let mut merged_before = match p[lead].as_ref() {
+            Some(prev) => crate::dress_gate_logic::merge_before_pairs(&prev.pairs, &prev.before, &before, kind_of, is_grooming_kind),
+            None => before,
+        };
+        merged_before.retain(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item));
         let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        p[lead] = Some(Published { generation: g, pairs: pairs.to_vec(), before: before.to_vec(), story });
+        p[lead] = Some(Published { generation: g, pairs, before: merged_before, story });
         LIVE_GEN[lead].store(g, Release);
     }
+}
+
+/// Removes every entry in `lead`'s active `pairs` and `before` whose item is in `items` (e.g. persistent dirt MetaPed
+/// items on Clean), bumping `generation` + `LIVE_GEN[lead]` if anything changed. Returns total entries removed.
+pub fn strip_items(lead: usize, items: &[u32]) -> usize {
+    if lead >= LEADS || items.is_empty() {
+        return 0;
+    }
+    let Ok(mut p) = PUBLISHED.lock() else {
+        return 0;
+    };
+    let Some(s) = p[lead].as_mut() else {
+        return 0;
+    };
+    let had_pairs = s.pairs.len();
+    let had_before = s.before.len();
+    s.pairs.retain(|&(i, _)| !items.contains(&i));
+    s.before.retain(|&(i, _)| !items.contains(&i));
+    let removed = (had_pairs - s.pairs.len()) + (had_before - s.before.len());
+    if removed > 0 {
+        let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+        s.generation = g;
+        LIVE_GEN[lead].store(g, Release);
+    }
+    removed
 }
 
 /// A dress of the title took pieces off that `lead`'s set holds (the wheel's take-off): they leave the set, so the gate
@@ -101,7 +200,7 @@ pub fn clear() {
 }
 
 /// The published set for `lead` when it is newer than `seen`.
-pub fn take_if_new(lead: usize, seen: u32) -> Option<(u32, Vec<(u32, u32)>, Vec<u32>, u32)> {
+pub fn take_if_new(lead: usize, seen: u32) -> Option<(u32, Vec<(u32, u32)>, Vec<(u32, u32)>, u32)> {
     if lead >= LEADS {
         return None;
     }
@@ -118,26 +217,84 @@ pub fn generation_for(lead: usize) -> u32 {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn leads_are_isolated_and_clear_lead_keeps_other_lead() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kind_of = |i: u32| match i {
+            1 | 100 | 101 => 10,
+            2 | 200 => 20,
+            3 | 300 => 30,
+            _ => i,
+        };
+        let no_grm = |_: u32| false;
         ON.store(true, Relaxed);
         clear();
-        publish(&[(100, 1), (200, 1)], &[1, 2], 0, 0xAAAA);
-        publish(&[(300, 2)], &[3], 1, 0xBBBB);
+        publish(&[(100, 1), (200, 1)], &[(1, 1), (2, 1)], 0, 0xAAAA, &kind_of, &no_grm);
+        publish(&[(300, 2)], &[(3, 2)], 1, 0xBBBB, &kind_of, &no_grm);
         let g0 = generation_for(0);
         let g1 = generation_for(1);
         assert!(g0 != 0 && g1 != 0 && g0 != g1);
         let (got_g0, p0, b0, s0) = take_if_new(0, 0).unwrap();
-        assert_eq!((got_g0, p0, b0, s0), (g0, vec![(100, 1), (200, 1)], vec![1, 2], 0xAAAA));
+        assert_eq!((got_g0, p0, b0, s0), (g0, vec![(100, 1), (200, 1)], vec![(1, 1), (2, 1)], 0xAAAA));
         assert!(take_if_new(0, g0).is_none());
-        let g0_rel = release(0, &[100]).unwrap();
-        assert!(g0_rel != g0 && generation_for(0) == g0_rel && generation_for(1) == g1);
-        let (_, p0_after, _, _) = take_if_new(0, g0).unwrap();
+        // Second consecutive publish on Lucia preserves original title baseline (1, 1) instead of replacing with 100.
+        publish(&[(101, 1), (200, 1)], &[(100, 1), (200, 1)], 0, 0xAAAA, &kind_of, &no_grm);
+        let g0_2 = generation_for(0);
+        let (_, p0_2, b0_2, _) = take_if_new(0, g0).unwrap();
+        assert_eq!(p0_2, vec![(101, 1), (200, 1)]);
+        assert_eq!(b0_2, vec![(1, 1), (2, 1)]);
+        let g0_rel = release(0, &[101]).unwrap();
+        assert!(g0_rel != g0_2 && generation_for(0) == g0_rel && generation_for(1) == g1);
+        let (_, p0_after, _, _) = take_if_new(0, g0_2).unwrap();
         assert_eq!(p0_after, vec![(200, 1)]);
         clear_lead(0);
         assert_eq!(generation_for(0), 0);
         assert_eq!(generation_for(1), g1, "clearing Lucia keeps Jason's set");
+        let g1_var = update_item_var(1, 300, 99).unwrap();
+        assert_ne!(g1_var, g1);
+        let (_, p1_after, _, _) = take_if_new(1, g1).unwrap();
+        assert_eq!(p1_after, vec![(300, 99)]);
+        assert!(update_item_var(1, 300, 99).is_none());
         clear();
         assert_eq!(generation_for(1), 0);
+    }
+
+    #[test]
+    fn strip_items_removes_pairs_and_before_and_publish_filters_perschar_dirt() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kind_of = |i: u32| i;
+        let no_grm = |_: u32| false;
+        const DIRT_STAGE4: u32 = 0x1854_a29a;
+        const DIRT_STAGE0: u32 = 0x1842_4d55;
+
+        ON.store(true, Relaxed);
+        clear();
+        // Publish automatically strips perschar dirt items from both `pairs` and `before`.
+        publish(
+            &[(100, 1), (DIRT_STAGE4, 1), (200, 1)],
+            &[(10, 1), (DIRT_STAGE0, 1), (20, 1)],
+            1,
+            0xCAFE,
+            &kind_of,
+            &no_grm,
+        );
+        let g1 = generation_for(1);
+        assert_ne!(g1, 0);
+        let (_, pairs, before, _) = take_if_new(1, 0).unwrap();
+        assert_eq!(pairs, vec![(100, 1), (200, 1)]);
+        assert_eq!(before, vec![(10, 1), (20, 1)]);
+
+        // `strip_items` removes arbitrary items from both `pairs` and `before` and bumps generation.
+        assert_eq!(strip_items(1, &[999]), 0);
+        assert_eq!(generation_for(1), g1, "no-op strip does not bump generation");
+        assert_eq!(strip_items(1, &[200, 10]), 2);
+        let g2 = generation_for(1);
+        assert_ne!(g2, g1);
+        let (_, pairs2, before2, _) = take_if_new(1, g1).unwrap();
+        assert_eq!(pairs2, vec![(100, 1)]);
+        assert_eq!(before2, vec![(20, 1)]);
+        clear();
     }
 }

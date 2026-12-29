@@ -179,6 +179,13 @@ pub(crate) fn step(thread: usize, frame: u32, tls_block: impl FnOnce(usize) -> O
             let _ = std::panic::catch_unwind(crate::walk_style::on_save_load);
             let _ = std::panic::catch_unwind(crate::undress::on_save_load);
             let _ = std::panic::catch_unwind(crate::hair_colour::on_save_load);
+            let _ = std::panic::catch_unwind(crate::face_sculpt::on_save_load);
+            let _ = std::panic::catch_unwind(crate::skin_tone::on_save_load);
+            let _ = std::panic::catch_unwind(crate::size_guard::on_save_load);
+            let _ = std::panic::catch_unwind(crate::add_items::on_save_load);
+            let _ = std::panic::catch_unwind(crate::overlay::on_save_load);
+            let _ = std::panic::catch_unwind(crate::platform::iris::on_save_load);
+            let _ = std::panic::catch_unwind(crate::platform::tex::on_save_load);
             let _ = std::panic::catch_unwind(|| crate::pack_hold::on_save_load(base));
             let _ = std::panic::catch_unwind(crate::mesh_patch::on_save_load);
             let _ = std::panic::catch_unwind(crate::player_wear::forget_base);

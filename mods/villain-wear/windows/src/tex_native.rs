@@ -12,21 +12,21 @@
 //! Limit: the engine has no pool unmount and `native_engine::MAX_MOUNTS` (16, shared with `iris_native`) caps the
 //! pools mounted per session, so colour edits are debounced and a colour that was mounted before is reused.
 //!
-//! Adapted from Modmee Character Editor v0.37.1 (`iris_live.inc`, `iris_surface.inc`,
+//! Adapted from Modmee Character Editor v0.43.7 (`iris_live.inc`, `iris_surface.inc`, `core/eye_again.hpp`,
 //! GPL-3.0-or-later, <https://github.com/Modmee/modmee-character-editor>).
 //! Villain Wear — Copyright (c) 2026 Villain (Villain-GH), GPL-3.0-or-later.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use cac_body_pure::ttpf_tex;
 
 use crate::native_engine::*;
-use crate::tex_pure::blocks::{self, CustomBand, CustomBc7PatchFn};
+use crate::tex_pure::blocks::{self, CustomBand, CustomBc7PatchFn, CustomPatch};
 use crate::tex_pure::recolour::{self, Colours, EyeStyle, Kind, Mask};
 
 /// Wait before a changed colour is built, so a slider drag builds (and mounts) its last value only.
@@ -34,14 +34,19 @@ const DEBOUNCE: Duration = Duration::from_millis(350);
 /// Wait for a mounted texture to become fully resident before giving up on it.
 const RESIDENCY: Duration = Duration::from_secs(5);
 const TICK_EVERY: Duration = Duration::from_millis(200);
+/// Bounded exponential retry backoff (Modmee 0.43.7 `EyeAgain` cadence) for transient mount/residency errors.
+const RETRY_PAUSES_MS: [u64; 8] = [150, 600, 1500, 3000, 6000, 12000, 20000, 30000];
 
 static ON: AtomicBool = AtomicBool::new(false);
+static PENDING_LOAD_RESET: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy)]
 struct Want {
     colours: Colours,
     since: Instant,
 }
 
+#[derive(Clone, Copy)]
 struct Custom {
     mask: &'static Mask,
     band: CustomBand,
@@ -63,20 +68,54 @@ struct Variant {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct KeyRetry {
+    name: u64,
+    tries: usize,
+    next_at: Option<Instant>,
+}
+
+impl KeyRetry {
+    fn is_blocked(&self, now: Instant) -> bool {
+        self.tries >= RETRY_PAUSES_MS.len() || self.next_at.is_some_and(|t| now < t)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        if self.tries < RETRY_PAUSES_MS.len() {
+            self.next_at = Some(now + Duration::from_millis(RETRY_PAUSES_MS[self.tries]));
+            self.tries += 1;
+        } else {
+            self.next_at = None;
+        }
+    }
+}
+
+/// Lightweight UI-side state separated from `STATE` so UI calls (`set_mask_colours_styled`,
+/// `register_custom_bc7`, `bump_custom_bc7`) never block on `find_texture_pools()` or engine locks.
 #[derive(Default)]
-struct State {
+struct WantState {
     wanted: HashMap<u64, Want>,
     custom: HashMap<u64, Custom>,
+    changed: Vec<u64>,
+}
+
+#[derive(Default)]
+struct State {
     /// Pool key (content hash) of each build, shared with the build threads.
     built: Arc<Mutex<HashMap<u64, Built>>>,
     variants: HashMap<u64, Variant>,
     pools: Option<Arc<Vec<PathBuf>>>,
     next: Option<Instant>,
     said: HashMap<String, String>,
-    failed_keys: HashSet<u64>,
+    retries: HashMap<u64, KeyRetry>,
 }
 
+static WANT: LazyLock<Mutex<WantState>> = LazyLock::new(|| Mutex::new(WantState::default()));
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+fn lock_want() -> std::sync::MutexGuard<'static, WantState> {
+    WANT.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -119,23 +158,28 @@ fn is_empty(c: &Colours, custom: bool) -> bool {
 
 /// The mask a name draws into: a fur mask (or the painted-eye cat and fox) or a registered custom BC7 texture.
 /// Lead eye textures are not ours (`iris_native`).
-fn mask_of(st: &State, name: u64) -> Option<&'static Mask> {
+fn mask_of(custom: &HashMap<u64, Custom>, name: u64) -> Option<&'static Mask> {
     match recolour::target_of_name(name) {
         Some(m) if m.kind == Kind::FurMask => Some(m),
         Some(_) => None,
-        None => st.custom.get(&name).map(|c| c.mask),
+        None => custom.get(&name).map(|c| c.mask),
     }
 }
 
 // ----------------------------------------------------------------------------------------------- API (platform::tex)
 
 pub fn set_enabled(on: bool) {
-    ON.store(on, Relaxed);
+    ON.store(on, Release);
+}
+
+/// Save-load teardown signal (lock-free): `tick()` releases stale variants and clears retry backoff on the script thread.
+pub fn on_save_load() {
+    PENDING_LOAD_RESET.store(true, Release);
 }
 
 /// The backend is on and the game build is supported (1.0.2.1) and has not faulted.
 pub fn enabled() -> bool {
-    ON.load(Relaxed) && available()
+    ON.load(Acquire) && available()
 }
 
 /// Sets zone colours, eye colour and eye stamp for the mask `name_hash`; gives whether they changed. All `None` clears.
@@ -143,16 +187,19 @@ pub fn set_mask_colours_styled(name_hash: u64, zones: [Option<[u8; 3]>; crate::m
     if !enabled() {
         return false;
     }
-    let mut st = lock();
-    if mask_of(&st, name_hash).is_none() {
+    let mut w = lock_want();
+    if mask_of(&w.custom, name_hash).is_none() {
         return false;
     }
     let colours = Colours { zones, eye, eye_style: EyeStyle::from_u8(style), custom_gen: 0 };
-    let before = st.wanted.get(&name_hash).map_or(Colours::default(), |w| w.colours);
+    let before = w.wanted.get(&name_hash).map_or(Colours::default(), |x| x.colours);
     if before == colours {
         return false;
     }
-    st.wanted.insert(name_hash, Want { colours, since: Instant::now() });
+    w.wanted.insert(name_hash, Want { colours, since: Instant::now() });
+    if !w.changed.contains(&name_hash) {
+        w.changed.push(name_hash);
+    }
     true
 }
 
@@ -161,9 +208,12 @@ pub fn register_custom_bc7(name_hash: u64, v_min: f32, v_max: f32, patch: Custom
     let v_min = v_min.clamp(0.0, 1.0);
     let v_max = v_max.clamp(v_min, 1.0);
     let band = CustomBand { v_min, v_max, patch, user_data };
-    let mut st = lock();
-    if let Some(c) = st.custom.get_mut(&name_hash) {
+    let mut w = lock_want();
+    if let Some(c) = w.custom.get_mut(&name_hash) {
         c.band = band;
+        if !w.changed.contains(&name_hash) {
+            w.changed.push(name_hash);
+        }
         return;
     }
     let mask: &'static Mask = Box::leak(Box::new(Mask {
@@ -176,8 +226,11 @@ pub fn register_custom_bc7(name_hash: u64, v_min: f32, v_max: f32, patch: Custom
         eye: None,
         default_stamp: None,
     }));
-    st.custom.insert(name_hash, Custom { mask, band });
-    st.wanted.entry(name_hash).or_insert(Want { colours: Colours::default(), since: Instant::now() });
+    w.custom.insert(name_hash, Custom { mask, band });
+    w.wanted.entry(name_hash).or_insert(Want { colours: Colours::default(), since: Instant::now() });
+    if !w.changed.contains(&name_hash) {
+        w.changed.push(name_hash);
+    }
     crate::log(&format!("tex_native: add-on BC7 patch registered for {name_hash:016x} rows {v_min:.2}..{v_max:.2}"));
 }
 
@@ -186,17 +239,36 @@ pub fn bump_custom_bc7(name_hash: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let mut st = lock();
-    if !st.custom.contains_key(&name_hash) {
+    let mut w = lock_want();
+    if !w.custom.contains_key(&name_hash) {
         return false;
     }
-    let w = st.wanted.entry(name_hash).or_insert(Want { colours: Colours::default(), since: Instant::now() });
-    w.colours.custom_gen = w.colours.custom_gen.wrapping_add(1).max(1);
-    w.since = Instant::now();
+    let entry = w.wanted.entry(name_hash).or_insert(Want { colours: Colours::default(), since: Instant::now() });
+    entry.colours.custom_gen = entry.colours.custom_gen.wrapping_add(1).max(1);
+    entry.since = Instant::now();
+    if !w.changed.contains(&name_hash) {
+        w.changed.push(name_hash);
+    }
     true
 }
 
 // ----------------------------------------------------------------------------------------------- build (worker thread)
+
+struct GuardedBand(CustomBand);
+
+impl CustomPatch for GuardedBand {
+    fn band(&self) -> (f32, f32) {
+        CustomPatch::band(&self.0)
+    }
+
+    fn patch(&self, rgba: *mut u8, w: usize, h: usize, y0: usize, uv_w: usize, uv_h: usize, name_hash: u64) -> bool {
+        // Gate add-on BC7 callbacks on live backend state and process shutdown so unload never enters foreign code.
+        if !ON.load(Acquire) || crate::stopping() {
+            return false;
+        }
+        crate::guard::guarded(|| CustomPatch::patch(&self.0, rgba, w, h, y0, uv_w, uv_h, name_hash)).unwrap_or(false)
+    }
+}
 
 struct Job {
     name: u64,
@@ -209,8 +281,14 @@ struct Job {
 }
 
 fn build(job: &Job) -> Result<Option<PathBuf>, String> {
+    if !ON.load(Acquire) || crate::stopping() {
+        return Err("backend stopping".into());
+    }
     let mut rec = None;
     for p in job.pools.iter() {
+        if !ON.load(Acquire) || crate::stopping() {
+            return Err("backend stopping".into());
+        }
         let Ok(mut f) = File::open(p) else { continue };
         match ttpf_tex::load_tex(|off, dst| read_file_at(&mut f, off, dst), job.name) {
             Ok(r) => {
@@ -221,10 +299,23 @@ fn build(job: &Job) -> Result<Option<PathBuf>, String> {
             Err(e) => return Err(format!("{}: {e}", p.display())),
         }
     }
+    if !ON.load(Acquire) || crate::stopping() {
+        return Err("backend stopping".into());
+    }
     let mut rec = rec.ok_or_else(|| format!("texture {:016x} is in none of the {} pool files", job.name, job.pools.len()))?;
-    let Some(data) = blocks::recolour_pool_texture(job.mask, &job.colours, &rec.data, job.band.as_ref().map(|b| b as &dyn blocks::CustomPatch), 2)? else {
+    let guarded_band = job.band.map(GuardedBand);
+    let Some(data) = blocks::recolour_pool_texture(
+        job.mask,
+        &job.colours,
+        &rec.data,
+        guarded_band.as_ref().map(|b| b as &dyn blocks::CustomPatch),
+        2,
+    )? else {
         return Ok(None);
     };
+    if !ON.load(Acquire) || crate::stopping() {
+        return Err("backend stopping".into());
+    }
     rec.data = data;
     let pool = ttpf_tex::build_pool(&rec, job.key).ok_or_else(|| "build_pool failed".to_string())?;
     let _ = fs::create_dir_all(&job.dir);
@@ -251,17 +342,25 @@ enum Desired {
     Wait,
 }
 
+fn note_retry_failure(st: &mut State, key: u64, name: u64) {
+    let now = Instant::now();
+    st.retries
+        .entry(key)
+        .or_insert(KeyRetry { name, tries: 0, next_at: None })
+        .record_failure(now);
+}
+
 /// Starts the build for `name`'s colours when due and says what it should show.
-fn plan(st: &mut State, name: u64) -> Desired {
-    let Some(mask) = mask_of(st, name) else { return Desired::Stock };
+fn plan(st: &mut State, wanted: &HashMap<u64, Want>, custom_map: &HashMap<u64, Custom>, name: u64) -> Desired {
+    let Some(mask) = mask_of(custom_map, name) else { return Desired::Stock };
     let custom = mask.kind == Kind::CustomBc7;
-    let Some(w) = st.wanted.get(&name) else { return Desired::Stock };
+    let Some(w) = wanted.get(&name) else { return Desired::Stock };
     let (colours, since) = (w.colours, w.since);
     if is_empty(&colours, custom) {
         return Desired::Stock;
     }
     let key = ttpf_tex::key_for(name, salt_of(&colours));
-    if st.failed_keys.contains(&key) {
+    if st.retries.get(&key).is_some_and(|r| r.is_blocked(Instant::now())) {
         return Desired::Stock;
     }
     let mut built = st.built.lock().unwrap_or_else(|e| e.into_inner());
@@ -292,12 +391,15 @@ fn plan(st: &mut State, name: u64) -> Desired {
         key,
         mask,
         colours,
-        band: st.custom.get(&name).map(|c| c.band),
+        band: custom_map.get(&name).map(|c| c.band),
         pools: pools.clone(),
         dir,
     };
     let shared = st.built.clone();
     let spawned = std::thread::Builder::new().name("vw-tex-build".into()).spawn(move || {
+        if !ON.load(Acquire) || crate::stopping() {
+            return;
+        }
         let t = Instant::now();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&job))).unwrap_or_else(|_| Err("panic".into()));
         let ms = t.elapsed().as_millis();
@@ -311,8 +413,9 @@ fn plan(st: &mut State, name: u64) -> Desired {
                 b.insert(job.key, Built::Stock);
             }
             Err(e) => {
-                crate::log(&format!("tex_native: build of {:016x} failed: {e}", job.name));
-                let _ = e;
+                if ON.load(Acquire) && !crate::stopping() {
+                    crate::log(&format!("tex_native: build of {:016x} failed: {e}", job.name));
+                }
                 b.insert(job.key, Built::Failed);
             }
         }
@@ -325,6 +428,9 @@ fn plan(st: &mut State, name: u64) -> Desired {
 
 /// Mounts, warms and binds the variant `key` of `name` (once); gives its entry once it is fully resident.
 fn variant_ready(st: &mut State, base: usize, name: u64, stock_entry: usize, key: u64, is_copy: bool) -> Option<usize> {
+    if st.retries.get(&key).is_some_and(|r| r.is_blocked(Instant::now())) {
+        return None;
+    }
     if !st.variants.contains_key(&key) {
         let file = match st.built.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             Some(Built::Ready(p)) => p.clone(),
@@ -341,7 +447,7 @@ fn variant_ready(st: &mut State, base: usize, name: u64, stock_entry: usize, key
             }
             if let Err(why) = engine_load_pool(base, &file, key) {
                 crate::log(&format!("tex_native: pool mount for {name:016x} failed: {why}"));
-                st.failed_keys.insert(key);
+                note_retry_failure(st, key, name);
                 return None;
             }
             if is_copy {
@@ -350,9 +456,13 @@ fn variant_ready(st: &mut State, base: usize, name: u64, stock_entry: usize, key
                 crate::native_engine::reset_preview_mounts();
             }
         }
-        let entry = tex_warm(base, key)?;
+        let Some(entry) = tex_warm(base, key) else {
+            note_retry_failure(st, key, name);
+            return None;
+        };
         let Some(binding) = tex_bind(base, key) else {
             tex_unwarm(base, entry);
+            note_retry_failure(st, key, name);
             return None;
         };
         st.variants.insert(key, Variant { name, stock_entry, entry, binding, started: Instant::now() });
@@ -360,13 +470,15 @@ fn variant_ready(st: &mut State, base: usize, name: u64, stock_entry: usize, key
     let v = st.variants.get(&key)?;
     let ts = read_tex_state(base, key);
     if ts.entry == v.entry && ts.full_resident() {
-        return Some(v.entry);
+        let entry = v.entry;
+        st.retries.remove(&key);
+        return Some(entry);
     }
     if v.started.elapsed() > RESIDENCY {
         let name = v.name;
-        crate::log(&format!("tex_native: texture residency timeout for {name:016x}; keeping the original"));
+        crate::log(&format!("tex_native: texture residency timeout for {name:016x}; will retry with backoff"));
         drop_variant(st, base, key);
-        st.failed_keys.insert(key);
+        note_retry_failure(st, key, name);
     }
     None
 }
@@ -380,14 +492,26 @@ fn drop_variant(st: &mut State, base: usize, key: u64) {
 
 /// Script-thread tick: builds due textures and keeps the player's and the preview copy's materials on them.
 pub fn tick() {
-    if !enabled() {
+    if !enabled() || crate::stopping() {
         return;
     }
     let base = crate::preview_copy::base();
-    if base == 0 {
+    if base == 0 || crate::vise_link::save_loading(base) || crate::model_swap::busy() {
         return;
     }
     let mut st = lock();
+    if PENDING_LOAD_RESET.swap(false, AcqRel) {
+        let live_keys: Vec<u64> = st.variants.keys().copied().collect();
+        for k in live_keys {
+            drop_variant(&mut st, base, k);
+        }
+        st.retries.clear();
+        st.said.clear();
+        st.next = None;
+        if let Ok(mut b) = st.built.lock() {
+            b.retain(|_, v| !matches!(v, Built::Failed));
+        }
+    }
     if st.next.is_some_and(|t| Instant::now() < t) {
         return;
     }
@@ -395,8 +519,21 @@ pub fn tick() {
     let menu_open = crate::preview_copy::WANT.load(Relaxed);
     crate::native_engine::poll_preview_menu(menu_open);
 
+    // Snapshot UI wants briefly so `WANT` is never held across pool discovery or engine locks.
+    let (wanted, custom_map, changed) = {
+        let mut w = lock_want();
+        let changed = std::mem::take(&mut w.changed);
+        (w.wanted.clone(), w.custom.clone(), changed)
+    };
+    if !changed.is_empty() {
+        st.retries.retain(|_, r| !changed.contains(&r.name));
+        if let Ok(mut b) = st.built.lock() {
+            b.retain(|_, v| !matches!(v, Built::Failed));
+        }
+    }
+
     // names that matter now: wanted, or still showing a variant
-    let mut names: Vec<u64> = st.wanted.keys().copied().collect();
+    let mut names: Vec<u64> = wanted.keys().copied().collect();
     for v in st.variants.values() {
         if !names.contains(&v.name) {
             names.push(v.name);
@@ -406,7 +543,7 @@ pub fn tick() {
         return;
     }
     names.sort_unstable();
-    let desired: Vec<Desired> = names.iter().map(|&n| plan(&mut st, n)).collect();
+    let desired: Vec<Desired> = names.iter().map(|&n| plan(&mut st, &wanted, &custom_map, n)).collect();
     // Skip engine texture lookups and ped material scans completely when no variant is live and no build is ready
     // to apply (prevents 20-31 ms script-thread stalls every 200 ms after close when pool files are absent/failed).
     if st.variants.is_empty() && !desired.iter().any(|d| matches!(d, Desired::Key(_))) {
@@ -440,9 +577,13 @@ pub fn tick() {
         // (material, slot, from entry, to entry, name) swaps this actor needs
         let mut swaps: Vec<(Material, u32, usize, usize, u64)> = Vec::new();
         for (at, slot, m) in found {
-            let (name_ix, cur_key) = if at < names.len() { (at, None) } else {
+            let (name_ix, cur_key) = if at < names.len() {
+                (at, None)
+            } else {
                 let k = keys[at - names.len()];
-                (names.iter().position(|&n| n == st.variants[&k].name).unwrap_or(0), Some(k))
+                let Some(vname) = st.variants.get(&k).map(|v| v.name) else { continue };
+                let Some(ix) = names.iter().position(|&n| n == vname) else { continue };
+                (ix, Some(k))
             };
             if let Some(k) = cur_key {
                 used.insert(k);

@@ -166,9 +166,14 @@ fn the_character_screen_entry_opens_it_by_mouse_and_by_pad() {
     assert!(r.app.model_browser_open(), "a click on Models opens the browser");
     r.key(Key::Back);
     assert!(!r.app.model_browser_open(), "Back closes it");
-    // controller: the first press focuses the first control, Up reaches Models (it sits under the header), A opens
+    // controller: the first press focuses Who You Edit, Down reaches Models right below it, A opens
     r.key(Key::Right);
-    r.key(Key::Up);
+    for _ in 0..4 {
+        if r.app.ctl_focus_now() == Some(Ctl::Models) {
+            break;
+        }
+        r.key(Key::Down);
+    }
     assert_eq!(r.app.ctl_focus_now(), Some(Ctl::Models));
     r.key(Key::Accept);
     assert!(r.app.model_browser_open(), "A on Models opens the browser");

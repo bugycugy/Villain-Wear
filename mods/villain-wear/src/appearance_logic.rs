@@ -241,6 +241,23 @@ pub const PERSON_CATS: [u32; 45] = [
 /// Hair and beards (Kerosene `kHair`, MIT): the person's unless the owner picks a hairstyle.
 pub const HAIR_CATS: [u32; 6] = [0x864B_03AE, 0x7C36_89DC, 0xDCEE_8C18, 0x44D2_709F, 0xB84D_B493, 0x85DC_8364];
 
+/// Salon, barber, mirror, makeup and nail categories editable in-game: subset of `PERSON_CATS` + `HAIR_CATS` that
+/// should step aside in `dress_gate` for new in-game picks (while staying through cutscenes and trunk/wardrobe swaps).
+#[rustfmt::skip]
+pub const GROOMING_CATS: [u32; 24] = [
+    0x864B_03AE, 0x7C36_89DC, 0xDCEE_8C18, 0x44D2_709F, 0xB84D_B493, 0x85DC_8364, // HAIR_CATS (hairstyles, beards)
+    0x38B8_4C7D, 0xCDEC_C238, 0x3C31_D8BF, // hairstrands
+    0x83BC_550A, // haircolor
+    0x7C50_AD43, 0xBC5D_1108, // brows, browscolor
+    0xDE72_533B, 0x9FA9_B61D, 0xDD78_6BF7, 0x83A6_64E7, 0xBB5A_1E47, // eyelashes, lashes, lashescolor
+    0x9F7C_E58F, 0x8CBF_FD53, 0x424F_80A0, 0x8397_3CBA, // makeup lipstick, eyeshadow, eyeliner, blush
+    0xB7F3_ECA1, 0xC97C_0C01, 0x2F85_56CD, // fingernails
+];
+
+pub fn is_grooming(cat: u32) -> bool {
+    GROOMING_CATS.contains(&cat)
+}
+
 /// Owner 12-12 ("her hair and tattoos are gone, and so is her fishnets"): the pieces a story look gives the lead when
 /// the lead keeps their own clothes: the face only (heads, eyes, teeth, eyelashes, eyecaps, skin tone, brows and their
 /// colour, lashes and their colour, make-up). Body layers, nails, hair strands and hair colour stay the lead's own,
@@ -302,6 +319,17 @@ pub struct Learned {
 }
 
 pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Learned {
+    learn_for_clean(before, samples, skip_hair, false)
+}
+
+/// Like [`learn`], excluding stripped stock story NPC tattoos from `expect` when `clean_story_npc` is active
+/// so the appearance watcher never fights with `Clean Story NPC` by re-applying stock tattoos.
+pub fn learn_for_clean(
+    before: &[u32],
+    samples: &[Vec<(u32, u32)>],
+    skip_hair: bool,
+    clean_story_npc: bool,
+) -> Learned {
     let mut expect = Vec::new();
     let mut brought = Vec::new();
     for s in samples {
@@ -310,6 +338,9 @@ pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Le
                 continue;
             }
             brought.push(i);
+            if clean_story_npc && crate::parlor_logic::is_story_npc_tattoo(i, Some(c)) {
+                continue;
+            }
             // Kerosene 0.11.1 (#116): skin detail and make-up never tell whether the look is on (the game and other
             // mods change them; a missing one made the watcher put the look back again and again)
             if (is_person(c) && !is_skin_detail(c)) || (!skip_hair && is_hair(c)) {
@@ -318,6 +349,19 @@ pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Le
         }
     }
     Learned { expect: sorted(expect), brought: sorted(brought) }
+}
+
+/// Filters an existing `expect` list when `clean_story_npc` is active so previously learned stock NPC tattoo
+/// items never trigger watcher re-applies.
+pub fn filter_expect_clean(expect: &[u32], clean_story_npc: bool, cat_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    if !clean_story_npc {
+        return expect.to_vec();
+    }
+    expect
+        .iter()
+        .copied()
+        .filter(|&i| !crate::parlor_logic::is_story_npc_tattoo(i, cat_of(i)))
+        .collect()
 }
 
 /// Is the look still on: more than half of its expected pieces are worn. Nothing to tell it by (empty): yes.
@@ -329,8 +373,18 @@ pub fn showing(expect: &[u32], worn: &[u32]) -> bool {
     present * 2 > expect.len()
 }
 
-/// Jason's 1.0.2.1 base anatomy IDs (head, upper, lower, face; verified in Modmee `story_body.inc:23-24,115-116`).
-pub const JASON_BODY: [u32; 4] = [0x1ffa_54dc, 0xb9ba_b173, 0x2578_9079, 0x9035_5d25];
+/// Jason's 1.0.2.1 Jason-only bodypart hashes: head, eyes/face, upper/lower body variants
+/// (Modmee `story_body.inc:24-32`, `body_finish.hpp:85-86`), and Jason-only `BASE` (`3DB5F65A`)
+/// bodyparts (verified absent from `people_pieces.inc`, `people_slots.inc`, `catalog-people.tsv`,
+/// and `catalog-wear.tsv`; excludes fitness shape `0x8595c4c1` and catalog hair/beard/brow items).
+#[rustfmt::skip]
+pub const JASON_BODY: [u32; 22] = [
+    0x1ffa_54dc, 0xb9ba_b173, 0x2578_9079, 0x9035_5d25, // head, upper, lower, eyes/face
+    0x3799_c88d, 0x2dfa_d671, // upper body variants
+    0xa653_999b, 0x6d06_9bf3, 0xe13a_2b84, // lower body variants
+    0x0a10_293e, 0x32fe_9e34, 0x4043_69b4, 0x4763_f298, 0x7d49_e472, 0x8797_57f2,
+    0x97ce_a2b6, 0x9b35_5f82, 0xaf03_009b, 0xaf85_056d, 0xb543_c553, 0xbb79_5106, 0xddad_5194,
+];
 
 /// The lead wears their own body (any of their own body parts): used to tell "the game dressed them again" when the
 /// look's own pieces are not known yet, and to accept a `before` snapshot as theirs.
@@ -851,6 +905,12 @@ mod tests {
             assert!(!wears_own_body(Lead::Lucia, &[part]));
         }
         assert!(!wears_own_body(Lead::Jason, &[lucia_part]));
+        let mut uniq = JASON_BODY.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), JASON_BODY.len(), "JASON_BODY must have no duplicate hashes");
+        assert!(!JASON_BODY.contains(&0x8595_c4c1), "fitness shape must not be in JASON_BODY");
+        assert!(!JASON_BODY.contains(&0x6324_c736), "catalog hairstyle must not be in JASON_BODY");
     }
 
     #[test]
@@ -1080,6 +1140,44 @@ mod tests {
         assert_eq!(menu_state(&c, &st, Lead::Jason), None);
         st.for_spec(Lead::Lucia, "vicki#0").restored = true;
         assert_eq!(menu_state(&c, &st, Lead::Lucia), Some((false, "Vicki".into())));
+    }
+
+    #[test]
+    fn clean_story_npc_excludes_stock_tattoos_from_expect_without_dropping_body_or_skin_detail() {
+        const CAL_HEAD: u32 = 0x83bc_fe34;
+        const CAL_UPPER: u32 = 0x7333_67a8;
+        const CAL_TAT_HEAD: u32 = 0x7591_a980;
+        const CAL_TAT_BODY: u32 = 0xefd5_6aed;
+        const VICKI_TAT_1: u32 = 0x56c8_472f;
+        const VICKI_TAT_2: u32 = 0x9349_b1d7;
+        const SKIN_DETAIL: u32 = 0x4ddc_4266;
+
+        let sample = vec![
+            (CAL_HEAD, 0x378A_D10C),
+            (CAL_UPPER, 0x3817_131D),
+            (CAL_TAT_HEAD, 0xeb40_99ee),
+            (CAL_TAT_BODY, 0xb7e3_3546),
+            (VICKI_TAT_1, 0x766e_f65a),
+            (VICKI_TAT_2, 0x312f_a0f1),
+            (SKIN_DETAIL, 0x3817_131D),
+        ];
+        let learned = learn_for_clean(&[], &[sample], false, true);
+        assert!(learned.expect.contains(&CAL_HEAD));
+        assert!(learned.expect.contains(&CAL_UPPER));
+        assert!(learned.expect.contains(&SKIN_DETAIL), "0x4ddc4266 must stay");
+        assert!(!learned.expect.contains(&CAL_TAT_HEAD));
+        assert!(!learned.expect.contains(&CAL_TAT_BODY));
+        assert!(!learned.expect.contains(&VICKI_TAT_1));
+        assert!(!learned.expect.contains(&VICKI_TAT_2));
+
+        let pre_existing = vec![CAL_HEAD, CAL_UPPER, CAL_TAT_HEAD, CAL_TAT_BODY, VICKI_TAT_1, VICKI_TAT_2, SKIN_DETAIL];
+        let filtered = filter_expect_clean(&pre_existing, true, |i| match i {
+            CAL_TAT_BODY => Some(0xb7e3_3546),
+            VICKI_TAT_2 => Some(0x312f_a0f1),
+            _ => None,
+        });
+        assert_eq!(filtered, vec![CAL_HEAD, CAL_UPPER, SKIN_DETAIL]);
+        assert_eq!(filter_expect_clean(&pre_existing, false, |_| None), pre_existing);
     }
 }
 

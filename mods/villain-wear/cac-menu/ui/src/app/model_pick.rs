@@ -238,9 +238,9 @@ impl App {
             match a {
                 BrowserAction::Apply { .. } => {
                     self.mbrowser.borrow_mut().set_pending(PendingOp::Apply, true);
-                    // a character applied is a trial until Wear: closing asks first (owner 12-19: Andy applied, menu
-                    // closed, no card, the store put Lucia back)
-                    self.model_tried = true;
+                    // Do not blindly mark `model_tried` here: `random_character()` sets it for random trials, and
+                    // the host calls `mark_model_tried()` for `Kind::Stand` trials or `clear_model_tried()` when an
+                    // explicit Apply commits immediately via Protagonist Swap.
                 }
                 BrowserAction::SwitchBack => self.mbrowser.borrow_mut().set_pending(PendingOp::SwitchBack, true),
                 _ => {}

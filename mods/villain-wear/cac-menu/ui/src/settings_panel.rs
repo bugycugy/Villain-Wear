@@ -103,10 +103,13 @@ pub fn click_step(r: Rect, i: usize, x: f32, y: f32) -> Option<i32> {
 /// options with this too.
 pub fn draw_option(g: &mut Gfx, r: Rect, i: usize, v: f32) {
     let d = &DEFS[i];
-    let text_w = r.w - 24.0 - (BTN_W * 2.0 + VAL_W + 24.0);
+    let text_w = match d.kind {
+        Kind::Toggle => r.w - 24.0 - (SWITCH_W + 84.0),
+        Kind::Range { .. } => r.w - 24.0 - (BTN_W * 2.0 + VAL_W + 24.0),
+    };
     g.rrect(r, RADIUS, SLATE_HI);
-    g.text_in(d.label, Rect::new(r.x + 18.0, r.y + 6.0, text_w, 40.0), T_BODY, Weight::Semibold, IVORY, Align::Left);
-    g.text_in(ms::help(i, v), Rect::new(r.x + 18.0, r.y + 42.0, text_w, 34.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Left);
+    g.text_in(d.label, Rect::new(r.x + 18.0, r.y + 4.0, text_w, 34.0), T_BODY, Weight::Semibold, IVORY, Align::Left);
+    g.paragraph(ms::help(i, v), Rect::new(r.x + 18.0, r.y + 38.0, text_w, 42.0), T_CAPTION, Weight::Regular, MIST_DIM, 2);
     match d.kind {
         Kind::Toggle => {
             let s = SettingsPanel::switch_rect(r);
@@ -126,7 +129,11 @@ fn draw_buttons(g: &mut Gfx, r: Rect, shown: &str) {
         g.rrect(b, RADIUS, STEEL_HI);
         g.text_in(label, b, T_SECTION, Weight::Semibold, CHAMPAGNE, Align::Center);
     }
-    g.text_in(shown, Rect::new(m.right(), m.y, VAL_W, m.h), T_BODY, Weight::Semibold, IVORY, Align::Center);
+    let font = [T_BODY, T_CAPTION + 1.0, T_CAPTION - 1.0, T_CAPTION - 2.5]
+        .into_iter()
+        .find(|&sz| g.text_w(shown, sz, Weight::Semibold) <= VAL_W - 4.0)
+        .unwrap_or(T_CAPTION - 2.5);
+    g.text_in(shown, Rect::new(m.right(), m.y, VAL_W, m.h), font, Weight::Semibold, IVORY, Align::Center);
 }
 
 /// One key's row: its label and help, then the key on a button; while it waits for a new key, how to answer.
@@ -172,11 +179,16 @@ pub fn stepper_click(r: Rect, x: f32, y: f32) -> Option<i32> {
     }
 }
 
-/// The options the Character tab shows, in order: Swap places and each lead's fighting moves while the built-in
-/// Protagonist Swap runs, then Keep It On and Match Body.
+/// The options the Character tab shows, in order: Keep Wear look first, then the built-in Protagonist Swap's
+/// Story options (Swap places, each lead's fighting moves, Clean story NPC) while it runs, then Keep It On and Match Body.
 pub fn character_options() -> Vec<usize> {
     let story = ms::lock().story;
-    (0..DEFS.len()).filter(|i| ms::is_character_option(*i) && (story || !ms::is_story(*i))).collect()
+    let mut out = vec![ms::KEEP_WEAR_LOOK];
+    if story {
+        out.extend((0..DEFS.len()).filter(|i| ms::is_story(*i)));
+    }
+    out.extend((0..DEFS.len()).filter(|i| *i != ms::KEEP_WEAR_LOOK && ms::is_character_option(*i) && !ms::is_story(*i)));
+    out
 }
 
 #[derive(Default)]
@@ -211,7 +223,7 @@ impl SettingsPanel {
             }
         }
         r.extend((0..DEFS.len())
-            .filter(|i| !is_fur(*i) && !is_random(*i) && *i != ms::EXPERIMENTAL_SLIDERS && !ms::is_character_option(*i))
+            .filter(|i| !is_fur(*i) && !is_random(*i) && *i != ms::EXPERIMENTAL_SLIDERS && *i != ms::SHOW_GARMENT_STUDIO && !ms::is_character_option(*i))
             .filter(|i| *i != ms::NSFW || cac_core::addon::is_present())
             .map(Row::Opt));
         r.push(Row::Fur);
@@ -224,6 +236,9 @@ impl SettingsPanel {
         }
         // last on the page, below the sections
         r.push(Row::Opt(ms::EXPERIMENTAL_SLIDERS));
+        if cac_core::garment_studio::enabled() {
+            r.push(Row::Opt(ms::SHOW_GARMENT_STUDIO));
+        }
         r
     }
 
@@ -439,6 +454,15 @@ impl SettingsPanel {
             }
         }
         g.unclip();
+        let vis = view.bottom() - top;
+        let total = self.content_h();
+        if total > vis + 0.5 && vis > 20.0 {
+            let track = Rect::new(view.right() - 12.0, top + 6.0, 4.0, (vis - 12.0).max(16.0));
+            g.rrect(track, 2.0, STEEL.faded(0.5));
+            let th = (vis / total * track.h).max(36.0).min(track.h);
+            let ty = track.y + (self.scroll / (total - vis)).clamp(0.0, 1.0) * (track.h - th);
+            g.rrect(Rect::new(track.x, ty, 4.0, th), 2.0, MIST_DIM);
+        }
         g.unclip();
     }
 }
@@ -460,11 +484,12 @@ mod tests {
         let _rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
         let has = || character_options().contains(&ms::STORY_SWAP_PLACES);
         assert!(!has(), "hidden while it does not run (an external Protagonist Swap has its own menu)");
-        assert_eq!(character_options(), vec![ms::KEEP_IT_ON, ms::MATCH_BODY]);
+        assert_eq!(character_options(), vec![ms::KEEP_WEAR_LOOK, ms::KEEP_IT_ON, ms::MATCH_BODY]);
         ms::show_story(true, [0, 2]);
         assert!(has());
+        assert!(character_options().contains(&ms::STORY_CLEAN_NPC));
         assert!(ms::snapshot().0.on(ms::STORY_SWAP_PLACES));
-        assert_eq!(character_options().len(), 5);
+        assert_eq!(character_options().len(), 7);
         for i in character_options() {
             assert!(!SettingsPanel::new().rows().contains(&Row::Opt(i)), "option {i} is not on the Settings page");
         }

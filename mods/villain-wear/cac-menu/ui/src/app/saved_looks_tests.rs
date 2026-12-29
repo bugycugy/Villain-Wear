@@ -66,6 +66,7 @@ fn hosted_save_captures_host_pairs_extended_fields_and_marks_dirty() {
         Piece { item: 0x1111_0001, pack: 0x44e2_1c90 },
         Piece { item: 0x2222_0001, pack: 0x1234_5678 },
         Piece { item: 0x6df7_e091, pack: 0x44e2_1c90 },
+        Piece { item: 0xc698_79c5, pack: 0x44e2_1c90 },
     ];
     app.set_host_worn_pairs(Some(pairs.clone()));
     assert!(app.can_save(), "hosted mode with non-empty host_worn is saveable even when mock safe_to_save=false");
@@ -107,6 +108,8 @@ fn hosted_save_captures_host_pairs_extended_fields_and_marks_dirty() {
     app.set_colourways(cw_book);
     let mut mat_book = MatOverrideBook::default();
     mat_book.set(0xc698_79c5, 0, Some([0xaa, 0xbb, 0xcc]));
+    // an unworn mask override must not leak into this saved look
+    mat_book.set(0xf253_ef95, 0, Some([0x11, 0x22, 0x33]));
     app.set_mat_overrides(mat_book);
 
     app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
@@ -436,6 +439,11 @@ fn remeshed_male_hair_fits_lucia_only_while_the_hair_pack_is_loaded() {
     let model = |app: &App, item: u32| app.models.iter().position(|m| m.items.contains(&item)).expect("listed");
     let (hair, tee) = (model(&app, 0xe944_084e), model(&app, 0x3333_0001));
     assert!(!app.fits(hair), "no hair pack: a male hair does not fit Lucia");
+    assert!(!app.can_try_or_wear(hair), "with Fits my body on and no hair pack, male hair stays gated");
+    app.fits_body = false;
+    assert!(app.can_try_or_wear(hair), "turning off Fits my body lets Lucia try cross-gender hair without the remesh pack");
+    assert!(!app.can_try_or_wear(tee), "turning off Fits my body never unlocks incompatible clothing");
+    app.fits_body = true;
     app.body = Gender::Male;
     app.set_refused([0xe944_084e, 0x3333_0001]);
     assert!(app.fits(hair), "the game's early no never hides a hairstyle of this body");
@@ -577,14 +585,15 @@ fn dress_target_asks_with_the_chosen_look_once() {
     assert!(app.take_dress_target().is_none());
 }
 
-/// Scrolls the Looks page down until the button is inside the view (and returns its place).
+/// Scrolls the Looks page down until the button is inside the view and settled (and returns its place).
 fn look_btn_in_view(app: &mut App, a: LookAct) -> (f32, f32) {
-    for _ in 0..40 {
+    for _ in 0..60 {
         let p = app.look_btn_pos(a).expect("button laid out");
-        if p.1 < 1000.0 {
+        if p.1 < 980.0 && (app.scroll - app.scroll_target).abs() < 0.5 {
             return p;
         }
-        app.update(&Input { mouse: Some((900.0, 600.0)), wheel: 3.0, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        let wheel = if p.1 >= 980.0 { 3.0 } else { 0.0 };
+        app.update(&Input { mouse: Some((900.0, 600.0)), wheel, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
     }
     app.look_btn_pos(a).unwrap()
 }
@@ -649,53 +658,121 @@ fn wardrobe_slots_not_read_cannot_be_pressed() {
 }
 
 #[test]
-fn full_reset_loads_the_save_look_and_only_wear_takes_it() {
+fn full_reset_opens_confirm_immediately_without_save_look_and_queues_target_ask() {
     let mut app = make_app(false);
     let mut a1 = Appearance::new();
     a1.outfit = Outfit::from_pieces([Piece::new(0x1111_0001)]);
     a1.eye_rgb = Some([1, 2, 3]);
     app.set_saved_looks(Gender::Female, vec![("Club".into(), a1.clone())]);
+    app.baseline = Some(a1.clone());
+    app.saved_host_baseline = Some(a1.outfit.pieces().to_vec());
+    app.full_reset = true;
     app.set_tab(Tab::Looks);
 
-    // no look read yet: nothing to load
+    // Works even when save_look is None: opens Confirm::FullReset with Cancel (Keep) focused.
     press_scrolled(&mut app, LookAct::FullReset);
-    assert!(app.take_applied_look().is_none());
+    assert_eq!(app.target_confirm_open(), Some(&Confirm::FullReset));
+    assert_eq!(app.target_confirm_focus(), Some(ConfirmButton::Keep));
+    assert!(app.take_target_asks().is_empty());
+
+    // Backing out cancels without queueing or clearing baseline.
+    app.update(&Input { keys: vec![Key::Back], pad: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert!(app.target_confirm_open().is_none());
+    assert!(app.take_target_asks().is_empty());
+    assert_eq!(app.baseline, Some(a1.clone()));
+
+    // Confirming queues TargetAsk::FullReset immediately (no extra Wear click needed) and clears UI state.
+    press_scrolled(&mut app, LookAct::FullReset);
+    assert_eq!(app.target_confirm_open(), Some(&Confirm::FullReset));
+    app.update(&Input { keys: vec![Key::Right, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert!(app.target_confirm_open().is_none());
+    assert_eq!(app.take_target_asks(), vec![TargetAsk::FullReset]);
     assert!(!app.full_reset_pending());
+    assert!(!app.unworn);
+    assert!(app.baseline.is_none());
+    assert!(app.saved_host_baseline.is_none());
+    assert_eq!(app.note_text(), Some("Full reset requested: restoring character to stock..."));
+}
 
-    let own = vec![Piece::new(0x3333_0001), Piece { item: 0x3333_0002, pack: 7 }];
-    app.set_save_look(Some(own.clone()), 1);
-    press_scrolled(&mut app, LookAct::FullReset);
-    let look = app.take_applied_look().expect("the save's look goes on the preview");
-    assert_eq!(look.outfit.pieces(), own.as_slice());
-    assert_eq!(look.eye_rgb, None, "nothing of a saved look's edits");
-    assert!(app.unworn && app.wearing, "the close asks Wear");
-    assert!(app.full_reset_pending());
+#[test]
+fn look_scope_defaults_to_outfit_and_applies_outfit_whole_body_face_independently() {
+    let mut app = make_app(false);
+    assert_eq!(app.look_scope(), LookScope::Outfit);
+    assert_eq!(LookScope::Outfit.label(), "Outfit only");
+    assert_eq!(LookScope::Whole.label(), "Whole look");
+    assert_eq!(LookScope::Body.label(), "Body only");
+    assert_eq!(LookScope::Face.label(), "Face only");
 
-    // not worn, menu stays: still the next Wear's
-    app.answer_wear(ConfirmButton::Keep);
-    assert!(app.full_reset_pending());
-    app.do_wear();
-    app.answer_wear(ConfirmButton::Apply);
-    assert!(app.take_wear());
-    assert!(app.take_full_reset(), "the Wear puts Full reset's look on");
-    assert!(!app.take_full_reset());
+    let mut initial = Appearance::new();
+    initial.outfit = Outfit::from_pieces([Piece::new(0x1111_0001)]);
+    app.set_look(initial.clone(), false);
 
-    // a saved look applied after it: its Wear is not a Full reset
-    press_scrolled(&mut app, LookAct::FullReset);
-    assert!(app.full_reset_pending());
+    let mut saved_look = Appearance::new();
+    saved_look.outfit = Outfit::from_pieces([Piece::new(0x1111_0002)]);
+    saved_look.set_body_size(1.08);
+    saved_look.set_slider(0x5a50_2ae2, 0.4);
+    saved_look.face_sliders.push(("head_w".into(), 0.12));
+    saved_look.eye_rgb = Some([10, 20, 30]);
+    app.set_saved_looks(Gender::Female, vec![("Club".into(), saved_look.clone())]);
+    app.set_tab(Tab::Looks);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+
+    // All 4 scope pills sit cleanly above Apply without overlapping Apply.
+    let apply_r = app.geo.look_btns.iter().find(|(a, _)| *a == LookAct::Apply).map(|(_, r)| *r).expect("Apply laid out");
+    for s in LookScope::ALL {
+        let sr = app.geo.look_btns.iter().find(|(a, _)| *a == LookAct::Scope(s)).map(|(_, r)| *r).expect("Scope pill laid out");
+        assert!(sr.bottom() <= apply_r.y, "{s:?} sits above Apply");
+    }
+
+    // 1. Default scope = Outfit
     press(&mut app, LookAct::Apply);
-    assert!(!app.full_reset_pending());
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Outfit)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert_eq!(app.look_name, "Club");
+    assert_eq!(app.note_text(), Some("Outfit applied"));
 
-    // not worn as the menu closes: dropped
-    press_scrolled(&mut app, LookAct::FullReset);
-    app.wear_on_close = true;
-    app.answer_wear(ConfirmButton::Keep);
-    assert!(!app.full_reset_pending());
+    // 2. Switch to Whole via pill click
+    press(&mut app, LookAct::Scope(LookScope::Whole));
+    assert_eq!(app.look_scope(), LookScope::Whole);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Whole)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert_eq!(app.note_text(), Some("Whole look applied"));
 
-    // another load's look replaces a pending one
-    press_scrolled(&mut app, LookAct::FullReset);
-    app.set_save_look(Some(vec![Piece::new(0x4444_0001)]), 2);
-    assert!(!app.full_reset_pending());
+    // 3. Switch to Body: must NOT change outfit pieces or look_name
+    app.set_look(initial.clone(), false);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.look_name = "Current".into();
+    app.unworn = false;
+    app.wearing = false;
+    press(&mut app, LookAct::Scope(LookScope::Body));
+    assert_eq!(app.look_scope(), LookScope::Body);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Body)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0001)], "Body scope leaves outfit pieces untouched");
+    assert_eq!(app.look_name, "Current", "Body scope leaves current look name untouched");
+    assert!(app.unworn && app.wearing);
+    assert_eq!(app.note_text(), Some("Body sliders applied"));
+
+    // 4. Switch to Face: must NOT change outfit pieces or look_name
+    app.unworn = false;
+    app.wearing = false;
+    press(&mut app, LookAct::Scope(LookScope::Face));
+    assert_eq!(app.look_scope(), LookScope::Face);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Face)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0001)], "Face scope leaves outfit pieces untouched");
+    assert_eq!(app.look_name, "Current", "Face scope leaves current look name untouched");
+    assert!(app.unworn && app.wearing);
+    assert_eq!(app.note_text(), Some("Face sliders applied"));
+
+    // Programmatic setter
+    app.set_look_scope(LookScope::Outfit);
+    assert_eq!(app.look_scope(), LookScope::Outfit);
 }
 
 #[test]
@@ -711,9 +788,14 @@ fn reset_after_a_load_goes_back_to_that_saves_look_not_the_last_wear() {
     app.set_save_look(Some(story.clone()), 1);
     app.set_look(named(0x1111_0003, None), true);
     frame(&mut app);
+    app.full_reset = true;
+    app.confirm_delete = Some(0);
     app.do_reset();
     frame(&mut app);
     assert_eq!(app.view.committed.outfit.pieces(), story.as_slice(), "the loaded save's own look");
+    assert!(!app.full_reset_pending());
+    assert!(app.confirm_delete.is_none());
+    assert_eq!(app.note_text(), Some("Reverted unsaved changes"));
     // a Wear after the load is where Reset goes; the same load's read, seen again, does not move it
     app.set_look(named(0x1111_0004, None), true);
     frame(&mut app);
@@ -744,5 +826,234 @@ fn full_reset_sits_above_to_wardrobe_with_and_without_saved_looks() {
                 assert!(r.bottom() <= o.y || o.bottom() <= r.y || r.right() <= o.x || o.right() <= r.x, "saved={saved}: Full reset overlaps {a:?}");
             }
         }
+    }
+}
+
+#[test]
+fn cross_fit_partial_card_hides_uncovered_variations_unless_worn() {
+    let tsv = "\
+00000081\tF\tDresses & Jumpsuits\tSummer Dress\tRed\tkerosene\n\
+00000082\tF\tDresses & Jumpsuits\tSummer Dress\tBlue\tkerosene\n\
+00000083\tM\tShirts\tPlain Tee\tBlack\tkerosene\n";
+    let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
+    let b = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Male), force_unsafe: false };
+    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Male);
+    let tick = |app: &mut App| app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.set_tab(Tab::Clothing);
+    app.choose_all_chip();
+    tick(&mut app);
+
+    // Without cross_fit, the female dress is not listed on Male.
+    assert!(app.results.iter().all(|&m| !app.models[m].items.contains(&0x82)));
+
+    // Cover only variation 0x82 (Blue) on Male; 0x81 (Red) is uncovered.
+    app.set_cross_fit(&[0x82], &[]);
+    assert!(app.dirty, "set_cross_fit triggers refresh when sets change");
+
+    // Even before rebuild/pruning runs, variant_hidden / strip_variants / variant_of skip uncovered 0x81.
+    let raw_m = app.models.iter().position(|m| m.items.contains(&0x82)).expect("dress model");
+    let raw_red = app.models[raw_m].items.iter().position(|&i| i == 0x81).unwrap();
+    let raw_blue = app.models[raw_m].items.iter().position(|&i| i == 0x82).unwrap();
+    assert!(app.variant_hidden(&app.models[raw_m], 0x81), "uncovered variation hidden");
+    assert!(!app.variant_hidden(&app.models[raw_m], 0x82), "covered variation visible");
+    let (solids, pats) = app.strip_variants(raw_m);
+    assert_eq!((solids, pats), (vec![raw_blue], Vec::new()), "strip omits uncovered variation");
+    assert_eq!(app.variant_of(raw_m), raw_blue, "default pick skips uncovered variation");
+    assert_eq!(app.random_variant(raw_m, 7), raw_blue, "random_variant skips uncovered variation");
+    let _ = raw_red;
+
+    // After rebuild, uncovered 0x81 is pruned out of the card completely (even with Show unnamed on).
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress visible on Male");
+    assert_eq!(app.card_items(card_idx), Some(&[0x82][..]), "uncovered variation pruned from card");
+    assert_eq!(app.selected_variant(card_idx).map(|(_, id, _)| id), Some(0x82));
+    app.show_unnamed = true;
+    app.refresh();
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress still visible");
+    assert_eq!(app.card_items(card_idx), Some(&[0x82][..]), "Show unnamed never exposes uncovered cross-fit variations");
+    app.show_unnamed = false;
+
+    // If the uncovered variation IS worn, it stays visible so the player can take it off.
+    app.set_look(named(0x81, None), true);
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress visible");
+    let items = app.card_items(card_idx).unwrap();
+    assert!(items.contains(&0x81) && items.contains(&0x82), "worn uncovered variation stays selectable for removal: {items:?}");
+    let dress_m = app.results[card_idx];
+    let (solids, _) = app.strip_variants(dress_m);
+    assert_eq!(solids.len(), 2, "worn uncovered + covered variations both appear in strip");
+
+    // Switching back to Female restores both variations without cross-fit pruning.
+    app.set_look(Appearance::new(), true);
+    app.set_body(Gender::Female);
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress on Female");
+    let mut fem_items = app.card_items(card_idx).unwrap().to_vec();
+    fem_items.sort();
+    assert_eq!(fem_items, vec![0x81, 0x82], "native body keeps all variations");
+
+    // Clearing cross_fit on Male hides the dress again.
+    app.set_body(Gender::Male);
+    app.set_cross_fit(&[], &[]);
+    tick(&mut app);
+    assert!(app.results.iter().all(|&m| !app.models[m].items.contains(&0x82)), "empty cross_fit removes opposite-gender dress");
+}
+
+#[test]
+fn random_look_skips_opposite_gender_cross_fit_clothing_but_keeps_hair_fur_and_universal() {
+    let tsv = "\
+00000091\tM\tShirts\tGents Shirt\tWhite\tkerosene\n\
+00000092\tM\tPants\tGents Jeans\tBlue\tkerosene\n\
+00000093\tM\tShoes\tGents Boots\tBlack\tkerosene\n\
+00000094\tF\tDresses & Jumpsuits\tEvening Gown\tRed\tkerosene\n\
+00000095\tF\tT-Shirts & Tops\tLadies Blouse\tPink\tkerosene\n\
+00000096\tM\tJackets & Coats\tBiker Jacket\tBlack\tkerosene\n\
+00000097\tF\tShirts\tLadies Shirt\tWhite\tkerosene\n\
+00000098\tF\tPants\tLadies Slacks\tBlack\tkerosene\n\
+00000099\tF\tShoes\tLadies Heels\tRed\tkerosene\n\
+0000009a\tU\tT-Shirts & Tops\tUnisex Tee\tGrey\tkerosene\n\
+0000009b\tM\tHairstyles\tShort Crop\t\tkerosene\n\
+0000009c\tF\tHairstyles\tLong Waves\t\tkerosene\n\
+0000009d\tM\tMasks\tFox Mask\t\tkerosene\n";
+    let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
+    let b = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Male), force_unsafe: false };
+    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Male);
+    let tick = |app: &mut App| app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.set_cross_fit(&[0x94, 0x95], &[0x96]);
+    app.set_cross_body_hair(true);
+    app.set_fur(vec![0x9d]);
+    tick(&mut app);
+
+    let model = |app: &App, item: u32| app.models.iter().position(|m| m.items.contains(&item)).expect("model");
+    let worn = HashSet::new();
+
+    // Male body: cross-fit F dress/top fit the body, but Random rejects them; native, universal, cross-body hair & fur stay eligible.
+    for id in [0x94, 0x95] {
+        let m = model(&app, id);
+        assert!(app.fits(m), "{id:x} fits Male via cross_fit");
+        assert!(!app.random_pick_ok(m, &worn), "Random must not pick opposite-gender cross-fit clothing {id:x}");
+    }
+    for id in [0x91, 0x92, 0x93, 0x9a, 0x9b, 0x9c, 0x9d] {
+        assert!(app.random_pick_ok(model(&app, id), &worn), "Random keeps native/universal/hair/fur item {id:x}");
+    }
+    for seed in 1u64..=50 {
+        app.set_look(Appearance::new(), true);
+        app.random_look_with_seed(seed * 7919);
+        let picked: Vec<u32> = app.view.committed.outfit.pieces().iter().map(|p| p.item).collect();
+        assert!(!picked.contains(&0x94) && !picked.contains(&0x95), "seed {seed}: Male Random Look picked cross-fit F clothing: {picked:x?}");
+    }
+
+    // Female body: cross-fit M jacket fits the body, but Random rejects it; native, universal, cross-body hair & fur stay eligible.
+    app.set_body(Gender::Female);
+    tick(&mut app);
+    let m_jacket = model(&app, 0x96);
+    assert!(app.fits(m_jacket), "jacket fits Female via cross_fit");
+    assert!(!app.random_pick_ok(m_jacket, &worn), "Random must not pick opposite-gender cross-fit jacket on Female");
+    for id in [0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d] {
+        assert!(app.random_pick_ok(model(&app, id), &worn), "Female Random keeps native/universal/hair/fur item {id:x}");
+    }
+    for seed in 1u64..=50 {
+        app.set_look(Appearance::new(), true);
+        app.random_look_with_seed(seed * 7919);
+        let picked: Vec<u32> = app.view.committed.outfit.pieces().iter().map(|p| p.item).collect();
+        assert!(!picked.contains(&0x96), "seed {seed}: Female Random Look picked cross-fit M jacket: {picked:x?}");
+    }
+}
+
+#[test]
+fn studio_bar_buttons_queue_camera_presets_and_cycle_lighting_setting() {
+    use cac_core::camera::{FramingPreset, StudioLighting};
+    use cac_core::menu_settings as ms;
+    use crate::viewport::StudioBarAction;
+
+    ms::install(ms::Values::default());
+    let mut app = make_app(false);
+    let click_bar = |app: &mut App, act: StudioBarAction| {
+        app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        let pos = app.studio_bar_btn_pos(act).unwrap_or_else(|| panic!("{act:?} laid out"));
+        app.update(&Input { mouse: Some(pos), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        app.update(&Input { mouse: Some(pos), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    };
+
+    for (act, want) in [
+        (StudioBarAction::Camera(FramingPreset::FullBody, false), (FramingPreset::FullBody, false)),
+        (StudioBarAction::Camera(FramingPreset::Face, false), (FramingPreset::Face, false)),
+        (StudioBarAction::Camera(FramingPreset::FullBody, true), (FramingPreset::FullBody, true)),
+        (StudioBarAction::Camera(FramingPreset::Lower, false), (FramingPreset::Lower, false)),
+    ] {
+        click_bar(&mut app, act);
+        assert_eq!(app.take_studio_camera_ask(), Some(want), "{act:?} queues camera ask");
+        assert!(app.take_studio_camera_ask().is_none(), "one-shot camera ask drained");
+    }
+
+    let (_, ver0) = ms::snapshot();
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::NeutralStudio);
+    click_bar(&mut app, StudioBarAction::LightingNext);
+    let (vals1, ver1) = ms::snapshot();
+    assert!(ver1 > ver0, "lighting next marks menu_settings dirty");
+    assert_eq!(vals1.get(ms::STUDIO_LIGHTING) as u8, StudioLighting::GoldenHour as u8);
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::GoldenHour);
+
+    click_bar(&mut app, StudioBarAction::LightingPrev);
+    click_bar(&mut app, StudioBarAction::LightingPrev);
+    let (vals2, ver2) = ms::snapshot();
+    assert!(ver2 > ver1);
+    assert_eq!(vals2.get(ms::STUDIO_LIGHTING) as u8, StudioLighting::DaylightNoon as u8);
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::DaylightNoon);
+    ms::install(ms::Values::default());
+}
+
+#[test]
+fn looks_copy_and_paste_code_buttons_queue_actions_empty_and_non_empty() {
+    let mut app = make_app(false);
+    app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0001)]));
+    app.set_tab(Tab::Looks);
+
+    // Empty saved looks: Copy code and Paste code are still reachable and one-shot.
+    press_scrolled(&mut app, LookAct::CopyCode);
+    let copied = app.take_copy_code().expect("empty Looks copies live appearance");
+    assert_eq!(copied.1.outfit.pieces(), &[Piece::new(0x1111_0001)]);
+    assert!(app.take_copy_code().is_none());
+    press_scrolled(&mut app, LookAct::PasteCode);
+    assert!(app.take_paste_code());
+    assert!(!app.take_paste_code());
+
+    // Non-empty saved looks: Copy code uses the selected saved look.
+    app.set_saved_looks(Gender::Female, vec![("A".into(), named(0x1111_0001, None)), ("B".into(), named(0x1111_0002, None))]);
+    app.look_sel = 1;
+    press_scrolled(&mut app, LookAct::CopyCode);
+    let copied = app.take_copy_code().expect("selected look copied");
+    assert_eq!(copied.0, "B");
+    assert_eq!(copied.1.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert!(app.take_copy_code().is_none());
+    press_scrolled(&mut app, LookAct::PasteCode);
+    assert!(app.take_paste_code());
+    assert!(!app.take_paste_code());
+}
+
+#[test]
+fn capture_live_appearance_records_active_garment_dyes() {
+    use cac_body_pure::garment_rgb as gd;
+
+    let _body_guard = crate::GLOBAL_BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = make_app(false);
+    app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0001), Piece::new(0x2222_0001)]));
+    let model = cac_core::LUCIA_KEY;
+    {
+        let mut g = gd::lock();
+        g.model = model;
+        g.pieces.clear();
+        g.saved_entries.clear();
+    }
+    gd::apply_look_dyes(model, &[(0x1111_0001, 0x0012_3456), (0x9999_0001, 0x00AA_BBCC)]);
+    app.set_tab(Tab::Looks);
+    press(&mut app, LookAct::New);
+    let (_, saved) = app.take_saved_dirty().expect("new look saved");
+    assert_eq!(saved[0].1.garment_dyes, vec![(0x1111_0001, [0x12, 0x34, 0x56])]);
+    {
+        let mut g = gd::lock();
+        g.saved_entries.clear();
+        g.pending_look_dyes = None;
     }
 }

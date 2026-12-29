@@ -719,11 +719,19 @@ impl SwatchDeck {
                     .unwrap_or_default(),
             }
         } else if let Some(sw) = self.hover_swatch.and_then(|i| dl.entries.get(i)).map(|e| e.swatch) {
-            format!("{}  {}  row 0x{:02x}", sw.label, rgb_to_hex(sw.mid), sw.row)
+            if sw.palette == crate::hair_colour_panel::SALON_PALETTE_HASH {
+                format!("{}  {}", sw.label, rgb_to_hex(sw.mid))
+            } else {
+                format!("{}  {}  row 0x{:02x}", sw.label, rgb_to_hex(sw.mid), sw.row)
+            }
         } else if let Some(sw) = active.and_then(|a| dl.entries.iter().find(|e| (e.swatch.palette, e.swatch.row) == a)).map(|e| e.swatch) {
-            format!("{}  {}  row 0x{:02x}", sw.label, rgb_to_hex(sw.mid), sw.row)
+            if sw.palette == crate::hair_colour_panel::SALON_PALETTE_HASH {
+                format!("{}  {}", sw.label, rgb_to_hex(sw.mid))
+            } else {
+                format!("{}  {}  row 0x{:02x}", sw.label, rgb_to_hex(sw.mid), sw.row)
+            }
         } else {
-            "Click any game swatch to apply".to_string()
+            "Click any swatch to apply".to_string()
         };
         g.text_in(&footer_text, dl.footer, T_CAPTION - 2.0, Weight::Regular, MIST_DIM, Align::Left);
     }

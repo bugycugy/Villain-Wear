@@ -198,6 +198,8 @@ pub fn configure(cfg_text: &str) {
         crate::log(&format!("settings: {w}"));
     }
     ms::install(vals);
+    let light_preset = cac_core::camera::StudioLighting::from_index(vals.get(ms::STUDIO_LIGHTING).round().clamp(0.0, 4.0) as u8);
+    crate::section_cam::set_lighting_preset(light_preset);
     let live = cfg.with_live(&vals);
     crate::log(&format!(
         "furry_hostility: master {}, NPC aggro {} ({} m), law enforcement aggro {} ({} m), anger {}%, armed {}, star {}, unverified natives {}; settings from {} (line of sight needed for all)",

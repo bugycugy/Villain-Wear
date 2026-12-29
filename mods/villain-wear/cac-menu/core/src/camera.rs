@@ -169,8 +169,134 @@ impl CameraPose {
 pub enum FramingPreset {
     FullBody,
     UpperBody,
+    Lower,
     Face,
     Feet,
+}
+
+/// Live studio lighting & world-clock preset for the preview stage.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StudioLighting {
+    World = 0,
+    DaylightNoon = 1,
+    #[default]
+    NeutralStudio = 2,
+    GoldenHour = 3,
+    NightNeon = 4,
+}
+
+/// Clock and studio-lamp parameters for a [`StudioLighting`] preset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudioLightingSpec {
+    pub clock_hour: Option<(u8, u8)>,
+    pub key_rgb: [u8; 3],
+    pub key_intensity: f32,
+    pub fill_rgb: [u8; 3],
+    pub fill_scale: f32,
+}
+
+impl StudioLighting {
+    pub const ALL: [StudioLighting; 5] = [
+        StudioLighting::World,
+        StudioLighting::DaylightNoon,
+        StudioLighting::NeutralStudio,
+        StudioLighting::GoldenHour,
+        StudioLighting::NightNeon,
+    ];
+
+    pub const fn from_index(i: u8) -> StudioLighting {
+        match i {
+            0 => StudioLighting::World,
+            1 => StudioLighting::DaylightNoon,
+            2 => StudioLighting::NeutralStudio,
+            3 => StudioLighting::GoldenHour,
+            4 => StudioLighting::NightNeon,
+            _ => StudioLighting::NeutralStudio,
+        }
+    }
+
+    pub const fn as_index(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            StudioLighting::World => "World",
+            StudioLighting::DaylightNoon => "Daylight Noon",
+            StudioLighting::NeutralStudio => "Neutral Studio",
+            StudioLighting::GoldenHour => "Golden Hour",
+            StudioLighting::NightNeon => "Night Neon",
+        }
+    }
+
+    pub const fn next(self) -> StudioLighting {
+        Self::from_index(((self as u8) + 1) % 5)
+    }
+
+    pub const fn prev(self) -> StudioLighting {
+        Self::from_index(((self as u8) + 4) % 5)
+    }
+
+    pub const fn spec(self) -> StudioLightingSpec {
+        match self {
+            StudioLighting::World => StudioLightingSpec {
+                clock_hour: None,
+                key_rgb: [0, 0, 0],
+                key_intensity: 0.0,
+                fill_rgb: [0, 0, 0],
+                fill_scale: 0.0,
+            },
+            StudioLighting::DaylightNoon => StudioLightingSpec {
+                clock_hour: Some((12, 0)),
+                key_rgb: [255, 250, 242],
+                key_intensity: 300.0,
+                fill_rgb: [220, 232, 255],
+                fill_scale: 0.40,
+            },
+            StudioLighting::NeutralStudio => StudioLightingSpec {
+                clock_hour: Some((12, 0)),
+                key_rgb: [255, 248, 240],
+                key_intensity: 520.0,
+                fill_rgb: [224, 232, 255],
+                fill_scale: 0.50,
+            },
+            StudioLighting::GoldenHour => StudioLightingSpec {
+                clock_hour: Some((17, 45)),
+                key_rgb: [255, 196, 128],
+                key_intensity: 540.0,
+                fill_rgb: [130, 160, 235],
+                fill_scale: 0.35,
+            },
+            StudioLighting::NightNeon => StudioLightingSpec {
+                clock_hour: Some((22, 30)),
+                key_rgb: [255, 70, 190],
+                key_intensity: 580.0,
+                fill_rgb: [60, 220, 255],
+                fill_scale: 0.65,
+            },
+        }
+    }
+
+    pub const fn clock(self) -> Option<(u8, u8)> {
+        self.spec().clock_hour
+    }
+
+    pub const fn key_rgb(self) -> [u8; 3] {
+        self.spec().key_rgb
+    }
+
+    pub const fn key_intensity(self) -> f32 {
+        self.spec().key_intensity
+    }
+
+    pub const fn fill_rgb(self) -> [u8; 3] {
+        self.spec().fill_rgb
+    }
+
+    pub const fn fill_scale(self) -> f32 {
+        self.spec().fill_scale
+    }
 }
 
 /// Where the camera stands around the character.
@@ -327,10 +453,21 @@ impl Default for Framing {
 }
 
 impl Framing {
+    /// Waist-to-ankles lower-body / leg-tattoo shot derived from full-body and feet metrics
+    /// (preserves `Framing`'s struct fields for existing callers such as `BodyPlan::Quadruped`).
+    pub fn lower_shot(&self) -> Shot {
+        Shot {
+            target: (self.full_body.target * 0.58 + self.feet.target * 0.50).clamp(0.15, 0.45),
+            extent: (self.full_body.extent * 0.50).max(self.feet.extent),
+            width: (self.full_body.width * 0.80).max(self.feet.width),
+        }
+    }
+
     pub fn shot(&self, p: FramingPreset) -> Shot {
         match p {
             FramingPreset::FullBody => self.full_body,
             FramingPreset::UpperBody => self.upper_body,
+            FramingPreset::Lower => self.lower_shot(),
             FramingPreset::Face => self.face,
             FramingPreset::Feet => self.feet,
         }
@@ -912,4 +1049,124 @@ pub fn blend_from_gameplay(gameplay: &CameraPose, studio: &CameraPose, elapsed_m
 /// caller stops writing. A fault or a loading screen: stop writing at once, there is no state to unwind.
 pub fn blend_to_gameplay(studio: &CameraPose, gameplay: &CameraPose, elapsed_ms: f32, duration_ms: f32) -> CameraPose {
     blend_poses(studio, gameplay, elapsed_ms, duration_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_lighting_round_trip_and_wrap_around() {
+        assert_eq!(StudioLighting::default(), StudioLighting::NeutralStudio);
+        for (idx, preset) in StudioLighting::ALL.iter().enumerate() {
+            assert_eq!(preset.as_index(), idx as u8);
+            assert_eq!(StudioLighting::from_index(idx as u8), *preset);
+            assert!(!preset.label().is_empty());
+            assert_eq!(preset.next().prev(), *preset);
+            assert_eq!(preset.prev().next(), *preset);
+        }
+        // Out-of-range indices fall back safely to NeutralStudio.
+        for bad in [5u8, 6, 42, u8::MAX] {
+            assert_eq!(StudioLighting::from_index(bad), StudioLighting::NeutralStudio);
+        }
+        // Full wrap-around forward and backward.
+        let mut cur = StudioLighting::World;
+        for expected in [
+            StudioLighting::DaylightNoon,
+            StudioLighting::NeutralStudio,
+            StudioLighting::GoldenHour,
+            StudioLighting::NightNeon,
+            StudioLighting::World,
+        ] {
+            cur = cur.next();
+            assert_eq!(cur, expected);
+        }
+        assert_eq!(StudioLighting::World.prev(), StudioLighting::NightNeon);
+        assert_eq!(StudioLighting::NightNeon.next(), StudioLighting::World);
+    }
+
+    #[test]
+    fn studio_lighting_specs_match_calibrated_table() {
+        let w = StudioLighting::World.spec();
+        assert_eq!(w.clock_hour, None);
+        assert_eq!(w.key_intensity, 0.0);
+
+        let dn = StudioLighting::DaylightNoon.spec();
+        assert_eq!(dn.clock_hour, Some((12, 0)));
+        assert_eq!(dn.key_rgb, [255, 250, 242]);
+        assert_eq!(dn.key_intensity, 300.0);
+        assert_eq!(dn.fill_rgb, [220, 232, 255]);
+        assert_eq!(dn.fill_scale, 0.40);
+
+        let ns = StudioLighting::NeutralStudio.spec();
+        assert_eq!(ns.clock_hour, Some((12, 0)));
+        assert_eq!(ns.key_rgb, [255, 248, 240]);
+        assert_eq!(ns.key_intensity, 520.0);
+        assert_eq!(ns.fill_rgb, [224, 232, 255]);
+        assert_eq!(ns.fill_scale, 0.50);
+
+        let gh = StudioLighting::GoldenHour.spec();
+        assert_eq!(gh.clock_hour, Some((17, 45)));
+        assert_eq!(gh.key_rgb, [255, 196, 128]);
+        assert_eq!(gh.key_intensity, 540.0);
+        assert_eq!(gh.fill_rgb, [130, 160, 235]);
+        assert_eq!(gh.fill_scale, 0.35);
+
+        let nn = StudioLighting::NightNeon.spec();
+        assert_eq!(nn.clock_hour, Some((22, 30)));
+        assert_eq!(nn.key_rgb, [255, 70, 190]);
+        assert_eq!(nn.key_intensity, 580.0);
+        assert_eq!(nn.fill_rgb, [60, 220, 255]);
+        assert_eq!(nn.fill_scale, 0.65);
+
+        // Labels are unique and match the Studio Bar display.
+        assert_eq!(StudioLighting::NeutralStudio.label(), "Neutral Studio");
+        for (i, a) in StudioLighting::ALL.iter().enumerate() {
+            for b in &StudioLighting::ALL[i + 1..] {
+                assert_ne!(a.label(), b.label());
+            }
+        }
+    }
+
+    #[test]
+    fn framing_preset_lower_frames_waist_to_ankles_within_bounds() {
+        let fr = Framing::default();
+        let lower = fr.shot(FramingPreset::Lower);
+        // Target sits strictly between feet and full-body midpoint; span covers ankles (~0.07 H) to waist (~0.57 H).
+        assert!(lower.target > fr.feet.target && lower.target < fr.full_body.target, "lower={lower:?}");
+        let lo = lower.target - lower.extent * 0.5;
+        let hi = lower.target + lower.extent * 0.5;
+        assert!(lo >= 0.04 && lo <= 0.12, "ankles bottom {lo}");
+        assert!(hi >= 0.52 && hi <= 0.62, "waist top {hi}");
+        assert!(lower.width >= fr.feet.width && lower.width <= fr.full_body.width);
+
+        // Distance sits between Feet and FullBody, and StudioCamera obeys FOV and floor clearance.
+        let d_feet = fr.distance(FramingPreset::Feet, 1.75, 45.0, 16.0 / 9.0);
+        let d_lower = fr.distance(FramingPreset::Lower, 1.75, 45.0, 16.0 / 9.0);
+        let d_full = fr.distance(FramingPreset::FullBody, 1.75, 45.0, 16.0 / 9.0);
+        assert!(d_feet < d_lower && d_lower < d_full, "distances: feet={d_feet} lower={d_lower} full={d_full}");
+
+        let mut c = StudioCamera::new();
+        c.set_subject([0.0, 0.0, 2.0], Some(1.8), 0.0);
+        c.set_framing(FramingPreset::Lower);
+        c.snap_to_goal();
+        assert_eq!(c.framing(), FramingPreset::Lower);
+        let crate::world::CameraMode::Studio { pos, target, fov_deg } = c.camera_mode() else {
+            panic!("expected studio camera mode");
+        };
+        assert!((target[2] - (2.0 + (lower.target * 1.8) as f32)).abs() < 1e-3);
+        let dist = ((pos[0] - target[0]).powi(2) + (pos[1] - target[1]).powi(2) + (pos[2] - target[2]).powi(2)).sqrt() as f64;
+        let visible_h = 2.0 * dist * ((fov_deg as f64 / 2.0).to_radians()).tan();
+        assert!(lower.extent * 1.8 <= visible_h + 1e-3);
+        assert!(pos[2] >= 2.0 + 0.1 - 1e-4, "floor clearance respected: z={}", pos[2]);
+
+        // Pitching hard downward still never violates floor clearance.
+        let mut inp = CameraInput::default();
+        inp.drag_dy = -500.0;
+        for _ in 0..120 {
+            c.step(16.0, &inp);
+            let crate::world::CameraMode::Studio { pos, .. } = c.camera_mode() else { panic!() };
+            assert!(pos[2] >= 2.0 + 0.1 - 1e-4);
+        }
+    }
 }

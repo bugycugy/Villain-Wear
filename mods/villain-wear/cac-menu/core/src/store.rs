@@ -20,7 +20,7 @@
 //! in hex. Version 1 and 2 files still read. A file of a newer version than `VERSION` is refused,
 //! never half-read, so an old build cannot damage slots a newer one wrote. `;` lines are comments.
 
-use crate::appearance::{Appearance, MAX_FACE_SLIDERS, MAX_HAIR_COL, MAX_MAT_OVERRIDES};
+use crate::appearance::{Appearance, MAX_FACE_SLIDERS, MAX_GARMENT_DYES, MAX_HAIR_COL, MAX_MAT_OVERRIDES};
 use crate::colourway::{Colourway, MAX_ENTRIES as MAX_COLOURWAYS};
 use crate::outfit::{Outfit, Piece, MAX_PIECES};
 
@@ -118,6 +118,7 @@ impl SlotBook {
             || look.hair_col.len() > MAX_HAIR_COL
             || look.colourways.len() > MAX_COLOURWAYS
             || look.mat_overrides.len() > MAX_MAT_OVERRIDES
+            || look.garment_dyes.len() > MAX_GARMENT_DYES
         {
             return false;
         }
@@ -160,6 +161,18 @@ impl SlotBook {
             }
         }
         look.mat_overrides = clean_mat;
+        let mut clean_gdye: Vec<(u32, [u8; 3])> = Vec::with_capacity(look.garment_dyes.len());
+        for (item, rgb) in look.garment_dyes {
+            if item == 0 {
+                continue;
+            }
+            if let Some(slot) = clean_gdye.iter_mut().find(|(i, _)| *i == item) {
+                slot.1 = rgb;
+            } else {
+                clean_gdye.push((item, rgb));
+            }
+        }
+        look.garment_dyes = clean_gdye;
         match self.slots.iter_mut().find(|(n, _)| *n == name) {
             Some(slot) => slot.1 = look,
             None => self.slots.push((name, look)),
@@ -372,6 +385,12 @@ pub fn write_extras(look: &Appearance, sep: char) -> String {
     for (item, part, [r, g, b]) in &look.mat_overrides {
         out.push_str(&format!("mat{sep}{item:08x} {part} {r:02x}{g:02x}{b:02x}\n"));
     }
+    for (item, [r, g, b]) in &look.garment_dyes {
+        out.push_str(&format!("gdye{sep}{item:08x} {r:02x}{g:02x}{b:02x}\n"));
+    }
+    if let Some(fs) = &look.face_swap {
+        out.push_str(&format!("faceswap{sep}{}\n", fs.to_payload()));
+    }
     out
 }
 
@@ -443,6 +462,31 @@ pub fn read_extra(look: &mut Appearance, line: &str) -> Option<Result<(), bool>>
                     }
                     _ => return Some(Err(false)),
                 }
+                return Some(Ok(()));
+            }
+            if let Some(gd) = line.strip_prefix("gdye\t") {
+                if look.garment_dyes.len() >= MAX_GARMENT_DYES {
+                    return Some(Err(true));
+                }
+                let mut it = gd.split_whitespace();
+                let item = it.next().and_then(parse_hex_u32);
+                let rgb = it.next().and_then(parse_rgb_hex);
+                match (item, rgb, it.next()) {
+                    (Some(item), Some(rgb), None) if item != 0 && !look.garment_dyes.iter().any(|(i, _)| *i == item) => {
+                        look.garment_dyes.push((item, rgb));
+                    }
+                    _ => return Some(Err(false)),
+                }
+                return Some(Ok(()));
+            }
+            if let Some(fs) = line.strip_prefix("faceswap\t") {
+                if look.face_swap.is_some() {
+                    return Some(Err(false));
+                }
+                let Some(spec) = crate::faces::FaceSwapSpec::parse_payload(fs) else {
+                    return Some(Err(false));
+                };
+                look.face_swap = Some(spec);
                 return Some(Ok(()));
             }
             if let Some(m) = line.strip_prefix("mat\t") {

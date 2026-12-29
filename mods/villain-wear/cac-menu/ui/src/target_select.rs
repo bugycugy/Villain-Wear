@@ -50,6 +50,9 @@ pub enum TargetAsk {
     FixCombination,
     /// Remove Kit: the pieces removed in the menu come off the played lead's live outfit now.
     RemoveKit,
+    /// Confirmed: reset this character back to stock (clears outfit overrides, sliders, skin, eyes, hair colour,
+    /// Protagonist Swap, and startup outfit; backs up state files first).
+    FullReset,
 }
 
 /// What the host reports about the target.
@@ -100,6 +103,7 @@ impl TargetView {
 pub enum Confirm {
     Create { key: u64, name: String },
     PlayAs { name: String },
+    FullReset,
 }
 
 impl Confirm {
@@ -107,6 +111,7 @@ impl Confirm {
         match self {
             Confirm::Create { name, .. } => format!("Create {name}?"),
             Confirm::PlayAs { name } => format!("Play as {name}?"),
+            Confirm::FullReset => "Full Reset?".into(),
         }
     }
     pub fn body(&self) -> String {
@@ -114,12 +119,14 @@ impl Confirm {
             Confirm::Create { .. } => "A new person of this model appears in front of you and is dressed instead of your character. They are removed when the menu closes unless you press Keep NPC.".into(),
             // findings/CQ C: the confirm text for playing as a model
             Confirm::PlayAs { .. } => "Missions, phone and wardrobe belong to Jason and Lucia and may not work as this character. Do not save while playing as an NPC, and switch back before a mission or a story scene.".into(),
+            Confirm::FullReset => "Resets this character back to stock: clears outfit overrides, body and face sliders, skin, eyes, hair colour, Protagonist Swap, and startup outfit. Your state files are backed up first.".into(),
         }
     }
     pub fn yes(&self) -> &'static str {
         match self {
             Confirm::Create { .. } => "Create",
             Confirm::PlayAs { .. } => "Play",
+            Confirm::FullReset => "Full Reset",
         }
     }
     /// The ask the second button queues.
@@ -127,6 +134,7 @@ impl Confirm {
         match self {
             Confirm::Create { key, .. } => TargetAsk::CreateNpc { key: *key },
             Confirm::PlayAs { .. } => TargetAsk::PlayAsNpc,
+            Confirm::FullReset => TargetAsk::FullReset,
         }
     }
 }
@@ -181,17 +189,19 @@ pub enum Action {
     CopyNpc,
     DressLikeMe,
     SaveNpc,
-    /// Fix Illegal Combination (the played lead).
+    /// Fix Illegal Combination: kept for script/test compatibility (not shown on Character screen).
     FixCombination,
-    /// Remove Kit (the played lead).
+    /// Remove Kit: kept for script/test compatibility (not shown on Character screen).
     RemoveKit,
+    /// Full Reset: back to the character's own look, body, face, hair and skin.
+    FullReset,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::SwapLead, Action::KeepNpc, Action::PlayNpc, Action::PlayBack, Action::RestoreLook, Action::WearLook,
         Action::TakeOffAll, Action::StayUndressed, Action::CopyNpc, Action::DressLikeMe, Action::SaveNpc,
-        Action::FixCombination, Action::RemoveKit,
+        Action::FixCombination, Action::RemoveKit, Action::FullReset,
     ];
 }
 
@@ -211,30 +221,35 @@ pub fn action_key(a: Action) -> &'static str {
         Action::SaveNpc => "save_npc",
         Action::FixCombination => "fix_illegal_combination",
         Action::RemoveKit => "remove_kit",
+        Action::FullReset => "full_reset",
     }
 }
 
 /// How many action buttons there are: rows of two, a row only when it has a button.
 pub const ACTION_SLOTS: usize = 8;
 
-/// The action buttons: the lead swap and the look on the first row; (the played lead only) Take Off Everything and
-/// Stay Undressed on the second; the NPC copy buttons last.
+/// The action buttons: the lead swap and Restore Original / Full Reset on the first row; (NSFW only, played lead)
+/// Take Off Everything and Stay Undressed on the second; NPC copy buttons next; Full Reset on its own slot if
+/// Restore Original occupies the first row.
 pub fn actions(asked: Choice, v: &TargetView) -> [Option<Action>; ACTION_SLOTS] {
     if v.playing_npc {
         // the other lead stays editable: going back is not needed for it, and takes the person off
         return [Some(Action::PlayBack), Some(Action::SwapLead), None, None, None, None, None, None];
     }
     match asked {
-        Choice::Me => [
-            Some(Action::SwapLead),
-            v.look.as_ref().map(|(on, _)| if *on { Action::RestoreLook } else { Action::WearLook }),
-            v.undress.map(|_| Action::TakeOffAll),
-            v.undress.map(|_| Action::StayUndressed),
-            Some(Action::CopyNpc),
-            Some(Action::SaveNpc),
-            v.undress.map(|_| Action::FixCombination),
-            v.undress.map(|_| Action::RemoveKit),
-        ],
+        Choice::Me => {
+            let look_act = v.look.as_ref().map(|(on, _)| if *on { Action::RestoreLook } else { Action::WearLook });
+            [
+                Some(Action::SwapLead),
+                look_act.or(Some(Action::FullReset)),
+                v.undress.map(|_| Action::TakeOffAll),
+                v.undress.map(|_| Action::StayUndressed),
+                Some(Action::CopyNpc),
+                Some(Action::SaveNpc),
+                look_act.map(|_| Action::FullReset),
+                None,
+            ]
+        }
         Choice::Nearest => [None, Some(Action::PlayNpc), Some(Action::DressLikeMe), Some(Action::SaveNpc), None, None, None, None],
         Choice::Create => [(!v.kept).then_some(Action::KeepNpc), Some(Action::PlayNpc), None, None, None, None, None, None],
     }
@@ -255,6 +270,7 @@ pub fn action_label(a: Action, edited_male: bool, played: Option<Gender>) -> Str
         Action::SaveNpc => "Save NPC".into(),
         Action::FixCombination => "Fix Illegal Combination".into(),
         Action::RemoveKit => "Remove Kit".into(),
+        Action::FullReset => "Full Reset".into(),
     }
 }
 

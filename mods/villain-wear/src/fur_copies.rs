@@ -22,12 +22,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::hook::{self, Regs};
 
 pub const KEY: &str = "fur_copies";
 pub const DIR: &str = "villain-wear-furcopies";
+pub const CROSSFIT_DIR: &str = "villain-wear-crossfit";
 pub const LIST: &str = "copies.tsv";
 
 const RAW_STREAMER: usize = 0x07BC_7FC0;
@@ -56,6 +57,55 @@ const LOD_TABLE: usize = 0x07BE_02B0;
 const LOD_GROUP: usize = 0x290;
 pub const STRANDS: &str = "strands.tsv";
 
+/// Where a loose `.zdd` copy comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopySource {
+    /// Shipped fur remeshes (`villain-wear-furcopies/`).
+    Fur,
+    /// Optional bidirectional cross-rig clothing remeshes (`villain-wear-crossfit/`).
+    Crossfit,
+    /// Garment Studio kit (`villain-wear-garments/<kit>/`, `garment_studio = on`).
+    Kit(String),
+}
+
+/// How a loose `.zdd` copy routes in the registry hook (`0x257FE90`) and which twin pipeline consumes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRole {
+    /// In-place male fix from `villain-wear-furcopies/` (`_mr1_` -> `_mx1_`): intercepts `orig == r.r8`.
+    InPlaceMaleFix,
+    /// Cross-rig male -> female (`_mr1_` -> `_fx1_`): intercepts `copy == r.r8` only.
+    CrossToFemale,
+    /// Cross-rig female -> male (`_fr1_` -> `_mx1_`): intercepts `copy == r.r8` only (never `male_fixes`).
+    CrossToMale,
+    /// Garment Studio kit: intercepts `copy == r.r8` only.
+    GarmentKit,
+}
+
+/// Classifies a copy's routing role from its source and original/copy drawable names.
+pub fn classify_role(source: &CopySource, original: &str, copy: &str) -> Option<CopyRole> {
+    match source {
+        CopySource::Kit(_) => Some(CopyRole::GarmentKit),
+        CopySource::Fur => {
+            if original.contains("_mr1_") && copy.contains("_mx1_") {
+                Some(CopyRole::InPlaceMaleFix)
+            } else if original.contains("_fr1_") && copy.contains("_mx1_") {
+                Some(CopyRole::CrossToMale)
+            } else {
+                Some(CopyRole::CrossToFemale)
+            }
+        }
+        CopySource::Crossfit => {
+            if original.contains("_mr1_") && copy.contains("_fx1_") {
+                Some(CopyRole::CrossToFemale)
+            } else if original.contains("_fr1_") && copy.contains("_mx1_") {
+                Some(CopyRole::CrossToMale)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// One model: the original's and the copy's murmurs (`name`, `name+lo`, `name+hi`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
@@ -64,19 +114,41 @@ pub struct Model {
     pub orig: [u64; 3],
     pub copy_h: [u64; 3],
     pub files: Vec<String>,
-    /// The garment kit folder (`villain-wear-garments/<kit>/`, `garment_studio = on`) the files are in; None = the fur
-    /// copies' own folder.
-    pub kit: Option<String>,
+    pub source: CopySource,
+    pub role: CopyRole,
 }
 
 impl Model {
-    /// Where the model's file `f` is: a kit's own folder under `garments`, else `fur` (the fur copies' folder).
-    pub fn file_path(&self, fur: &Path, garments: &Path, f: &str) -> PathBuf {
-        match &self.kit {
-            Some(k) => garments.join(k).join(f),
-            None => fur.join(f),
+    /// Where the model's file `f` lives on disk for its `CopySource`.
+    pub fn file_path(&self, fur: &Path, crossfit: &Path, garments: &Path, f: &str) -> PathBuf {
+        match &self.source {
+            CopySource::Fur => fur.join(f),
+            CopySource::Crossfit => crossfit.join(f),
+            CopySource::Kit(k) => garments.join(k).join(f),
         }
     }
+}
+
+/// Loose bidirectional cross-rig remeshes under `dir` (`villain-wear-crossfit/copies.tsv`). Per-model tolerance:
+/// a model missing any of its `.zdd` files or colliding with `taken` / an earlier row is skipped with a warning
+/// rather than disabling the whole pack. Pure apart from reading `dir`.
+pub fn crossfit_models(dir: &Path, taken: &[u64]) -> (Vec<Model>, Vec<String>) {
+    let Ok(text) = std::fs::read_to_string(dir.join(LIST)) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (models, mut warn) = parse_list_with_source(&text, CopySource::Crossfit);
+    let mut seen: std::collections::HashSet<u64> = taken.iter().copied().collect();
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        if let Some(f) = m.files.iter().find(|f| !dir.join(f).is_file()) {
+            warn.push(format!("{CROSSFIT_DIR}: {f} is missing, {} left out", m.copy));
+        } else if !seen.insert(m.copy_h[0]) {
+            warn.push(format!("{CROSSFIT_DIR}: {} is already registered, left out", m.copy));
+        } else {
+            out.push(m);
+        }
+    }
+    (out, warn)
 }
 
 /// The garment kits under `garments` (`villain-wear-garments/<kit>/copies.tsv`, written by the Garment Studio in the
@@ -85,16 +157,17 @@ impl Model {
 pub fn kit_models(garments: &Path, taken: &[u64]) -> (Vec<Model>, Vec<String>) {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(garments).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.join(LIST).is_file()).collect()).unwrap_or_default();
     dirs.sort();
+    let mut seen: std::collections::HashSet<u64> = taken.iter().copied().collect();
     let (mut out, mut warn): (Vec<Model>, Vec<String>) = (Vec::new(), Vec::new());
     for d in dirs {
         let Some(name) = d.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')).map(str::to_string) else { continue };
         let Ok(text) = std::fs::read_to_string(d.join(LIST)) else { continue };
-        let (models, w) = parse_list_of(&text, Some(&name));
+        let (models, w) = parse_list_with_source(&text, CopySource::Kit(name.clone()));
         warn.extend(w.into_iter().map(|w| format!("{name}: {w}")));
         for m in models {
             if let Some(f) = m.files.iter().find(|f| !d.join(f).is_file()) {
                 warn.push(format!("{name}: {f} is missing, kit part left out"));
-            } else if taken.contains(&m.copy_h[0]) || out.iter().any(|o| o.copy_h[0] == m.copy_h[0]) {
+            } else if !seen.insert(m.copy_h[0]) {
                 warn.push(format!("{name}: {} is already registered, left out", m.copy));
             } else {
                 out.push(m);
@@ -107,13 +180,14 @@ pub fn kit_models(garments: &Path, taken: &[u64]) -> (Vec<Model>, Vec<String>) {
 /// copies.tsv: `copy<TAB>suffix<TAB>original<TAB>copy_murmur<TAB>original_murmur<TAB>sha` per file, suffix `-`,
 /// `+hi` or `+lo`. Models missing a file are left out (warning).
 pub fn parse_list(text: &str) -> (Vec<Model>, Vec<String>) {
-    parse_list_of(text, None)
+    parse_list_with_source(text, CopySource::Fur)
 }
 
-/// `parse_list` for the copies.tsv of a garment kit (`kit` = its folder name); the rows are the same format.
-pub fn parse_list_of(text: &str, kit: Option<&str>) -> (Vec<Model>, Vec<String>) {
+/// `parse_list` for a specific `CopySource` (`Fur`, `Crossfit`, or `Kit(name)`). O(N) over rows.
+pub fn parse_list_with_source(text: &str, source: CopySource) -> (Vec<Model>, Vec<String>) {
     let mut out: Vec<Model> = Vec::new();
-    let mut seen: Vec<(String, u8)> = Vec::new();
+    let mut by_name: std::collections::HashMap<String, (usize, u8)> = std::collections::HashMap::new();
+    let mut bad_role: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut warn = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim_end_matches('\r');
@@ -129,7 +203,7 @@ pub fn parse_list_of(text: &str, kit: Option<&str>) -> (Vec<Model>, Vec<String>)
             continue;
         };
         let slot = match *sfx {
-            "-" => 0,
+            "-" => 0usize,
             "+lo" => 1,
             "+hi" => 2,
             _ => {
@@ -137,20 +211,38 @@ pub fn parse_list_of(text: &str, kit: Option<&str>) -> (Vec<Model>, Vec<String>)
                 continue;
             }
         };
-        let m = match out.iter_mut().find(|m| m.copy == *copy) {
-            Some(m) => m,
-            None => {
-                out.push(Model { copy: copy.to_string(), original: orig.to_string(), orig: [0; 3], copy_h: [0; 3], files: Vec::new(), kit: kit.map(str::to_string) });
-                out.last_mut().unwrap()
-            }
+        if bad_role.contains(*copy) {
+            continue;
+        }
+        let idx = if let Some((idx, mask)) = by_name.get_mut(*copy) {
+            *mask |= 1u8 << slot;
+            *idx
+        } else {
+            let Some(role) = classify_role(&source, orig, copy) else {
+                warn.push(format!("{LIST} line {}: unrecognized rig mapping {orig} -> {copy}", n + 1));
+                bad_role.insert((*copy).to_string());
+                continue;
+            };
+            let idx = out.len();
+            out.push(Model {
+                copy: (*copy).to_string(),
+                original: (*orig).to_string(),
+                orig: [0; 3],
+                copy_h: [0; 3],
+                files: Vec::with_capacity(3),
+                source: source.clone(),
+                role,
+            });
+            by_name.insert((*copy).to_string(), (idx, 1u8 << slot));
+            idx
         };
+        let m = &mut out[idx];
         m.orig[slot] = oh;
         m.copy_h[slot] = ch;
         m.files.push(format!("{copy}{}.zdd", if slot == 0 { "" } else { sfx }));
-        seen.push((copy.to_string(), slot as u8));
     }
     out.retain(|m| {
-        let whole = (0..3).all(|s| seen.iter().any(|(c, x)| *c == m.copy && *x == s as u8));
+        let whole = by_name.get(&m.copy).is_some_and(|&(_, mask)| mask == 0b111);
         if !whole {
             warn.push(format!("{LIST}: {} lacks a file, left out", m.copy));
         }
@@ -225,21 +317,97 @@ pub fn copy_parts(orig: &[u64], own: &[StrandPart], copy: u64) -> Vec<u64> {
     orig.iter().map(|p| own.iter().find(|s| s.copy == copy && s.orig == *p).map_or(*p, |s| s.new[0])).collect()
 }
 
-/// What the hooks read: original drawable murmur -> the copy's value (never freed), copy murmur -> original.
+/// What the hooks read: sorted copy lookup tables (lock-free behind `AtomicPtr<Live>`, O(log N) binary search)
+/// plus separated pair lists per source/direction.
+#[derive(Clone, Default)]
 struct Live {
-    /// Copy murmur -> the copy's value. Keyed by the copy: several garment kits share one donor drawable.
+    /// Copy murmur -> the copy's registry value pointer. Sorted by copy murmur at publish time.
     by_copy: Vec<(u64, usize)>,
+    /// Copy murmur -> original murmur. Sorted by copy murmur at publish time.
     copy_to_orig: Vec<(u64, u64)>,
-    /// Copy murmurs of the garment kits among `copy_to_orig`: answered like any copy, but never a female fur twin.
-    kits: Vec<u64>,
-    /// Male-fix copies (`_mx1_`): (original male murmur, fixed male copy murmur, fixed copy's registry value).
+    /// Fur-only male -> female pairs: `(original male murmur, female copy murmur)`.
+    fur_female: Vec<(u64, u64)>,
+    /// Crossfit male -> female pairs: `(original male murmur, female copy murmur)`.
+    crossfit_female: Vec<(u64, u64)>,
+    /// Crossfit female -> male pairs: `(original female murmur, male copy murmur)`.
+    crossfit_male: Vec<(u64, u64)>,
+    /// Garment Studio kit pairs: `(donor murmur, kit copy murmur)`.
+    kit_pairs: Vec<(u64, u64)>,
+    /// In-place male-fix copies (`CopySource::Fur` + `CopyRole::InPlaceMaleFix` ONLY):
+    /// `(original male murmur, fixed male copy murmur, fixed copy's registry value)`.
     male_fixes: Vec<(u64, u64, usize)>,
 }
 
+impl Live {
+    fn register_entry(&mut self, m: &Model, val_ptr: usize) {
+        match (&m.source, m.role) {
+            (CopySource::Fur, CopyRole::InPlaceMaleFix) => {
+                self.male_fixes.push((m.orig[0], m.copy_h[0], val_ptr));
+            }
+            (CopySource::Fur, CopyRole::CrossToFemale) => {
+                self.by_copy.push((m.copy_h[0], val_ptr));
+                self.copy_to_orig.push((m.copy_h[0], m.orig[0]));
+                self.fur_female.push((m.orig[0], m.copy_h[0]));
+            }
+            (CopySource::Crossfit, CopyRole::CrossToFemale) => {
+                self.by_copy.push((m.copy_h[0], val_ptr));
+                self.copy_to_orig.push((m.copy_h[0], m.orig[0]));
+                self.crossfit_female.push((m.orig[0], m.copy_h[0]));
+            }
+            (CopySource::Crossfit, CopyRole::CrossToMale) => {
+                self.by_copy.push((m.copy_h[0], val_ptr));
+                self.copy_to_orig.push((m.copy_h[0], m.orig[0]));
+                self.crossfit_male.push((m.orig[0], m.copy_h[0]));
+            }
+            (CopySource::Kit(_), CopyRole::GarmentKit) => {
+                self.by_copy.push((m.copy_h[0], val_ptr));
+                self.copy_to_orig.push((m.copy_h[0], m.orig[0]));
+                self.kit_pairs.push((m.orig[0], m.copy_h[0]));
+            }
+            _ => {
+                // Defensive: never route non-Fur or cross-rig copies to in-place `male_fixes`.
+                self.by_copy.push((m.copy_h[0], val_ptr));
+                self.copy_to_orig.push((m.copy_h[0], m.orig[0]));
+            }
+        }
+    }
+
+    fn publish_sort(&mut self) {
+        self.by_copy.sort_unstable_by_key(|&(k, _)| k);
+        self.copy_to_orig.sort_unstable_by_key(|&(k, _)| k);
+    }
+
+    /// Registry hook (`0x257FE90`) lookup: `Some((value_ptr, is_male_fix, idx))`.
+    fn lookup_registry(&self, key: u64) -> Option<(usize, bool, usize)> {
+        if let Ok(i) = self.by_copy.binary_search_by_key(&key, |&(k, _)| k) {
+            return Some((self.by_copy[i].1, false, i));
+        }
+        if let Some((j, &(_, _, v))) = self.male_fixes.iter().enumerate().find(|(_, (o, _, _))| *o == key) {
+            return Some((v, true, j));
+        }
+        None
+    }
+
+    /// Model data hook (`0x694620`) lookup: maps a copy murmur back to its original murmur.
+    fn lookup_orig(&self, copy_key: u64) -> Option<u64> {
+        if let Ok(i) = self.copy_to_orig.binary_search_by_key(&copy_key, |&(k, _)| k) {
+            return Some(self.copy_to_orig[i].1);
+        }
+        self.male_fixes.iter().find(|&&(_, c, _)| c == copy_key).map(|&(o, _, _)| o)
+    }
+
+    fn total_count(&self) -> usize {
+        self.by_copy.len() + self.male_fixes.len()
+    }
+}
+
 static ON: AtomicBool = AtomicBool::new(false);
+static HAS_CROSSFIT: AtomicBool = AtomicBool::new(false);
+static LIVE_REV: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicPtr<Live> = AtomicPtr::new(std::ptr::null_mut());
 static MODELS: Mutex<Vec<Model>> = Mutex::new(Vec::new());
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+static CROSSFIT_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// `<data>/villain-wear-garments`, set when `garment_studio = on` and a kit was found.
 static GARMENTS: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TRIES: AtomicU32 = AtomicU32::new(0);
@@ -301,6 +469,14 @@ fn folder() -> Option<PathBuf> {
     crate::platform::asset_roots().into_iter().map(|r| r.join(DIR)).find(|d| d.join(LIST).is_file())
 }
 
+fn crossfit_folder() -> Option<PathBuf> {
+    crate::platform::asset_roots()
+        .into_iter()
+        .map(|r| r.join(CROSSFIT_DIR))
+        .chain(crate::beside(CROSSFIT_DIR))
+        .find(|d| d.join(LIST).is_file())
+}
+
 /// The fur copies of `villain-wear-furcopies/` (None, with the reason logged, when they are off or not whole).
 fn fur_set(cfg: &str) -> Option<(PathBuf, Vec<Model>)> {
     if crate::probe_logic::config_value(cfg, KEY).is_some_and(|v| v.eq_ignore_ascii_case("off")) {
@@ -336,8 +512,8 @@ fn garments_dir() -> Option<PathBuf> {
 }
 
 /// Reads the lists and places the hooks (start-up, before the title draws a look). The fur copies are on unless
-/// `fur_copies = off`; the garment kits of the Garment Studio only with `garment_studio = on` (a kit made in a session
-/// is registered the next time the title starts). Both go through the same hooks, registry values and stream slots.
+/// `fur_copies = off`; optional `villain-wear-crossfit/` remeshes load independently of `fur_copies`; the garment kits
+/// of the Garment Studio load with `garment_studio = on`. All go through the same hooks, registry values and stream slots.
 pub fn configure(game: usize, cfg: &str) {
     let fur = fur_set(cfg);
     // LARP's edits on the originals, carried onto the copies before they are registered (Linux: LARP is PengVIn's)
@@ -348,42 +524,78 @@ pub fn configure(game: usize, cfg: &str) {
     if let Some(g) = &garments {
         crate::garment_studio_logic::apply_pending_deletes(g);
     }
-    let taken: Vec<u64> = fur.iter().flat_map(|(_, m)| m.iter().map(|m| m.copy_h[0])).collect();
+    let mut taken: Vec<u64> = fur.iter().flat_map(|(_, m)| m.iter().map(|m| m.copy_h[0])).collect();
+    let cf_dir = crossfit_folder();
+    let (crossfit, cf_warn) = cf_dir.as_deref().map(|d| crossfit_models(d, &taken)).unwrap_or_default();
+    for w in cf_warn.iter().take(8) {
+        log(&format!("crossfit: {w}"));
+    }
+    if cf_warn.len() > 8 {
+        log(&format!("crossfit: {} more warning(s) omitted", cf_warn.len() - 8));
+    }
+    taken.extend(crossfit.iter().map(|m| m.copy_h[0]));
     let (kits, kit_warn) = garments.as_deref().map(|g| kit_models(g, &taken)).unwrap_or_default();
     for w in kit_warn.iter().take(8) {
         log(&format!("garment kits: {w}"));
     }
-    if fur.is_none() && kits.is_empty() {
+    if fur.is_none() && crossfit.is_empty() && kits.is_empty() {
         if garments.is_some() {
             log("garment_studio: no garment kit to register");
         }
         return;
     }
-    let patches = [
-        hook::hook_entry_skippable_chainable(game + REG_LOOKUP, &REG_LOOKUP_PROLOGUE, registry_lookup, "fur copies: registry lookup"),
-        hook::hook_entry_skippable_chainable(game + MODEL_DATA, &MODEL_DATA_PROLOGUE, model_data, "fur copies: model data"),
-    ];
-    let mut ok = Vec::new();
-    for p in patches {
-        match p {
-            Ok((p, _)) => ok.push(p),
-            Err(e) => return log(&format!("hook not placed ({e}): off")),
+    let use_chain = hook::host_has_detours();
+    if use_chain {
+        let mut links = Vec::new();
+        for (rva, prologue, cb, orig, what) in [
+            (REG_LOOKUP, &REG_LOOKUP_PROLOGUE[..], registry_lookup as hook::Before, &REG_LOOKUP_ORIGINAL, "fur copies: registry lookup"),
+            (MODEL_DATA, &MODEL_DATA_PROLOGUE[..], model_data as hook::Before, &MODEL_DATA_ORIGINAL, "fur copies: model data"),
+        ] {
+            match hook::join_chain_skippable(game + rva, prologue, cb, orig) {
+                Ok(h) => links.push(h),
+                Err(e) => {
+                    for h in links {
+                        let _ = hook::leave_chain(h);
+                    }
+                    return log(&format!("{what} detour chain refused ({e}): off"));
+                }
+            }
         }
-    }
-    if let Err(e) = hook::write_live(&ok) {
-        return log(&format!("hooks not written ({}): off", e.reason));
-    }
-    if let Ok(mut g) = HOOK_PATCHES.lock() {
-        *g = ok;
+        if let Ok(mut g) = HOOK_LINKS.lock() {
+            *g = links;
+        }
+    } else {
+        let patches = [
+            hook::hook_entry_skippable_chainable(game + REG_LOOKUP, &REG_LOOKUP_PROLOGUE, registry_lookup, "fur copies: registry lookup"),
+            hook::hook_entry_skippable_chainable(game + MODEL_DATA, &MODEL_DATA_PROLOGUE, model_data, "fur copies: model data"),
+        ];
+        let mut ok = Vec::new();
+        for p in patches {
+            match p {
+                Ok((p, _)) => ok.push(p),
+                Err(e) => return log(&format!("hook not placed ({e}): off")),
+            }
+        }
+        if let Err(e) = hook::write_live(&ok) {
+            return log(&format!("hooks not written ({}): off", e.reason));
+        }
+        if let Ok(mut g) = HOOK_PATCHES.lock() {
+            *g = ok;
+        }
     }
     let (dir, mut models) = fur.unwrap_or_default();
     let strands = if dir.as_os_str().is_empty() { Vec::new() } else { read_strands(&dir) };
+    let n_fur = models.len();
+    let n_cf = crossfit.len();
+    let n_cf_f = crossfit.iter().filter(|m| m.role == CopyRole::CrossToFemale).count();
+    let n_cf_m = crossfit.iter().filter(|m| m.role == CopyRole::CrossToMale).count();
     log(&format!(
-        "{} models, {} garment kit model(s) and {} strand files, hooks placed; files register on the script thread",
-        models.len(),
+        "{n_fur} fur model(s), {n_cf} crossfit model(s) ({n_cf_f} m->f, {n_cf_m} f->m), {} garment kit model(s) and {} strand files, hooks placed; files register on the script thread",
         kits.len(),
         strands.len(),
     ));
+    HAS_CROSSFIT.store(!crossfit.is_empty(), Release);
+    models.extend(crossfit);
     models.extend(kits);
     if let Ok(mut g) = STRAND_FILES.lock() {
         *g = strands;
@@ -393,6 +605,9 @@ pub fn configure(game: usize, cfg: &str) {
     }
     if let Ok(mut g) = FOLDER.lock() {
         *g = Some(dir);
+    }
+    if let Ok(mut g) = CROSSFIT_FOLDER.lock() {
+        *g = cf_dir;
     }
     if let Ok(mut g) = GARMENTS.lock() {
         *g = garments;
@@ -507,31 +722,25 @@ fn register_pending(base: usize, first: bool) -> bool {
     }
     let picks = pass_picks(&state, &present);
     let dir = FOLDER.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    let crossfit_dir = CROSSFIT_FOLDER.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let garments = GARMENTS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let mut live = match live() {
-        Some(l) => Live {
-            by_copy: l.by_copy.clone(),
-            copy_to_orig: l.copy_to_orig.clone(),
-            kits: l.kits.clone(),
-            male_fixes: l.male_fixes.clone(),
-        },
-        None => Live { by_copy: Vec::new(), copy_to_orig: Vec::new(), kits: Vec::new(), male_fixes: Vec::new() },
-    };
-    let before = live.by_copy.len() + live.male_fixes.len();
+    let mut live = live().cloned().unwrap_or_default();
+    let before = live.total_count();
+    let mut cf_logged = 0usize;
     for i in picks {
         let m = &models[i];
         let Some(v) = found[i] else { continue };
         let Some(cv) = copy_value(v, m) else {
-            log(&format!("{}: registry value {v:016x?} is not the expected names, left on the shared fit", m.original));
+            log(&format!("{}: registry value {v:016x?} is not the expected names, left out", m.original));
             state[i] = ST_FAILED;
             continue;
         };
         let mut ids = Vec::new();
         for f in &m.files {
-            match register_file(base, streamer, &m.file_path(&dir, &garments, f)) {
+            match register_file(base, streamer, &m.file_path(&dir, &crossfit_dir, &garments, f)) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
-                    log(&format!("{}: {f} not registered ({e}), left on the shared fit", m.original));
+                    log(&format!("{}: {f} not registered ({e}), left out", m.original));
                     break;
                 }
             }
@@ -541,27 +750,29 @@ fn register_pending(base: usize, first: bool) -> bool {
             continue;
         }
         let value: &'static mut [u64; 4] = Box::leak(Box::new(cv));
-        if m.kit.is_none() && m.copy.contains("_mx1_") {
-            live.male_fixes.push((m.orig[0], m.copy_h[0], value.as_ptr() as usize));
-        } else {
-            live.by_copy.push((m.copy_h[0], value.as_ptr() as usize));
-            live.copy_to_orig.push((m.copy_h[0], m.orig[0]));
-            if m.kit.is_some() {
-                live.kits.push(m.copy_h[0]);
-            }
-        }
+        live.register_entry(m, value.as_ptr() as usize);
         state[i] = ST_LIVE;
-        log(&format!("{} -> {} (stream slots {ids:?})", m.original, m.copy));
+        if m.source != CopySource::Crossfit || cf_logged < 8 {
+            if m.source == CopySource::Crossfit {
+                cf_logged += 1;
+            }
+            log(&format!("{} -> {} (stream slots {ids:?})", m.original, m.copy));
+        }
     }
-    let n = live.by_copy.len() + live.male_fixes.len();
+    let n = live.total_count();
+    let n_fur = live.fur_female.len() + live.male_fixes.len();
+    let n_cf = live.crossfit_female.len() + live.crossfit_male.len();
+    let n_kit = live.kit_pairs.len();
     if n > before {
+        live.publish_sort();
         // the hooks read the old value without a lock: it is leaked, never freed
         LIVE.store(Box::into_raw(Box::new(live)), Release);
+        LIVE_REV.fetch_add(1, Release);
     }
     let pending = state.iter().filter(|&&s| s == ST_PENDING).count();
     if first || n > before {
         log(&format!(
-            "{n} of {} models live (worn through the female fur items), {pending} waiting for their original's pack",
+            "{n} of {} models live ({n_fur} fur, {n_cf} crossfit, {n_kit} kit), {pending} waiting for their original's pack",
             models.len()
         ));
     }
@@ -615,10 +826,7 @@ fn say_strands() {
     let models = MODELS.lock().map(|g| g.clone()).unwrap_or_default();
     let data: extern "win64" fn(u64, u32) -> usize = unsafe { std::mem::transmute(base + MODEL_DATA) };
     let lods: extern "win64" fn(*mut [u64; 2], u64) = unsafe { std::mem::transmute(base + STRAND_LODS) };
-    for (i, m) in models.iter().enumerate().take(64) {
-        if m.kit.is_some() {
-            continue;
-        }
+    for (i, m) in models.iter().filter(|m| m.source == CopySource::Fur).enumerate().take(64) {
         if SAID_STRANDS.load(Relaxed) & (1 << i) != 0 {
             continue;
         }
@@ -717,7 +925,10 @@ fn probe_strand_slots(base: usize) {
     let Ok(mut said) = SLOT_SAID.lock() else { return };
     let Ok(mut settled_models) = SLOT_SETTLED_MODELS.lock() else { return };
     let Ok(mut settled_parts) = SLOT_SETTLED_PARTS.lock() else { return };
-    let copied = models.iter().flat_map(|m| [(m.orig[0], m.original.clone()), (m.copy_h[0], m.copy.clone())]);
+    let copied = models
+        .iter()
+        .filter(|m| m.source != CopySource::Crossfit)
+        .flat_map(|m| [(m.orig[0], m.original.clone()), (m.copy_h[0], m.copy.clone())]);
     for (model, name) in copied.chain(uncopied) {
         if settled_models.contains(&model) {
             continue;
@@ -1028,7 +1239,7 @@ fn strand_values(base: usize) -> bool {
     let models = MODELS.lock().map(|g| g.clone()).unwrap_or_default();
     let data: extern "win64" fn(u64, u32) -> usize = unsafe { std::mem::transmute(base + MODEL_DATA) };
     let mut all = true;
-    for m in &models {
+    for m in models.iter().filter(|m| m.source != CopySource::Crossfit) {
         let copy = m.copy_h[0];
         if !plan.iter().any(|p| p.copy == copy) || STRAND_VALUES.iter().any(|(k, _)| k.load(Acquire) == copy) {
             continue;
@@ -1113,39 +1324,31 @@ fn live() -> Option<&'static Live> {
 /// 0x257FE90 (groups, table, key) -> value pointer: a copy's own hash answers with the copy's value, and a male-fix
 /// (`_mx1_`) original hash answers with its fixed male copy's value. Every other key is the title's.
 unsafe extern "win64" fn registry_lookup(regs: *mut Regs) {
-    let r = unsafe { &mut *regs };
-    r.rax = 0;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    let Some(l) = live() else { return };
-    if let Some(i) = l.copy_to_orig.iter().position(|(c, _)| *c == r.r8) {
-        let Some(v) = value_of_copy(l, r.r8) else { return };
-        r.rax = v as u64;
-        ANSWERED.fetch_add(1, Relaxed);
-        if i < 32 && SAID_MODEL.fetch_or(1 << i, Relaxed) & (1 << i) == 0 {
-            log(&format!("the copy {:016x} is drawn", r.r8));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        if UNLOADING.load(Acquire) {
+            return;
         }
-        return;
-    }
-    if let Some((j, &(_, _, v))) = l.male_fixes.iter().enumerate().find(|(_, (o, _, _))| *o == r.r8) {
-        static SAID_MALE_FIX: AtomicU32 = AtomicU32::new(0);
-        r.rax = v as u64;
-        ANSWERED.fetch_add(1, Relaxed);
-        if j < 32 && SAID_MALE_FIX.fetch_or(1u32 << j, Relaxed) & (1u32 << j) == 0 {
-            log(&format!("the male-fix copy for {:016x} is drawn", r.r8));
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) {
+            return;
         }
-    }
-}
-
-/// A copy's murmur (named by the female fur items) -> the copy's registry value.
-fn value_of_copy(l: &Live, key: u64) -> Option<usize> {
-    l.by_copy.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        let Some(l) = live() else { return };
+        if let Some((v, is_male_fix, idx)) = l.lookup_registry(r.r8) {
+            r.rax = v as u64;
+            ANSWERED.fetch_add(1, Relaxed);
+            if is_male_fix {
+                static SAID_MALE_FIX: AtomicU32 = AtomicU32::new(0);
+                if idx < 32 && SAID_MALE_FIX.fetch_or(1u32 << idx, Relaxed) & (1u32 << idx) == 0 {
+                    log(&format!("the male-fix copy for {:016x} is drawn", r.r8));
+                }
+            } else if idx < 32 && SAID_MODEL.fetch_or(1 << idx, Relaxed) & (1 << idx) == 0 {
+                log(&format!("the copy {:016x} is drawn", r.r8));
+            }
+        }
+    }));
 }
 
 /// Male fur models the title already ships a female model of: (male model murmur, the title's female model murmur).
@@ -1158,10 +1361,18 @@ pub const TITLE_FEMALE: [(u64, u64); 1] = [
 /// (original model murmur, female model murmur) of every live copy plus `TITLE_FEMALE`: what the female fur items
 /// swap. Empty until the copies are registered (or when `fur_copies = off`).
 static HOOK_PATCHES: Mutex<Vec<hook::Patch>> = Mutex::new(Vec::new());
+static HOOK_LINKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static REG_LOOKUP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static MODEL_DATA_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// Unhooks `REG_LOOKUP` and `MODEL_DATA` on unload and waits for in-flight hook callbacks to drain.
 pub fn unload() {
     UNLOADING.store(true, Release);
+    if let Ok(mut g) = HOOK_LINKS.try_lock() {
+        for h in g.drain(..) {
+            let _ = hook::leave_chain(h);
+        }
+    }
     if let Ok(mut g) = HOOK_PATCHES.try_lock() {
         if !g.is_empty() {
             let undo: Vec<hook::Patch> = g.iter().map(hook::undo).collect();
@@ -1177,17 +1388,42 @@ pub fn unload() {
 }
 
 pub fn drawable_pairs() -> Vec<(u64, u64)> {
-    live().map(|l| l.copy_to_orig.iter().filter(|(c, _)| !l.kits.contains(c)).map(|&(c, o)| (o, c)).chain(TITLE_FEMALE).collect()).unwrap_or_default()
+    live().map(|l| l.fur_female.iter().copied().chain(TITLE_FEMALE).collect()).unwrap_or_default()
 }
 
 pub fn has_drawable_pairs() -> bool {
-    !TITLE_FEMALE.is_empty() || live().is_some_and(|l| l.copy_to_orig.iter().any(|(c, _)| !l.kits.contains(c)))
+    !TITLE_FEMALE.is_empty() || live().is_some_and(|l| !l.fur_female.is_empty())
+}
+
+/// (original male drawable murmur, fitted female crossfit murmur) for live `villain-wear-crossfit/` `_mr1_ -> _fx1_` models.
+pub fn crossfit_female_pairs() -> Vec<(u64, u64)> {
+    live().map(|l| l.crossfit_female.clone()).unwrap_or_default()
+}
+
+/// (original female drawable murmur, fitted male crossfit murmur) for live `villain-wear-crossfit/` `_fr1_ -> _mx1_` models.
+pub fn crossfit_male_pairs() -> Vec<(u64, u64)> {
+    live().map(|l| l.crossfit_male.clone()).unwrap_or_default()
+}
+
+/// True when `villain-wear-crossfit/` supplied at least one valid model at startup.
+pub fn has_crossfit_models() -> bool {
+    HAS_CROSSFIT.load(Acquire)
+}
+
+/// Whether crossfit registration is settled (no crossfit models configured, or the initial registration pass finished).
+pub fn crossfit_settled() -> bool {
+    !HAS_CROSSFIT.load(Acquire) || settled()
+}
+
+/// Monotonic revision bumped whenever `LIVE` is updated (including late `pack_in` arrivals).
+pub fn live_rev() -> u64 {
+    LIVE_REV.load(Acquire)
 }
 
 /// (donor drawable murmur, the kit's drawable murmur) of every live garment kit (`garment_studio = on`): what a wardrobe
 /// item made from a kit swaps. Never part of `drawable_pairs` (a kit is not a female fur twin). Empty until registered.
 pub fn kit_pairs() -> Vec<(u64, u64)> {
-    live().map(|l| l.copy_to_orig.iter().filter(|(c, _)| l.kits.contains(c)).map(|&(c, o)| (o, c)).collect()).unwrap_or_default()
+    live().map(|l| l.kit_pairs.clone()).unwrap_or_default()
 }
 
 /// Whether the copies are settled: registered, failed or off (nothing more will come).
@@ -1195,42 +1431,44 @@ pub fn settled() -> bool {
     !ON.load(Acquire) || DONE.load(Acquire)
 }
 
-/// A copy of this original model (by name) is live: Lucia draws her own fitted copy of it.
+/// A fur female copy of this original model (by name) is live: Lucia draws her own fitted copy of it.
 pub fn has_copy(original: &str) -> bool {
     live().is_some()
-        && MODELS.lock().is_ok_and(|g| g.iter().any(|m| m.kit.is_none() && !m.copy.contains("_mx1_") && m.original == original))
+        && MODELS.lock().is_ok_and(|g| {
+            g.iter().any(|m| m.source == CopySource::Fur && m.role == CopyRole::CrossToFemale && m.original == original)
+        })
 }
 
 /// 0x694620 (hash, flags): a copy with strands of its own answers its own model data (the original's with the copy's
 /// part list); any other copy's is the original's (shared strand parts).
 unsafe extern "win64" fn model_data(regs: *mut Regs) {
-    let r = unsafe { &mut *regs };
-    r.rax = 0;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) {
-        return;
-    }
-    if r.rcx != 0 {
-        for (k, v) in &STRAND_VALUES {
-            if k.load(Acquire) == r.rcx {
-                let p = v.load(Acquire);
-                if p != 0 {
-                    r.rax = p;
-                    return;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        if r.rcx != 0 {
+            for (k, v) in &STRAND_VALUES {
+                if k.load(Acquire) == r.rcx {
+                    let p = v.load(Acquire);
+                    if p != 0 {
+                        r.rax = p;
+                        return;
+                    }
                 }
             }
         }
-    }
-    let Some(l) = live() else { return };
-    if let Some((_, o)) = l.copy_to_orig.iter().find(|(c, _)| *c == r.rcx) {
-        r.rcx = *o;
-    } else if let Some(&(o, _, _)) = l.male_fixes.iter().find(|&&(_, c, _)| c == r.rcx) {
-        r.rcx = o;
-    }
+        let Some(l) = live() else { return };
+        if let Some(o) = l.lookup_orig(r.rcx) {
+            r.rcx = o;
+        }
+    }));
 }
 
 #[cfg(test)]
@@ -1263,7 +1501,7 @@ mod tests {
         assert!(warn.is_empty(), "{LIST}: {warn:?}");
         assert!(!models.is_empty());
         let size = |f: &str| std::fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0);
-        for m in &models {
+        for m in models.iter().filter(|m| m.source != CopySource::Crossfit) {
             assert_eq!(m.files.len(), 3, "{}: {:?}", m.copy, m.files);
             for f in &m.files {
                 assert!(size(f) > 0, "{}: {f} missing or empty", m.copy);
@@ -1382,13 +1620,13 @@ mod tests {
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(ms.len(), 1, "sources/ and reference/ are not kits");
         let m = &ms[0];
-        assert_eq!((m.kit.as_deref(), m.copy.as_str(), m.original.as_str()), (Some("gabc"), "modmee_imp_gabc_m_full", "hatbucket_mr1_000_regular_ws00_full"));
+        assert_eq!((&m.source, m.role, m.copy.as_str(), m.original.as_str()), (&CopySource::Kit("gabc".into()), CopyRole::GarmentKit, "modmee_imp_gabc_m_full", "hatbucket_mr1_000_regular_ws00_full"));
         assert_eq!(m.files, ["modmee_imp_gabc_m_full.zdd", "modmee_imp_gabc_m_full+hi.zdd", "modmee_imp_gabc_m_full+lo.zdd"].map(String::from));
         let n = cac_garment::util::name64;
         assert_eq!(m.copy_h, [n("modmee_imp_gabc_m_full"), n("modmee_imp_gabc_m_full+lo"), n("modmee_imp_gabc_m_full+hi")]);
         assert_eq!(m.orig, [n("hatbucket_mr1_000_regular_ws00_full"), n("hatbucket_mr1_000_regular_ws00_full+lo"), n("hatbucket_mr1_000_regular_ws00_full+hi")]);
-        // the files live in the kit's folder, not the fur copies'
-        let p = m.file_path(Path::new("/fur"), &root, &m.files[0]);
+        // the files live in the kit's folder, not the fur or crossfit copies'
+        let p = m.file_path(Path::new("/fur"), Path::new("/cf"), &root, &m.files[0]);
         assert_eq!(p, root.join("gabc").join("modmee_imp_gabc_m_full.zdd"));
         assert!(p.is_file());
         // the registry check the fur copies use answers a kit: the donor's value with the three names swapped
@@ -1429,6 +1667,132 @@ mod tests {
     #[test]
     fn fur_rows_still_parse_without_a_kit() {
         let (ms, _) = parse_list(LIST_TEXT);
-        assert!(ms.iter().all(|m| m.kit.is_none()));
+        assert!(ms.iter().all(|m| m.source == CopySource::Fur && m.role == CopyRole::CrossToFemale));
+    }
+
+    #[test]
+    fn mx1_routing_separates_fur_male_fix_from_crossfit_female_to_male() {
+        let fur_tsv = "\
+            beltattachmentnovelty_mx1_000_large_ws00_full\t-\tbeltattachmentnovelty_mr1_000_large_ws00_full\t100\t200\tx\n\
+            beltattachmentnovelty_mx1_000_large_ws00_full\t+lo\tbeltattachmentnovelty_mr1_000_large_ws00_full\t101\t201\tx\n\
+            beltattachmentnovelty_mx1_000_large_ws00_full\t+hi\tbeltattachmentnovelty_mr1_000_large_ws00_full\t102\t202\tx\n";
+        let cf_tsv = "\
+            dress_mx1_001_full\t-\tdress_fr1_001_full\t300\t400\tx\n\
+            dress_mx1_001_full\t+lo\tdress_fr1_001_full\t301\t401\tx\n\
+            dress_mx1_001_full\t+hi\tdress_fr1_001_full\t302\t402\tx\n\
+            jacket_fx1_002_full\t-\tjacket_mr1_002_full\t500\t600\tx\n\
+            jacket_fx1_002_full\t+lo\tjacket_mr1_002_full\t501\t601\tx\n\
+            jacket_fx1_002_full\t+hi\tjacket_mr1_002_full\t502\t602\tx\n\
+            weird_mx1_003_full\t-\tweird_mr1_003_full\t700\t800\tx\n\
+            weird_mx1_003_full\t+lo\tweird_mr1_003_full\t701\t801\tx\n\
+            weird_mx1_003_full\t+hi\tweird_mr1_003_full\t702\t802\tx\n";
+        let (fur_ms, fur_w) = parse_list_with_source(fur_tsv, CopySource::Fur);
+        assert!(fur_w.is_empty());
+        assert_eq!(fur_ms.len(), 1);
+        assert_eq!(fur_ms[0].role, CopyRole::InPlaceMaleFix);
+
+        let (cf_ms, cf_w) = parse_list_with_source(cf_tsv, CopySource::Crossfit);
+        assert_eq!(cf_ms.len(), 2, "unrecognized mr1->mx1 inside crossfit is rejected");
+        assert_eq!(cf_w.len(), 1, "one warning for bad role: {cf_w:?}");
+        assert_eq!(cf_ms[0].role, CopyRole::CrossToMale);
+        assert_eq!(cf_ms[1].role, CopyRole::CrossToFemale);
+
+        let mut live = Live::default();
+        live.register_entry(&fur_ms[0], 0x1111);
+        live.register_entry(&cf_ms[0], 0x2222);
+        live.register_entry(&cf_ms[1], 0x3333);
+        live.publish_sort();
+
+        // Fur _mr1_ -> _mx1_ routes to male_fixes ONLY: intercepts orig (0x200), NOT copy (0x100)
+        assert_eq!(live.male_fixes, vec![(0x200, 0x100, 0x1111)]);
+        assert_eq!(live.lookup_registry(0x200).map(|(v, mf, _)| (v, mf)), Some((0x1111, true)));
+        assert_eq!(live.lookup_registry(0x100), None);
+        assert_eq!(live.lookup_orig(0x100), Some(0x200));
+
+        // Crossfit _fr1_ -> _mx1_ routes to by_copy/copy_to_orig/crossfit_male ONLY: intercepts copy (0x300), NEVER orig (0x400) or male_fixes!
+        assert_eq!(live.crossfit_male, vec![(0x400, 0x300)]);
+        assert_eq!(live.lookup_registry(0x300).map(|(v, mf, _)| (v, mf)), Some((0x2222, false)));
+        assert_eq!(live.lookup_registry(0x400), None, "female original must NEVER be hijacked in-place");
+        assert_eq!(live.lookup_orig(0x300), Some(0x400));
+
+        // Crossfit _mr1_ -> _fx1_ routes to crossfit_female ONLY (never fur_female!)
+        assert_eq!(live.crossfit_female, vec![(0x600, 0x500)]);
+        assert!(live.fur_female.is_empty(), "crossfit must stay out of fur drawable_pairs");
+        assert_eq!(live.lookup_registry(0x500).map(|(v, mf, _)| (v, mf)), Some((0x3333, false)));
+        assert_eq!(live.lookup_registry(0x600), None);
+        assert_eq!(live.lookup_orig(0x500), Some(0x600));
+
+        // file_path resolves each CopySource cleanly
+        assert_eq!(fur_ms[0].file_path(Path::new("/fur"), Path::new("/cf"), Path::new("/gar"), "a.zdd"), PathBuf::from("/fur/a.zdd"));
+        assert_eq!(cf_ms[0].file_path(Path::new("/fur"), Path::new("/cf"), Path::new("/gar"), "b.zdd"), PathBuf::from("/cf/b.zdd"));
+    }
+
+    #[test]
+    fn binary_search_lookup_matches_linear_across_many_models() {
+        let mut live = Live::default();
+        let mut expected = Vec::new();
+        // Insert 512 models in scrambled hash order
+        for i in 0..512u64 {
+            let copy = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF_CAFE_0001;
+            let orig = i.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x1234_5678_9ABC_DEF0;
+            let val = (0x10_0000 + i * 32) as usize;
+            let m = Model {
+                copy: format!("top_fx1_{i:04}_full"),
+                original: format!("top_mr1_{i:04}_full"),
+                orig: [orig, orig + 1, orig + 2],
+                copy_h: [copy, copy + 1, copy + 2],
+                files: Vec::new(),
+                source: CopySource::Crossfit,
+                role: CopyRole::CrossToFemale,
+            };
+            live.register_entry(&m, val);
+            expected.push((copy, orig, val));
+        }
+        live.publish_sort();
+        for &(copy, orig, val) in &expected {
+            let linear_val = live.by_copy.iter().find(|(k, _)| *k == copy).map(|&(_, v)| v);
+            let linear_orig = live.copy_to_orig.iter().find(|(k, _)| *k == copy).map(|&(_, o)| o);
+            assert_eq!(live.lookup_registry(copy).map(|(v, mf, _)| (v, mf)), Some((val, false)));
+            assert_eq!(linear_val, Some(val));
+            assert_eq!(live.lookup_orig(copy), Some(orig));
+            assert_eq!(linear_orig, Some(orig));
+            assert_eq!(live.lookup_registry(orig), None);
+        }
+        assert_eq!(live.lookup_registry(0xFFFF_FFFF_FFFF_FFFF), None);
+        assert_eq!(live.lookup_orig(0xFFFF_FFFF_FFFF_FFFF), None);
+    }
+
+    #[test]
+    fn crossfit_models_tolerates_missing_files_and_skips_duplicates() {
+        let root = std::env::temp_dir().join(format!("vw-crossfit-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let rows = "\
+            top_fx1_001_full\t-\ttop_mr1_001_full\t1001\t2001\tx\n\
+            top_fx1_001_full\t+lo\ttop_mr1_001_full\t1002\t2002\tx\n\
+            top_fx1_001_full\t+hi\ttop_mr1_001_full\t1003\t2003\tx\n\
+            skirt_mx1_002_full\t-\tskirt_fr1_002_full\t3001\t4001\tx\n\
+            skirt_mx1_002_full\t+lo\tskirt_fr1_002_full\t3002\t4002\tx\n\
+            skirt_mx1_002_full\t+hi\tskirt_fr1_002_full\t3003\t4003\tx\n\
+            taken_fx1_003_full\t-\ttaken_mr1_003_full\t5001\t6001\tx\n\
+            taken_fx1_003_full\t+lo\ttaken_mr1_003_full\t5002\t6002\tx\n\
+            taken_fx1_003_full\t+hi\ttaken_mr1_003_full\t5003\t6003\tx\n";
+        std::fs::write(root.join(LIST), rows).unwrap();
+        // Write all 3 files for top_fx1_001 and taken_fx1_003, omit +lo for skirt_mx1_002
+        for f in [
+            "top_fx1_001_full.zdd", "top_fx1_001_full+lo.zdd", "top_fx1_001_full+hi.zdd",
+            "skirt_mx1_002_full.zdd", "skirt_mx1_002_full+hi.zdd",
+            "taken_fx1_003_full.zdd", "taken_fx1_003_full+lo.zdd", "taken_fx1_003_full+hi.zdd",
+        ] {
+            std::fs::write(root.join(f), b"zdd").unwrap();
+        }
+        let (ms, warn) = crossfit_models(&root, &[0x5001]);
+        assert_eq!(ms.len(), 1, "intact model survives missing-file sibling and taken sibling");
+        assert_eq!(ms[0].copy, "top_fx1_001_full");
+        assert_eq!(ms[0].source, CopySource::Crossfit);
+        assert_eq!(ms[0].role, CopyRole::CrossToFemale);
+        assert!(warn.iter().any(|w| w.contains("skirt_mx1_002_full+lo.zdd") && w.contains("missing")), "{warn:?}");
+        assert!(warn.iter().any(|w| w.contains("taken_fx1_003_full") && w.contains("already registered")), "{warn:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

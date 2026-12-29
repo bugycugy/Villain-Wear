@@ -48,6 +48,7 @@ impl Takeover {
             self.book.clear();
             self.target = None;
             self.target_key = 0; // nothing of the old character's look is stashed
+            self.session_of = None;
             self.worn_by_us = None;
             self.preview_off = None;
             self.coll_applied = None;
@@ -57,6 +58,11 @@ impl Takeover {
         }
         if self.target != Some(who) {
             self.stash();
+            let id = self.session_identity(who);
+            if self.session_of.is_some_and(|prev| prev != id) {
+                self.drop_character_pick();
+            }
+            self.session_of = Some(id);
             log("takeover_target", &[("ped", format!("0x{:x}", s.ped)), ("ent", s.ent.to_string()), ("mtype", s.mtype.to_string()), ("worn", s.worn.as_ref().map_or("unreadable".into(), |w| w.len().to_string()))]);
             self.target = Some(who);
             self.phase = TPhase::Idle;
@@ -363,7 +369,7 @@ impl Takeover {
                     });
                     match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
                         Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
+                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log).or_else(|| crossfit_misfit(item, s.mtype, log)) {
                             Some(use_item) => item = use_item,
                             None => {
                                 // a pick that does not fit this body: said once, then nothing until the next pick

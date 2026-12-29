@@ -240,6 +240,7 @@ pub fn twin_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path
     };
     let cards: Vec<u32> = pairs.iter().map(|p| p.0).collect();
     fur_pairs(pairs, body, path);
+    crossfit_pairs(pairs, body, path);
     let changed = al::apply_live_twins(pairs, body, &parent_of);
     if !changed.is_empty() {
         let list: Vec<String> = changed.iter().map(|i| hex32(*i)).collect();
@@ -362,7 +363,7 @@ fn eye_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path: &st
         let list: Vec<String> = changed.iter().map(|i| hex32(*i)).collect();
         ev("add_items_eye_used", &[("path", path.into()), ("items", list.join(","))]);
     }
-    let code = match body {
+    let fallback_code = match body {
         Some(cac_core::Gender::Male) => 1,
         Some(cac_core::Gender::Female) => 2,
         _ => 0,
@@ -371,6 +372,12 @@ fn eye_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path: &st
         if let Ok(mut w) = EYE_WANTS.try_lock() {
             for x in wants {
                 if !w.contains(&x) {
+                    // Preserve intrinsic protagonist eye gender even while previewing the other lead in Models.
+                    let code = match x {
+                        0x9035_5d25 => 1,
+                        0x9b09_8d4e => 2,
+                        _ => fallback_code,
+                    };
                     if let Ok(mut b) = EYE_BODY.try_lock() {
                         b.retain(|e| e.0 != x);
                         b.push((x, code));
@@ -405,7 +412,7 @@ pub fn colourway_of(lead: cac_core::colourway::Lead, item: u32) -> Option<cac_co
 
 /// Our colourway children standing in the table: (id, parent, colourway).
 pub fn live_colourway_children() -> Vec<(u32, u32, cac_core::colourway::Colourway)> {
-    al::LIVE_COLOURWAYS.read().map(|l| l.iter().filter_map(|c| Some((c.id?, al::fur_card_of(c.parent), c.cw))).collect()).unwrap_or_default()
+    al::LIVE_COLOURWAYS.read().map(|l| l.iter().filter_map(|c| Some((c.id?, al::base_card_of(c.parent), c.cw))).collect()).unwrap_or_default()
 }
 
 /// The saved colourways beside the DLL (`cac_core::colourway::FILE`); missing or unreadable: an empty book.
@@ -572,13 +579,16 @@ pub fn tick() {
         warn_if_on_player(base, now);
     }
     let eye_active = EYE_ON.load(Relaxed);
+    let cw_active = CW_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
+    let skin_active = SKIN_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
+    let crossfit_active = CROSSFIT_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
     let f = al::Facts {
         loaded: crate::probe_logic::PLAYER_BODY.load(Relaxed) != 0,
         menu_open: crate::preview_copy::WANT.load(Relaxed),
         swap_busy: crate::model_swap::BUSY.load(Relaxed),
         done: DONE.load(Relaxed),
         faulted: FAULTED.load(Relaxed),
-        eye_active,
+        eye_active: eye_active || cw_active || skin_active || crossfit_active,
     };
     match al::step(m, f) {
         Step::Nothing => {}
@@ -595,9 +605,10 @@ pub fn tick() {
             run(base, m);
         }
     }
-    // the female fur items are built from load on, before anyone opens the studio
+    // the female fur items and lazy crossfit plan are built from load on, before anyone opens the studio
     if m == Mode::On && f.loaded && !f.swap_busy && !FAULTED.load(Relaxed) {
         fur_tick(base, f.menu_open);
+        crossfit_tick(base, f.menu_open);
         garment_tick(base);
         fur_watch(base);
         if DONE.load(Relaxed) && LAYOUT_OK.load(Relaxed) {
@@ -605,20 +616,75 @@ pub fn tick() {
             retry_twins(base);
         }
     }
-    let skin_active = SKIN_WANTS.try_lock().is_ok_and(|w| !w.is_empty());
-    if m == Mode::On && f.loaded && (f.menu_open || eye_active || skin_active) && !f.swap_busy && DONE.load(Relaxed) && !FAULTED.load(Relaxed) && LAYOUT_OK.load(Relaxed) {
+    if m == Mode::On && f.loaded && (f.menu_open || eye_active || cw_active || skin_active) && !f.swap_busy && DONE.load(Relaxed) && !FAULTED.load(Relaxed) && LAYOUT_OK.load(Relaxed) {
         patch_fox_feet(base);
         if eye_active {
             seed_player_eye_want(base);
         }
         eye_tick(base);
-        if f.menu_open {
+        if f.menu_open || cw_active {
             colourway_tick(base);
         }
         if f.menu_open || skin_active {
             skin_tick(base);
         }
     }
+}
+
+/// Clears session-local synthetic eye, colourway, and skin registries when a save-load rebuilds the item table.
+pub(crate) fn on_save_load() {
+    if let Ok(mut g) = al::LIVE_EYES.write() {
+        g.clear();
+    }
+    for slot in &EYE_SWAP {
+        slot.store(0, Release);
+    }
+    if let Ok(mut g) = EYE_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = EYE_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = EYE_BODY.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = al::LIVE_COLOURWAYS.write() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CW_LATER.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = al::LIVE_SKINS.write() {
+        g.clear();
+    }
+    if let Ok(mut g) = SKIN_TAKEN.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = SKIN_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = al::LIVE_CROSSFIT.write() {
+        g.clear();
+    }
+    if let Ok(mut g) = CROSSFIT_WANTS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CROSSFIT_REFUSED.lock() {
+        g.clear();
+    }
+    if let Ok(mut b) = CROSSFIT.lock() {
+        b.seen_count = 0;
+        b.seen_live_rev = 0;
+    }
+    CROSSFIT_PACK_IN.store(true, Relaxed);
+    CROSSFIT_RESCAN.store(true, Relaxed);
+    crate::pswap::wears::clear_eye_look_misses();
 }
 
 /// When Lead-scope eye colour is active before F5 has ever opened, enqueue the live player's worn eye item
@@ -689,6 +755,15 @@ fn patch_fox_feet(base: usize) {
     ev("add_items_fox_feet_patched", &[("base", hex32(FOX_FEET_BASE)), ("patched", patched.to_string())]);
 }
 
+/// Transient lookup/table errors that clear once packs finish streaming or the table settles:
+/// never cache permanent `id: None` refusals for these; release the ID so a later request retries.
+fn transient_child_err(why: &str) -> bool {
+    matches!(
+        why,
+        "parent_not_in_table" | "base_not_in_table" | "table_not_built" | "not_ready" | "not_on_the_script_turn"
+    )
+}
+
 /// Adds wanted skin-matched bare-layer children (one per tick) via the proven `add_child` path.
 fn skin_tick(base: usize) {
     let want = match SKIN_WANTS.lock() {
@@ -712,6 +787,12 @@ fn skin_tick(base: usize) {
     };
     let refuse = |id: Option<u32>, why: &str| {
         ev("add_items_skin_refused", &[("base", hex32(want.base)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
+        if transient_child_err(why) {
+            if let (Some(id), Ok(mut t)) = (id, SKIN_TAKEN.lock()) {
+                t.retain(|x| *x != id);
+            }
+            return;
+        }
         if let Ok(mut g) = al::LIVE_SKINS.write() {
             g.push(al::LiveSkin { key: want, id: None });
         }
@@ -764,13 +845,37 @@ fn skin_tick(base: usize) {
     }
 }
 
-/// Adds the wanted eye children (one per tick): the eye item's live record with our key and one element, the chain's
-/// default element with the private eye texture; the same Reserve + Add + readback as the twin fallback.
+/// Jason's stock eye item and Modmee 0.43.7 `own_eyes.inc` Way 2 alternate donor list (GPL-3.0-or-later):
+/// Jason's own eye model ignores recoloured diffuse maps, whereas these donor eye models render our
+/// `private_eye_tex` cleanly on both eyes near and far.
+const JASON_OWN_EYE: u32 = 0x9035_5d25;
+const JASON_EYE_DONORS: [u32; 4] = [0x1ce3_4b65, 0x7e8e_71e1, 0x9ab7_318c, JASON_OWN_EYE];
+
+/// Adds the wanted eye children (one per tick): installs `eye_save_guard` first so no save ever persists a
+/// synthetic eye ID, then clones the eye item (or Way 2 donor for Jason's stock eye) with `private_eye_tex`.
 fn eye_tick(base: usize) {
     let parent = match EYE_WANTS.lock() {
         Ok(mut w) if !w.is_empty() => w.remove(0),
         _ => return,
     };
+    let refuse = |id: Option<u32>, why: &str| {
+        ev("add_items_eye_refused", &[("parent", hex32(parent)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
+        if transient_child_err(why) {
+            if let (Some(id), Ok(mut t)) = (id, EYE_TAKEN.lock()) {
+                t.retain(|x| *x != id);
+            }
+            return;
+        }
+        if let Ok(mut g) = al::LIVE_EYES.write() {
+            g.push(al::LiveEye { parent, id: None });
+        }
+    };
+    if al::LIVE_EYES.read().is_ok_and(|live| live.iter().any(|l| l.parent == parent)) {
+        return;
+    }
+    if !crate::eye_save_guard::ensure_installed(base) {
+        return refuse(None, "eye_save_guard_unavailable");
+    }
     // borrow the live and taken lists for the lookup only: `refuse` and the push below take the write lock
     let id = {
         let live_g = al::LIVE_EYES.read().ok();
@@ -786,49 +891,78 @@ fn eye_tick(base: usize) {
         }
         id
     };
-    let refuse = |id: Option<u32>, why: &str| {
-        ev("add_items_eye_refused", &[("parent", hex32(parent)), ("id", id.map_or("-".into(), hex32)), ("why", why.into())]);
-        if let Ok(mut g) = al::LIVE_EYES.write() {
-            g.push(al::LiveEye { parent, id: None });
-        }
-    };
     let Some(id) = id else { return refuse(None, "eye_ids_used_up") };
-    // the item's record, then its chain's elements up to the first default element
-    let mut raw = match read_record(base, parent) {
-        Ok(Some((_, raw, _))) => raw,
-        Ok(None) => return refuse(Some(id), "parent_not_in_table"),
-        Err(why) => return refuse(Some(id), why),
-    };
-    // Leaf eye records (`9b098d4e` Lucia, `90355d25` Jason) have tint=0 and inherit white (`0xffffff00`) from their
-    // parent only while count==0; once our child carries its own element, tint=0 multiplies the eyeball pure black!
-    al::ensure_white_tint(&mut raw);
-    let mut chain = Vec::new();
-    let mut key = parent;
-    for _ in 0..8 {
-        match read_record(base, key) {
-            Ok(Some((_, r, els))) => {
-                let found = els.iter().any(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == al::DEFAULT_VAR);
-                chain.push(els);
-                key = Rec::parse(&r).map_or(0, |r| r.parent);
-                if found || key == 0 {
+    let private_eye_tex = crate::platform::tex::private_eye_texture();
+    let single = [parent];
+    // Jason's own eye mesh (`0x9035_5d25`) ignores diffuse texture swaps on both PengVIn and Windows
+    // (Modmee 0.43.7 `own_eyes.inc`), so always prefer Way 2 donor eye meshes (`0x1ce3_4b65`, `0x7e8e_71e1`, `0x9ab7_318c`).
+    let donors: &[u32] = if parent == JASON_OWN_EYE { &JASON_EYE_DONORS } else { &single };
+    let mut chosen: Option<(u32, [u8; REC], SrcElem)> = None;
+    let mut last_why: &'static str = "parent_not_in_table";
+    let mut any_transient = false;
+    for &donor in donors {
+        let mut raw = match read_record(base, donor) {
+            Ok(Some((_, raw, _))) => raw,
+            Ok(None) => {
+                any_transient = true;
+                last_why = "parent_not_in_table";
+                continue;
+            }
+            Err(why) => {
+                any_transient |= transient_child_err(why);
+                last_why = why;
+                continue;
+            }
+        };
+        // Leaf eye records (`9b098d4e` Lucia, `90355d25` Jason, Way 2 donors) may have tint=0 and inherit white
+        // (`0xffffff00`) from their parent only while count==0; once our child carries its own element, tint=0
+        // multiplies the eyeball pure black.
+        al::ensure_white_tint(&mut raw);
+        let mut chain = Vec::new();
+        let mut key = donor;
+        let mut chain_err: Option<&'static str> = None;
+        for _ in 0..8 {
+            match read_record(base, key) {
+                Ok(Some((_, r, els))) => {
+                    let found = els.iter().any(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == al::DEFAULT_VAR);
+                    chain.push(els);
+                    key = Rec::parse(&r).map_or(0, |r| r.parent);
+                    if found || key == 0 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(why) => {
+                    chain_err = Some(why);
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(why) => return refuse(Some(id), why),
+        }
+        if let Some(why) = chain_err {
+            any_transient |= transient_child_err(why);
+            last_why = why;
+            continue;
+        }
+        match al::eye_element(&chain, private_eye_tex) {
+            Ok(e) => {
+                chosen = Some((donor, raw, SrcElem(e)));
+                break;
+            }
+            Err(why) => {
+                last_why = why;
+            }
         }
     }
-    let private_eye_tex = crate::platform::tex::private_eye_texture();
-    let elem = match al::eye_element(&chain, private_eye_tex) {
-        Ok(e) => SrcElem(e),
-        Err(why) => return refuse(Some(id), why),
+    let Some((donor, raw, elem)) = chosen else {
+        let why = if any_transient && !transient_child_err(last_why) { "parent_not_in_table" } else { last_why };
+        return refuse(Some(id), why);
     };
     let drawable = Elem::parse(&elem.0).unwrap().drawable;
     let c = match calls(base) {
         Ok(c) => c,
         Err(why) => return refuse(Some(id), &why),
     };
-    let t = TwinSpec { item: parent, donor: parent, donor_var: al::DEFAULT_VAR, rig: al::Rig::Fr1 };
+    let t = TwinSpec { item: donor, donor, donor_var: al::DEFAULT_VAR, rig: al::Rig::Fr1 };
     match add_child(base, &c, u32::from(al::ITEM_TYPE), &t, id, &raw, &elem, drawable) {
         Out::Done(_) => {
             if let Ok(mut g) = al::LIVE_EYES.write() {
@@ -839,7 +973,7 @@ fn eye_tick(base: usize) {
                 slot.store(al::eye_swap_pack(parent, code, id), Relaxed);
                 crate::pswap::wears::clear_eye_look_misses();
             }
-            ev("add_items_eye_added", &[("parent", hex32(parent)), ("id", hex32(id)), ("drawable", hex64(drawable)), ("body", code.to_string())]);
+            ev("add_items_eye_added", &[("parent", hex32(parent)), ("donor", hex32(donor)), ("id", hex32(id)), ("drawable", hex64(drawable)), ("body", code.to_string())]);
             crate::probe_logic::bump_takeover_pick();
         }
         Out::Refused(why) => refuse(Some(id), &why),
@@ -1243,22 +1377,616 @@ fn fur_watch(base: usize) {
 /// A rebuild found nothing new: its timing line is not logged.
 static FUR_QUIET: AtomicBool = AtomicBool::new(false);
 
+// ------------------------------------------------------------------------------------------------ lazy bidirectional crossfit
+
+static CROSSFIT_REV: AtomicU64 = AtomicU64::new(0);
+static CROSSFIT_NEXT_ID: AtomicU32 = AtomicU32::new(al::CROSSFIT_FIRST);
+static CROSSFIT_WANTS: Mutex<Vec<(u32, al::CrossfitRig)>> = Mutex::new(Vec::new());
+static CROSSFIT_REFUSED: Mutex<Vec<(u32, al::CrossfitRig)>> = Mutex::new(Vec::new());
+static CROSSFIT_PACK_IN: AtomicBool = AtomicBool::new(false);
+static CROSSFIT_RESCAN: AtomicBool = AtomicBool::new(false);
+static CROSSFIT_QUIET: AtomicBool = AtomicBool::new(false);
+/// Maximum queued crossfit items materialized per tick (one full outfit fits in a single tick).
+const CROSSFIT_WANTS_PER_TICK: usize = 16;
+
+struct CrossfitScanCache {
+    count: usize,
+    male_recs: Vec<(u32, u32, bool, bool, bool)>,
+    female_recs: Vec<(u32, u32, bool, bool, bool)>,
+    male_pairs: Vec<(u64, u64)>,
+    female_pairs: Vec<(u64, u64)>,
+    first_key: u32,
+    last_key: u32,
+}
+
+impl CrossfitScanCache {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            male_recs: Vec::new(),
+            female_recs: Vec::new(),
+            male_pairs: Vec::new(),
+            female_pairs: Vec::new(),
+            first_key: 0,
+            last_key: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+        self.male_recs.clear();
+        self.female_recs.clear();
+        self.male_pairs.clear();
+        self.female_pairs.clear();
+        self.first_key = 0;
+        self.last_key = 0;
+    }
+}
+
+enum CrossfitJob {
+    Idle,
+    Scan { male_pairs: Vec<(u64, u64)>, female_pairs: Vec<(u64, u64)>, prog: FurScanProg },
+    Done,
+}
+
+struct CrossfitBuild {
+    job: CrossfitJob,
+    started: u64,
+    busy_ms: u64,
+    longest_ms: u64,
+    ticks: u32,
+    seen_count: u32,
+    seen_live_rev: u64,
+    cache: CrossfitScanCache,
+}
+
+static CROSSFIT: Mutex<CrossfitBuild> = Mutex::new(CrossfitBuild {
+    job: CrossfitJob::Idle,
+    started: 0,
+    busy_ms: 0,
+    longest_ms: 0,
+    ticks: 0,
+    seen_count: 0,
+    seen_live_rev: 0,
+    cache: CrossfitScanCache::new(),
+});
+
+/// Revision counter bumped whenever `PLANNED_CROSSFIT` changes (lets the 120 Hz overlay skip unchanged refreshes).
+pub fn crossfit_rev() -> u64 {
+    CROSSFIT_REV.load(Acquire)
+}
+
+/// True while at least one crossfit item is queued in `CROSSFIT_WANTS` awaiting lazy materialization on the script thread.
+pub fn crossfit_wants_pending() -> bool {
+    CROSSFIT_WANTS.try_lock().map_or(true, |w| !w.is_empty())
+}
+
+/// True when `item` has a live or lazily-planned crossfit twin for the given target body (`female = true` => Female).
+pub fn has_crossfit_for(item: u32, female: bool) -> bool {
+    let rig = al::CrossfitRig::from_female(female);
+    if al::LIVE_CROSSFIT
+        .try_read()
+        .ok()
+        .is_some_and(|l| l.iter().any(|c| (c.item == item || c.id == item) && c.rig == rig))
+    {
+        return true;
+    }
+    al::PLANNED_CROSSFIT.try_read().ok().is_some_and(|p| al::planned_has(&p, item, rig))
+}
+
+/// `(male_items, female_items)` covered by the lazy crossfit plan or live crossfit twins, for `app.set_cross_fit`.
+pub fn crossfit_card_ids() -> (Vec<u32>, Vec<u32>) {
+    let (mut male, mut female) = (Vec::new(), Vec::new());
+    if let Ok(p) = al::PLANNED_CROSSFIT.try_read() {
+        for e in p.iter() {
+            match e.rig {
+                al::CrossfitRig::Male => male.push(e.item),
+                al::CrossfitRig::Female => female.push(e.item),
+            }
+        }
+    }
+    let male_sorted_len = male.len();
+    let female_sorted_len = female.len();
+    if let Ok(l) = al::LIVE_CROSSFIT.try_read() {
+        for c in l.iter() {
+            let (dst, sorted_len) = match c.rig {
+                al::CrossfitRig::Male => (&mut male, male_sorted_len),
+                al::CrossfitRig::Female => (&mut female, female_sorted_len),
+            };
+            if dst[..sorted_len].binary_search(&c.item).is_err() && !dst[sorted_len..].contains(&c.item) {
+                dst.push(c.item);
+            }
+        }
+    }
+    (male, female)
+}
+
+/// Dress-path hook: swaps already-materialized crossfit twins immediately, and queues planned-but-unmaterialized items
+/// into `CROSSFIT_WANTS` for lazy creation on the next script turn.
+fn crossfit_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path: &str) {
+    let Ok(live) = al::LIVE_CROSSFIT.try_read() else { return };
+    let Ok(planned) = al::PLANNED_CROSSFIT.try_read() else { return };
+    if live.is_empty() && planned.is_empty() {
+        return;
+    }
+    let refused = CROSSFIT_REFUSED.try_lock().map(|r| r.clone()).unwrap_or_default();
+    let (changed, wants) = al::apply_crossfit(pairs, body, &live, &planned, &refused);
+    drop(planned);
+    drop(live);
+    if !changed.is_empty() {
+        let list: Vec<String> = changed.iter().map(|i| hex32(*i)).collect();
+        ev("add_items_crossfit_used", &[("path", path.into()), ("body", format!("{body:?}")), ("items", list.join(","))]);
+    }
+    if !wants.is_empty() {
+        let mut queued = false;
+        if let Ok(mut w) = CROSSFIT_WANTS.try_lock() {
+            for x in wants {
+                if !w.contains(&x) {
+                    ev("add_items_crossfit_wanted", &[("path", path.into()), ("item", hex32(x.0)), ("rig", x.1.as_str().into())]);
+                    w.push(x);
+                    queued = true;
+                }
+            }
+        }
+        if queued {
+            NEXT_MS.store(0, Relaxed);
+        }
+    }
+}
+
+fn begin_crossfit_scan(
+    cache: &mut CrossfitScanCache,
+    seen_count: u32,
+    cur_count: u32,
+    mut male_pairs: Vec<(u64, u64)>,
+    mut female_pairs: Vec<(u64, u64)>,
+) -> CrossfitJob {
+    male_pairs.sort_unstable_by_key(|&(o, _)| o);
+    female_pairs.sort_unstable_by_key(|&(o, _)| o);
+    let rescan = CROSSFIT_RESCAN.swap(false, Relaxed);
+    let cur = cur_count as usize;
+    let can_resume = !rescan
+        && cache.count > 0
+        && cur > cache.count
+        && cur_count > seen_count
+        && (!cache.male_recs.is_empty() || !cache.female_recs.is_empty())
+        && cache.male_pairs == male_pairs
+        && cache.female_pairs == female_pairs;
+    if can_resume {
+        let prev = cache.count;
+        let expect = (cache.first_key, cache.last_key);
+        cache.count = 0;
+        CrossfitJob::Scan {
+            male_pairs,
+            female_pairs,
+            prog: FurScanProg { next: prev, total: 0, check_layout: true, expect_keys: Some(expect), first_key: expect.0, last_key: expect.1 },
+        }
+    } else {
+        cache.clear();
+        CrossfitJob::Scan {
+            male_pairs,
+            female_pairs,
+            prog: FurScanProg { next: 0, total: 0, check_layout: true, expect_keys: None, first_key: 0, last_key: 0 },
+        }
+    }
+}
+
+/// Scans up to `n` type-0 records in one pass, filling both `male_recs` and `female_recs` via O(log N) lookup on
+/// sorted original drawable murmurs. Read-only (zero item-table writes).
+fn scan_crossfit_records(
+    base: usize,
+    male_pairs: &[(u64, u64)],
+    female_pairs: &[(u64, u64)],
+    p: &mut FurScanProg,
+    n: usize,
+    male_out: &mut Vec<(u32, u32, bool, bool, bool)>,
+    female_out: &mut Vec<(u32, u32, bool, bool, bool)>,
+) -> Result<bool, &'static str> {
+    let (_, hdr) = read_table(base)?;
+    if hdr.built != 1 || hdr.count == 0 || hdr.count > hdr.cap {
+        return Err("table_not_built");
+    }
+    let recs_at = plausible(hdr.records).ok_or("records_implausible")?;
+    let total = hdr.count as usize;
+    p.total = total;
+    if p.check_layout || p.next == 0 || p.next >= total {
+        let key0 = check_table_layout(base, recs_at)?;
+        p.check_layout = false;
+        if let Some((ek_first, ek_last)) = p.expect_keys.take() {
+            let prefix_ok = p.next > 0
+                && p.next < total
+                && (!male_out.is_empty() || !female_out.is_empty())
+                && key0 == ek_first
+                && record_key_at(recs_at, p.next - 1) == Some(ek_last);
+            if !prefix_ok {
+                male_out.clear();
+                female_out.clear();
+                p.next = 0;
+                p.first_key = key0;
+                p.last_key = 0;
+            }
+        } else if p.next >= total {
+            male_out.clear();
+            female_out.clear();
+            p.next = 0;
+            p.first_key = key0;
+            p.last_key = 0;
+        } else if p.next == 0 {
+            p.first_key = key0;
+            p.last_key = 0;
+        }
+    }
+    let from = p.next;
+    let to = from.saturating_add(n).min(total);
+    let mut all = vec![0u8; (to - from) * REC];
+    if !mem::bytes(recs_at + from * REC, &mut all) {
+        return Err("records_unreadable");
+    }
+    let want_m = !male_pairs.is_empty();
+    let want_f = !female_pairs.is_empty();
+    let mut els = Vec::new();
+    for raw in all.chunks_exact(REC) {
+        let Some(r) = Rec::parse(raw) else { continue };
+        if r.key == 0 {
+            continue;
+        }
+        let owns = r.count > 0 && r.elems != 0;
+        let mut names_m = false;
+        let mut names_f = false;
+        let mut bare = false;
+        if owns && r.count <= al::MAX_ELEMS && r.count <= r.cap {
+            if let Some(ep) = plausible(r.elems) {
+                els.resize(r.count as usize * ELEM, 0);
+                if mem::bytes(ep, &mut els) {
+                    let mut all_zero = true;
+                    for e in els.chunks_exact(ELEM).filter_map(Elem::parse) {
+                        if e.drawable != 0 {
+                            all_zero = false;
+                            if want_m && !names_m && male_pairs.binary_search_by_key(&e.drawable, |&(o, _)| o).is_ok() {
+                                names_m = true;
+                            }
+                            if want_f && !names_f && female_pairs.binary_search_by_key(&e.drawable, |&(o, _)| o).is_ok() {
+                                names_f = true;
+                            }
+                        }
+                    }
+                    bare = all_zero;
+                }
+            }
+        }
+        if want_m {
+            male_out.push((r.key, r.parent, owns, names_m, bare));
+        }
+        if want_f {
+            female_out.push((r.key, r.parent, owns, names_f, bare));
+        }
+    }
+    p.last_key = all.chunks_exact(REC).last().and_then(Rec::parse).map_or(0, |r| r.key);
+    p.next = to;
+    Ok(to < total)
+}
+
+fn crossfit_plan_step(base: usize, mut job: CrossfitJob, cache: &mut CrossfitScanCache, hurry: bool) -> CrossfitJob {
+    loop {
+        job = match job {
+            CrossfitJob::Scan { male_pairs, female_pairs, mut prog } => match scan_crossfit_records(
+                base,
+                &male_pairs,
+                &female_pairs,
+                &mut prog,
+                if hurry { usize::MAX } else { FUR_SCAN_PER_TICK },
+                &mut cache.male_recs,
+                &mut cache.female_recs,
+            ) {
+                Err(why) => {
+                    cache.clear();
+                    crate::log(&format!("crossfit: item table not read ({why}); no crossfit plan"));
+                    return CrossfitJob::Done;
+                }
+                Ok(true) => CrossfitJob::Scan { male_pairs, female_pairs, prog },
+                Ok(false) => {
+                    cache.count = prog.total;
+                    cache.male_pairs = male_pairs;
+                    cache.female_pairs = female_pairs;
+                    cache.first_key = prog.first_key;
+                    cache.last_key = prog.last_key;
+                    let planned = al::build_crossfit_plan(&cache.male_recs, &cache.female_recs);
+                    if al::merge_planned_crossfit(planned) {
+                        let (n_male, n_female) = al::PLANNED_CROSSFIT
+                            .read()
+                            .map(|g| {
+                                (
+                                    g.iter().filter(|p| p.rig == al::CrossfitRig::Male).count(),
+                                    g.iter().filter(|p| p.rig == al::CrossfitRig::Female).count(),
+                                )
+                            })
+                            .unwrap_or((0, 0));
+                        CROSSFIT_REV.fetch_add(1, Release);
+                        crate::log(&format!("crossfit: planned {n_male} male + {n_female} female item(s) (lazy, 0 table writes)"));
+                    } else {
+                        CROSSFIT_QUIET.store(true, Relaxed);
+                    }
+                    return CrossfitJob::Done;
+                }
+            },
+            other => return other,
+        };
+        if !hurry {
+            return job;
+        }
+    }
+}
+
+/// Script thread: incrementally scans type-0 records into `PLANNED_CROSSFIT` (zero item-table writes at startup)
+/// and lazily materializes queued `CROSSFIT_WANTS` (root-first ancestor chain) on demand.
+fn crossfit_tick(base: usize, hurry: bool) {
+    if !crate::fur_copies::has_crossfit_models() || !crate::fur_copies::crossfit_settled() {
+        return;
+    }
+    if let Ok(mut b) = CROSSFIT.try_lock() {
+        let t0 = now_ms();
+        let live_rev = crate::fur_copies::live_rev();
+        let mut run_step = true;
+        if matches!(b.job, CrossfitJob::Done) {
+            let count = read_table(base).map_or(b.seen_count, |(_, h)| h.count);
+            let pack_in = CROSSFIT_PACK_IN.swap(false, Relaxed);
+            // Ignore transient table shrinks as ambient NPC streaming packs unload; only rescan when
+            // new crossfit models registered (`live_rev`), a requested pack arrived (`pack_in`), or
+            // the table grew past our high-water mark (at most once every 5 s).
+            let grew = count > b.seen_count && t0.saturating_sub(b.started) >= 5_000;
+            if !pack_in && live_rev == b.seen_live_rev && !grew {
+                run_step = false;
+            } else {
+                let male_pairs = crate::fur_copies::crossfit_male_pairs();
+                let female_pairs = crate::fur_copies::crossfit_female_pairs();
+                if male_pairs.is_empty() && female_pairs.is_empty() {
+                    b.seen_count = count;
+                    b.seen_live_rev = live_rev;
+                    run_step = false;
+                } else {
+                    b.started = t0;
+                    b.busy_ms = 0;
+                    b.longest_ms = 0;
+                    b.ticks = 0;
+                    let seen = b.seen_count;
+                    b.job = begin_crossfit_scan(&mut b.cache, seen, count, male_pairs, female_pairs);
+                }
+            }
+        } else if matches!(b.job, CrossfitJob::Idle) {
+            let male_pairs = crate::fur_copies::crossfit_male_pairs();
+            let female_pairs = crate::fur_copies::crossfit_female_pairs();
+            if male_pairs.is_empty() && female_pairs.is_empty() {
+                b.seen_live_rev = live_rev;
+                b.job = CrossfitJob::Done;
+                run_step = false;
+            } else {
+                CROSSFIT_RESCAN.store(false, Relaxed);
+                b.cache.clear();
+                b.started = t0;
+                b.busy_ms = 0;
+                b.longest_ms = 0;
+                b.ticks = 0;
+                let mut mp = male_pairs;
+                let mut fp = female_pairs;
+                mp.sort_unstable_by_key(|&(o, _)| o);
+                fp.sort_unstable_by_key(|&(o, _)| o);
+                b.job = CrossfitJob::Scan {
+                    male_pairs: mp,
+                    female_pairs: fp,
+                    prog: FurScanProg { next: 0, total: 0, check_layout: true, expect_keys: None, first_key: 0, last_key: 0 },
+                };
+            }
+        }
+        if run_step {
+            let job = std::mem::replace(&mut b.job, CrossfitJob::Done);
+            b.job = crossfit_plan_step(base, job, &mut b.cache, hurry);
+            let spent = now_ms().saturating_sub(t0);
+            b.busy_ms += spent;
+            b.longest_ms = b.longest_ms.max(spent);
+            b.ticks += 1;
+            if let CrossfitJob::Done = b.job {
+                let cur = read_table(base).map_or(0, |(_, h)| h.count);
+                b.seen_count = b.seen_count.max(cur);
+                b.seen_live_rev = live_rev;
+                if !CROSSFIT_QUIET.swap(false, Relaxed) {
+                    crate::log(&format!(
+                        "crossfit: plan scan done in {} ms ({} ticks, {} ms of work, longest tick {} ms{})",
+                        now_ms().saturating_sub(b.started),
+                        b.ticks,
+                        b.busy_ms,
+                        b.longest_ms,
+                        if hurry { ", finished when the studio opened" } else { "" }
+                    ));
+                }
+            }
+        }
+    }
+    crossfit_wants_tick(base);
+}
+
+/// One crossfit twin: `item`'s live record under `id`, owning swapped elements (`parent_twin == None`), keeping bare
+/// elements (`keep_own`), or inheriting (`parent_twin == Some(id)`, zero own elements).
+fn add_crossfit(
+    base: usize,
+    c: &Calls,
+    item: u32,
+    id: u32,
+    parent_twin: Option<u32>,
+    keep_own: bool,
+    pairs: &[(u64, u64)],
+) -> FurOut {
+    let (raw, own) = match read_record(base, item) {
+        Ok(Some((_, raw, own))) => (raw, own),
+        Ok(None) => return FurOut::Refused("item_not_in_table".into()),
+        Err(why) => return FurOut::Refused(why.into()),
+    };
+    let elems: Vec<[u8; ELEM]> = match parent_twin {
+        Some(_) if keep_own => own,
+        Some(_) => Vec::new(),
+        None => match al::fur_elements(&own, pairs) {
+            Some(e) => e,
+            None => return FurOut::Refused("no_element_names_a_crossfit_model".into()),
+        },
+    };
+    let parent = parent_twin.unwrap_or(item);
+    add_shared_item(base, c, item, id, parent, &raw, elems, al::build_crossfit_record)
+}
+
+/// Drains up to `CROSSFIT_WANTS_PER_TICK` queued `(item, rig)` wants and materializes each item plus its root-first
+/// ancestor chain (`Owns` -> `Inherits`/`OwnsBare`) via `add_shared_item`.
+fn crossfit_wants_tick(base: usize) {
+    let batch: Vec<(u32, al::CrossfitRig)> = match CROSSFIT_WANTS.lock() {
+        Ok(mut w) if !w.is_empty() => {
+            let n = w.len().min(CROSSFIT_WANTS_PER_TICK);
+            w.drain(..n).collect()
+        }
+        _ => return,
+    };
+    let c = match calls(base) {
+        Ok(c) => c,
+        Err(why) => {
+            if transient_child_err(&why) {
+                if let Ok(mut w) = CROSSFIT_WANTS.lock() {
+                    for x in batch {
+                        if !w.contains(&x) {
+                            w.push(x);
+                        }
+                    }
+                }
+            } else {
+                for (item, rig) in batch {
+                    ev("add_items_crossfit_refused", &[("item", hex32(item)), ("rig", rig.as_str().into()), ("why", why.clone())]);
+                }
+            }
+            return;
+        }
+    };
+    let planned = al::PLANNED_CROSSFIT.read().map(|p| p.clone()).unwrap_or_default();
+    let mut live = al::LIVE_CROSSFIT.read().map(|l| l.clone()).unwrap_or_default();
+    let mut male_pairs: Option<Vec<(u64, u64)>> = None;
+    let mut female_pairs: Option<Vec<(u64, u64)>> = None;
+    let mut added_any = false;
+    let mut faulted = false;
+
+    for (want_item, want_rig) in batch {
+        if faulted {
+            break;
+        }
+        if live.iter().any(|l| l.item == want_item && l.rig == want_rig) {
+            continue;
+        }
+        if CROSSFIT_REFUSED.lock().is_ok_and(|r| r.contains(&(want_item, want_rig))) {
+            continue;
+        }
+        let chain = match al::crossfit_chain(want_item, want_rig, &planned, &live) {
+            Ok(ch) => ch,
+            Err(why) => {
+                ev("add_items_crossfit_refused", &[("item", hex32(want_item)), ("rig", want_rig.as_str().into()), ("why", why.into())]);
+                continue;
+            }
+        };
+        if chain.is_empty() {
+            continue;
+        }
+        let pairs: &[(u64, u64)] = match want_rig {
+            al::CrossfitRig::Male => male_pairs.get_or_insert_with(crate::fur_copies::crossfit_male_pairs),
+            al::CrossfitRig::Female => female_pairs.get_or_insert_with(crate::fur_copies::crossfit_female_pairs),
+        };
+        for step in chain {
+            if live.iter().any(|l| l.item == step.item && l.rig == want_rig) {
+                continue;
+            }
+            let parent_twin = match step.kind {
+                al::FurKind::Owns => None,
+                al::FurKind::Inherits(p) | al::FurKind::OwnsBare(p) => match live.iter().find(|l| l.item == p && l.rig == want_rig) {
+                    Some(l) => Some(l.id),
+                    None => break,
+                },
+            };
+            // Check presence before reserving an ID so transient pack-not-loaded items burn no ID.
+            match read_record(base, step.item) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    ev("add_items_crossfit_refused", &[("item", hex32(step.item)), ("rig", want_rig.as_str().into()), ("why", "item_not_in_table".into())]);
+                    break;
+                }
+                Err(why) => {
+                    ev("add_items_crossfit_refused", &[("item", hex32(step.item)), ("rig", want_rig.as_str().into()), ("why", why.into())]);
+                    break;
+                }
+            }
+            let id = CROSSFIT_NEXT_ID.load(Relaxed);
+            if id > al::CROSSFIT_LAST {
+                ev("add_items_crossfit_refused", &[("item", hex32(step.item)), ("rig", want_rig.as_str().into()), ("why", "crossfit_ids_used_up".into())]);
+                if let Ok(mut r) = CROSSFIT_REFUSED.lock() {
+                    if !r.contains(&(step.item, want_rig)) {
+                        r.push((step.item, want_rig));
+                    }
+                }
+                break;
+            }
+            CROSSFIT_NEXT_ID.store(id + 1, Relaxed);
+            match add_crossfit(base, &c, step.item, id, parent_twin, matches!(step.kind, al::FurKind::OwnsBare(_)), pairs) {
+                FurOut::Done => {
+                    live.push(al::LiveCrossfit { item: step.item, rig: want_rig, id });
+                    added_any = true;
+                    ev(
+                        "add_items_crossfit_added",
+                        &[
+                            ("item", hex32(step.item)),
+                            ("rig", want_rig.as_str().into()),
+                            ("id", hex32(id)),
+                            ("parent", hex32(parent_twin.unwrap_or(step.item))),
+                        ],
+                    );
+                }
+                FurOut::Refused(why) => {
+                    ev("add_items_crossfit_refused", &[("item", hex32(step.item)), ("rig", want_rig.as_str().into()), ("id", hex32(id)), ("why", why.clone())]);
+                    if !transient_child_err(&why) && why != "item_not_in_table" {
+                        if let Ok(mut r) = CROSSFIT_REFUSED.lock() {
+                            if !r.contains(&(step.item, want_rig)) {
+                                r.push((step.item, want_rig));
+                            }
+                        }
+                    }
+                    break;
+                }
+                FurOut::Fault => {
+                    faulted = true;
+                    break;
+                }
+            }
+        }
+    }
+    if added_any {
+        if let Ok(mut g) = al::LIVE_CROSSFIT.write() {
+            *g = live;
+        }
+        crate::probe_logic::bump_takeover_pick();
+    }
+}
+
 /// Script thread (`pack_hold`), when a pack of the title's is in: builds the female items for its fur items at once,
-/// before the next dress reads them.
+/// and updates the lazy crossfit plan before the next dress reads them.
 pub fn fur_after_pack(base: usize) {
     // a held pack's items are in the table before their pack is (their elements come with it), so the record count
     // does not move: the build looks again (run 12-19: the fox shoes 8c896b7a came in 33 s after the build, no female item)
     FUR_PACK_IN.store(true, Relaxed);
-    // items refused for a pack that was not in (twins, female fur items) are asked again; garment kits wait on this too
+    CROSSFIT_PACK_IN.store(true, Relaxed);
+    // items refused for a pack that was not in (twins, female fur items, crossfit) are asked again; garment kits wait on this too
     TWIN_RETRY.store(true, Relaxed);
     GARMENT_PACK_IN.store(true, Relaxed);
     if let Ok(mut m) = FUR_MISSING.lock() {
         m.clear();
     }
+    if let Ok(mut r) = CROSSFIT_REFUSED.lock() {
+        r.clear();
+    }
     // models whose original was not in the registry at start are looked at again now
     crate::fur_copies::pack_in(base);
     if mode() == Mode::On && !FAULTED.load(Relaxed) {
         fur_tick(base, true);
+        crossfit_tick(base, true);
     }
 }
 
@@ -2094,7 +2822,87 @@ fn table_watch(base: usize) {
         FUR_PACK_IN.store(true, Relaxed);
         FUR_RESCAN.store(true, Relaxed);
     }
-    if lost_twins.is_empty() && lost_garments == 0 && lost_fur == 0 {
+    let mut lost_crossfit = 0;
+    if let Ok(mut live) = al::LIVE_CROSSFIT.write() {
+        let before = live.len();
+        live.retain(|c| match read_record(base, c.id) {
+            Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == c.id)),
+            Err(_) => true,
+        });
+        lost_crossfit = before - live.len();
+    }
+    if lost_crossfit > 0 {
+        CROSSFIT_PACK_IN.store(true, Relaxed);
+        CROSSFIT_RESCAN.store(true, Relaxed);
+        if let Ok(mut r) = CROSSFIT_REFUSED.lock() {
+            r.clear();
+        }
+    }
+    let mut evicted_eyes = Vec::new();
+    if let Ok(mut live) = al::LIVE_EYES.write() {
+        live.retain(|e| {
+            let Some(id) = e.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_eyes.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_eyes.is_empty() {
+        for slot in &EYE_SWAP {
+            let v = slot.load(Acquire);
+            if v != 0 && evicted_eyes.contains(&(al::EYE_FIRST + (v & 0xff) as u32)) {
+                slot.store(0, Release);
+            }
+        }
+        if let Ok(mut t) = EYE_TAKEN.lock() {
+            t.retain(|id| !evicted_eyes.contains(id));
+        }
+        crate::pswap::wears::clear_eye_look_misses();
+    }
+    let mut evicted_cw = Vec::new();
+    if let Ok(mut live) = al::LIVE_COLOURWAYS.write() {
+        live.retain(|c| {
+            let Some(id) = c.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id && r.parent == c.parent)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_cw.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_cw.is_empty() {
+        if let Ok(mut t) = CW_TAKEN.lock() {
+            t.retain(|id| !evicted_cw.contains(id));
+        }
+    }
+    let mut evicted_skins = Vec::new();
+    if let Ok(mut live) = al::LIVE_SKINS.write() {
+        live.retain(|s| {
+            let Some(id) = s.id else { return true };
+            let keep = match read_record(base, id) {
+                Ok(found) => found.is_some_and(|(_, raw, _)| Rec::parse(&raw).is_some_and(|r| r.key == id && r.parent == s.key.base)),
+                Err(_) => true,
+            };
+            if !keep {
+                evicted_skins.push(id);
+            }
+            keep
+        });
+    }
+    if !evicted_skins.is_empty() {
+        if let Ok(mut t) = SKIN_TAKEN.lock() {
+            t.retain(|id| !evicted_skins.contains(id));
+        }
+    }
+    if lost_twins.is_empty() && lost_garments == 0 && lost_fur == 0 && lost_crossfit == 0 && evicted_eyes.is_empty() && evicted_cw.is_empty() && evicted_skins.is_empty() {
         return;
     }
     if let Ok(mut l) = al::LIVE_TWINS.write() {
@@ -2118,7 +2926,19 @@ fn table_watch(base: usize) {
     if LAYOUT_OK.load(Relaxed) {
         patch_direct_diffuse_masks(base);
     }
-    ev("add_items_table_moved", &[("hdr", h.decoded()), ("twins_lost", lost_twins.len().to_string()), ("garments_lost", lost_garments.to_string()), ("fur_lost", lost_fur.to_string())]);
+    ev(
+        "add_items_table_moved",
+        &[
+            ("hdr", h.decoded()),
+            ("twins_lost", lost_twins.len().to_string()),
+            ("garments_lost", lost_garments.to_string()),
+            ("fur_lost", lost_fur.to_string()),
+            ("crossfit_lost", lost_crossfit.to_string()),
+            ("eyes_lost", evicted_eyes.len().to_string()),
+            ("cw_lost", evicted_cw.len().to_string()),
+            ("skins_lost", evicted_skins.len().to_string()),
+        ],
+    );
 }
 
 /// Script thread: asks the twins that were refused for "not yet", or lost from the table, again.

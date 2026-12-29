@@ -1,14 +1,14 @@
 //! Story-body repair, the pure part: when the title equips a hollow story body (no eyes, head, torso or legs, only the
-//! character's own remnants), which absent anatomy pieces to add on that exact actor. Nothing else changes: every worn
-//! garment, variant and order is kept, and no stored wardrobe, selection or visibility flag is read or written here.
+//! character's own remnants), a mixed `both_leads` damaged record (pieces of both leads with no anatomy), or a headless
+//! story body (torso + legs present, head absent), which pieces to add or rebuild on that exact actor.
 //!
-//! Port of Modmee 0.41.1 `story_body.inc` (`hollow`, `fill` without a selected look, `inspect`, `own`, the 1.0.2.1 stock
-//! tables) and `bed_body.inc` (restore only the absent anatomy), GPL-3.0-or-later. The caller reads the actor's worn
-//! pairs, calls `missing_anatomy`, and dresses `worn + missing` through whatever path it already owns.
+//! Port of Modmee 0.43.7 `story_body.inc` (`hollow`, `both_leads`, `own_from_both`, `own_anatomy`, `inspect`, `own`,
+//! the 1.0.2.1 stock tables), `repair_keeps.inc` (`with_his_own`: keeps Jason's beard/beard dye/tattoos and Lucia's
+//! tattoos while stripping fresh-game stubble and donor-look pieces), and `bed_body.inc` (restore absent anatomy),
+//! GPL-3.0-or-later.
 //!
-//! Limit against Modmee: its `place()` also reads the live metaped slot of an unknown item; this module knows only the
-//! story tables and the baked people lists, so an unknown foreign eyes piece is not seen (the head, torso and legs
-//! checks, the other lead's pieces and two own remnants still gate the repair).
+//! `place()` falls back to live metaped slot lookups (`probe_logic::known_slot` or caller-provided slot closure in
+//! `*_with`) so unknown foreign eyes classify as `Place::Face`.
 
 use cac_core::minor_facts::CHILD_ITEMS;
 use cac_core::people_facts::{BODY_LOWER, BODY_UPPER, HEADS};
@@ -36,73 +36,82 @@ enum Place {
 struct Part {
     item: u32,
     place: Place,
+    slot: u32,
     variant: u32,
 }
 
-/// Lucia's 1.0.2.1 fresh outfit, Modmee `story_body.inc` `lucia[]`.
+/// Lucia's 1.0.2.1 fresh outfit, Modmee 0.43.7 `story_body.inc` `lucia[]` (GPL-3.0-or-later).
 const LUCIA: [Part; 25] = [
-    Part { item: 0xadb206b7, place: Place::Other, variant: BASE },
-    Part { item: 0x9b098d4e, place: Place::Face, variant: BASE },
-    Part { item: 0x144e6ee3, place: Place::Head, variant: BASE },
-    Part { item: 0x9a20772d, place: Place::Other, variant: BASE },
-    Part { item: 0x343c3d48, place: Place::Other, variant: BASE },
-    Part { item: 0x07d27af3, place: Place::Lower, variant: BASE },
-    Part { item: 0x492eee75, place: Place::Upper, variant: BASE },
-    Part { item: 0x2e50b2e8, place: Place::Other, variant: BASE },
-    Part { item: 0x20b0fcc8, place: Place::Other, variant: BASE },
-    Part { item: 0x117d2b10, place: Place::Other, variant: BASE },
-    Part { item: 0x09ee558b, place: Place::Other, variant: BASE },
-    Part { item: 0x3556a951, place: Place::Other, variant: BASE },
-    Part { item: 0xc59b1098, place: Place::Other, variant: BASE },
-    Part { item: 0x5305781b, place: Place::Other, variant: BASE },
-    Part { item: 0x9d40f390, place: Place::Other, variant: BASE },
-    Part { item: 0x776b20b8, place: Place::Other, variant: BASE },
-    Part { item: 0x72c83830, place: Place::Other, variant: BASE },
-    Part { item: 0x9df06b83, place: Place::Other, variant: BASE },
-    Part { item: 0xc4a50ff5, place: Place::Other, variant: BASE },
-    Part { item: 0x1058a252, place: Place::Other, variant: BASE },
-    Part { item: 0x5ba5864b, place: Place::Other, variant: BASE },
-    Part { item: 0x49400ca6, place: Place::Other, variant: BASE },
-    Part { item: 0x446b58a5, place: Place::Other, variant: BASE },
-    Part { item: 0x02b84ee7, place: Place::Hair, variant: BASE },
-    Part { item: 0xafa8b4c2, place: Place::Colour, variant: BASE },
+    Part { item: 0xadb206b7, place: Place::Other, slot: 0xf87ba513, variant: BASE },
+    Part { item: 0x9b098d4e, place: Place::Face, slot: 0xea24b45e, variant: BASE },
+    Part { item: 0x144e6ee3, place: Place::Head, slot: 0x378ad10c, variant: BASE },
+    Part { item: 0x9a20772d, place: Place::Other, slot: 0x96edae5c, variant: BASE },
+    Part { item: 0x343c3d48, place: Place::Other, slot: 0x9d283797, variant: BASE },
+    Part { item: 0x07d27af3, place: Place::Lower, slot: 0x44925bfd, variant: BASE },
+    Part { item: 0x492eee75, place: Place::Upper, slot: 0x3817131d, variant: BASE },
+    Part { item: 0x2e50b2e8, place: Place::Other, slot: 0x7c50ad43, variant: BASE },
+    Part { item: 0x20b0fcc8, place: Place::Other, slot: 0xea89141b, variant: BASE },
+    Part { item: 0x117d2b10, place: Place::Other, slot: 0x089f5a97, variant: BASE },
+    Part { item: 0x09ee558b, place: Place::Other, slot: 0x56b9e6b8, variant: BASE },
+    Part { item: 0x3556a951, place: Place::Other, slot: 0xdafc38d7, variant: BASE },
+    Part { item: 0xc59b1098, place: Place::Other, slot: 0x7def79ea, variant: BASE },
+    Part { item: 0x5305781b, place: Place::Other, slot: 0x83a664e7, variant: BASE },
+    Part { item: 0x9d40f390, place: Place::Other, slot: 0x1e047664, variant: BASE },
+    Part { item: 0x776b20b8, place: Place::Other, slot: 0xbc5d1108, variant: BASE },
+    Part { item: 0x72c83830, place: Place::Other, slot: 0xbb5a1e47, variant: BASE },
+    Part { item: 0x9df06b83, place: Place::Other, slot: 0x0458b227, variant: BASE },
+    Part { item: 0xc4a50ff5, place: Place::Other, slot: 0x560bfb65, variant: BASE },
+    Part { item: 0x1058a252, place: Place::Other, slot: 0xa228cc57, variant: BASE },
+    Part { item: 0x5ba5864b, place: Place::Other, slot: 0xc8bc4e01, variant: BASE },
+    Part { item: 0x49400ca6, place: Place::Other, slot: 0xdc6b933b, variant: BASE },
+    Part { item: 0x446b58a5, place: Place::Other, slot: 0x88f6a116, variant: BASE },
+    Part { item: 0x02b84ee7, place: Place::Hair, slot: 0x864b03ae, variant: BASE },
+    Part { item: 0xafa8b4c2, place: Place::Colour, slot: 0x83bc550a, variant: BASE },
 ];
 
-/// Jason's 1.0.2.1 fresh outfit, Modmee `story_body.inc` `jason[]`.
+/// Jason's 1.0.2.1 fresh outfit, Modmee 0.43.7 `story_body.inc` `jason[]` (GPL-3.0-or-later).
 const JASON: [Part; 32] = [
-    Part { item: 0x6324c736, place: Place::Hair, variant: BASE },
-    Part { item: 0x025f155a, place: Place::Other, variant: BASE },
-    Part { item: 0x5d08bce5, place: Place::Other, variant: BASE },
-    Part { item: 0xc8c73da0, place: Place::Other, variant: BASE },
-    Part { item: 0xbf43d9dd, place: Place::Other, variant: BASE },
-    Part { item: 0x90355d25, place: Place::Face, variant: BASE },
-    Part { item: 0x9bb292b4, place: Place::Other, variant: BASE },
-    Part { item: 0x1ffa54dc, place: Place::Head, variant: BASE },
-    Part { item: 0xb9bab173, place: Place::Upper, variant: BASE },
-    Part { item: 0x25789079, place: Place::Lower, variant: BASE },
-    Part { item: 0xb543c553, place: Place::Other, variant: BASE },
-    Part { item: 0x32fe9e34, place: Place::Other, variant: BASE },
-    Part { item: 0xb2024167, place: Place::Other, variant: BASE },
-    Part { item: 0x8595c4c1, place: Place::Other, variant: BASE },
-    Part { item: 0xbdbfef4d, place: Place::Other, variant: BASE },
-    Part { item: 0xbb795106, place: Place::Other, variant: BASE },
-    Part { item: 0x38c92bd2, place: Place::Other, variant: BASE },
-    Part { item: 0xaf03009b, place: Place::Other, variant: BASE },
-    Part { item: 0xaf85056d, place: Place::Other, variant: BASE },
-    Part { item: 0x9b355f82, place: Place::Other, variant: BASE },
-    Part { item: 0x0a10293e, place: Place::Other, variant: BASE },
-    Part { item: 0x97cea2b6, place: Place::Other, variant: BASE },
-    Part { item: 0x55a08b23, place: Place::Other, variant: BASE },
-    Part { item: 0x879757f2, place: Place::Other, variant: BASE },
-    Part { item: 0x1aa4451f, place: Place::Other, variant: BASE },
-    Part { item: 0x404369b4, place: Place::Other, variant: BASE },
-    Part { item: 0x4763f298, place: Place::Other, variant: BASE },
-    Part { item: 0x7d49e472, place: Place::Other, variant: 0x339ebdba },
-    Part { item: 0x76978833, place: Place::Other, variant: BASE },
-    Part { item: 0x8580b9d6, place: Place::Other, variant: BASE },
-    Part { item: 0xca00e972, place: Place::Colour, variant: BASE },
-    Part { item: 0xb0d52151, place: Place::Other, variant: BASE },
+    Part { item: 0x6324c736, place: Place::Hair, slot: 0x864b03ae, variant: BASE },
+    Part { item: 0x025f155a, place: Place::Other, slot: 0x7c50ad43, variant: BASE },
+    Part { item: 0x5d08bce5, place: Place::Other, slot: 0x83a664e7, variant: BASE },
+    Part { item: 0xc8c73da0, place: Place::Other, slot: 0x904bb7ce, variant: BASE },
+    Part { item: 0xbf43d9dd, place: Place::Other, slot: 0xf87ba513, variant: BASE },
+    Part { item: 0x90355d25, place: Place::Face, slot: 0xea24b45e, variant: BASE },
+    Part { item: 0x9bb292b4, place: Place::Other, slot: 0x96edae5c, variant: BASE },
+    Part { item: 0x1ffa54dc, place: Place::Head, slot: 0x378ad10c, variant: BASE },
+    Part { item: 0xb9bab173, place: Place::Upper, slot: 0x3817131d, variant: BASE },
+    Part { item: 0x25789079, place: Place::Lower, slot: 0x44925bfd, variant: BASE },
+    Part { item: 0xb543c553, place: Place::Other, slot: 0x5a52cdb7, variant: BASE },
+    Part { item: 0x32fe9e34, place: Place::Other, slot: 0x533a38d4, variant: BASE },
+    Part { item: 0xb2024167, place: Place::Other, slot: 0x775184b7, variant: BASE },
+    Part { item: 0x8595c4c1, place: Place::Other, slot: 0x1e047664, variant: BASE },
+    Part { item: 0xbdbfef4d, place: Place::Other, slot: 0xbc5d1108, variant: BASE },
+    Part { item: 0xbb795106, place: Place::Other, slot: 0xc551e613, variant: BASE },
+    Part { item: 0x38c92bd2, place: Place::Other, slot: 0x926f8865, variant: BASE },
+    Part { item: 0xaf03009b, place: Place::Other, slot: 0x0efe3892, variant: BASE },
+    Part { item: 0xaf85056d, place: Place::Other, slot: 0xc23fb388, variant: BASE },
+    Part { item: 0x9b355f82, place: Place::Other, slot: 0x56b9e6b8, variant: BASE },
+    Part { item: 0x0a10293e, place: Place::Other, slot: 0xdafc38d7, variant: BASE },
+    Part { item: 0x97cea2b6, place: Place::Other, slot: 0x7def79ea, variant: BASE },
+    Part { item: 0x55a08b23, place: Place::Other, slot: 0x2b7f9bc8, variant: BASE },
+    Part { item: 0x879757f2, place: Place::Other, slot: 0xea89141b, variant: BASE },
+    Part { item: 0x1aa4451f, place: Place::Other, slot: 0xbb5a1e47, variant: BASE },
+    Part { item: 0x404369b4, place: Place::Other, slot: 0x7b51b7c8, variant: BASE },
+    Part { item: 0x4763f298, place: Place::Other, slot: 0x4db1720b, variant: BASE },
+    Part { item: 0x7d49e472, place: Place::Other, slot: 0x2a7a13a4, variant: 0x339ebdba },
+    Part { item: 0x76978833, place: Place::Other, slot: 0x8c8f5410, variant: BASE },
+    Part { item: 0x8580b9d6, place: Place::Other, slot: 0x44d2709f, variant: BASE },
+    Part { item: 0xca00e972, place: Place::Colour, slot: 0x83bc550a, variant: BASE },
+    Part { item: 0xb0d52151, place: Place::Other, slot: 0x435c1aa9, variant: BASE },
 ];
+
+/// Stock slot hash for any 1.0.2.1 Lucia/Jason stock table item (plus Lucia's alternate fresh hair `0xc3705dc9`).
+pub fn part_slot(item: u32) -> Option<u32> {
+    if item == 0xc370_5dc9 {
+        return Some(HAIR_SLOT);
+    }
+    LUCIA.iter().chain(JASON.iter()).find(|p| p.item == item).map(|p| p.slot)
+}
 
 fn table(who: u32) -> Option<&'static [Part]> {
     match who {
@@ -115,8 +124,11 @@ fn table(who: u32) -> Option<&'static [Part]> {
 /// Lucia's own brows, lashes, and the two tints that come with them. No menu row offers the first two.
 const LUCIAS_FACE: [u32; 4] = [0x2e50_b2e8, 0x5305_781b, 0x776b_20b8, 0x72c8_3830];
 const LUCIAS_HEAD: u32 = 0x144e_6ee3;
-/// The worn slots of a head (as `fitness`).
+/// The worn slots of a head (as `fitness`), eyes, hair, and hair colour.
 const HEAD_SLOTS: [u32; 3] = [0x378a_d10c, 0xc43c_d230, 0x6132_6bc9];
+const EYE_SLOTS: [u32; 2] = [0xea24_b45e, 0x8c70_6db5];
+const HAIR_SLOT: u32 = 0x864b_03ae;
+const COLOUR_SLOT: u32 = 0x83bc_550a;
 
 pub fn lucias_brows_or_lashes(item: u32) -> bool {
     LUCIAS_FACE[..2].contains(&item)
@@ -125,13 +137,28 @@ pub fn lucias_brows_or_lashes(item: u32) -> bool {
 /// Saves exist in which another character's outfit holds Lucia's brows and lashes (hairs across the cheeks). Each of
 /// `LUCIAS_FACE` on a head not hers gives way to what belongs there: what `pieces` has in that slot besides, then what
 /// the player chose (`chosen`), then what the first of `looks` with the same head wears there, which may be nothing.
-/// Jason's stock look is always the last of them. A head none of them has: left as it is. True when `pieces` changed.
-pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[Vec<(u32, u32)>], slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+/// Jason's stock look is always the last of them. A head none of them has: left as it is.
+/// When `lucia_active_head` is `Some(head)` (Lucia's deliberate same-sex Face Swap), `LUCIAS_FACE` is preserved.
+/// True when `pieces` changed.
+pub fn right_face_with_swap(
+    pieces: &mut Vec<(u32, u32)>,
+    chosen: &[(u32, u32)],
+    looks: &[Vec<(u32, u32)>],
+    slot: &dyn Fn(u32) -> Option<u32>,
+    lucia_active_head: Option<u32>,
+) -> bool {
     if !pieces.iter().any(|p| lucias_brows_or_lashes(p.0)) {
         return false;
     }
     let is_head = |i: u32| slot(i).is_some_and(|s| HEAD_SLOTS.contains(&s));
-    let Some(head) = pieces.iter().map(|p| p.0).find(|&i| is_head(i)).filter(|&h| h != LUCIAS_HEAD) else { return false };
+    let Some(head) = pieces
+        .iter()
+        .map(|p| p.0)
+        .find(|&i| is_head(i))
+        .filter(|&h| h != LUCIAS_HEAD && Some(h) != lucia_active_head)
+    else {
+        return false;
+    };
     let stock: Vec<(u32, u32)> = JASON.iter().map(|p| (p.item, p.variant)).collect();
     // a look that has her brows too says nothing about the right ones
     let own = looks.iter().chain([&stock]).find(|l| l.iter().any(|p| p.0 == head) && !l.iter().any(|p| lucias_brows_or_lashes(p.0)));
@@ -155,6 +182,11 @@ pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[
     *pieces != before
 }
 
+/// [`right_face_with_swap`] with no active same-sex Face Swap override.
+pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[Vec<(u32, u32)>], slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+    right_face_with_swap(pieces, chosen, looks, slot, None)
+}
+
 fn is_child(item: u32) -> bool {
     CHILD_ITEMS.binary_search(&item).is_ok()
 }
@@ -163,14 +195,54 @@ fn baked_body(item: u32) -> bool {
     HEADS.binary_search(&item).is_ok() || BODY_UPPER.binary_search(&item).is_ok() || BODY_LOWER.binary_search(&item).is_ok()
 }
 
+fn essential(p: Place) -> bool {
+    matches!(p, Place::Face | Place::Head | Place::Upper | Place::Lower)
+}
+
+fn place_of_slot(slot: u32) -> Place {
+    if EYE_SLOTS.contains(&slot) {
+        Place::Face
+    } else if HEAD_SLOTS.contains(&slot) {
+        Place::Head
+    } else if slot == TORSO_SLOT {
+        Place::Upper
+    } else if slot == LEGS_SLOT {
+        Place::Lower
+    } else if slot == HAIR_SLOT {
+        Place::Hair
+    } else if slot == COLOUR_SLOT {
+        Place::Colour
+    } else {
+        Place::Other
+    }
+}
+
+/// Slot hash of `item`: stock table first, then caller/live slot lookup, then baked people lists.
+fn slot_of_item(item: u32, live_slot: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+    part_slot(item)
+        .or_else(|| live_slot(item).filter(|&s| s != 0))
+        .or_else(|| {
+            if HEADS.binary_search(&item).is_ok() {
+                Some(HEAD_SLOTS[0])
+            } else if BODY_UPPER.binary_search(&item).is_ok() {
+                Some(TORSO_SLOT)
+            } else if BODY_LOWER.binary_search(&item).is_ok() {
+                Some(LEGS_SLOT)
+            } else {
+                None
+            }
+        })
+}
+
 /// A piece that is the body itself, whatever any learnt table says: the story tables' eyes, head, torso and legs, and
 /// the baked head and body lists (Modmee `story_body::essential(place(h))` in `creator.inc` pg_cls).
 pub fn is_anatomy(item: u32) -> bool {
-    baked_body(item) || matches!(place(item), Place::Face | Place::Head | Place::Upper | Place::Lower)
+    baked_body(item) || essential(place(item))
 }
 
-/// The place of an item: the story tables first (the story heads are not in the baked head list), then the baked lists.
-fn place(item: u32) -> Place {
+/// The place of an item: the story tables first (the story heads are not in the baked head list), then the baked lists,
+/// then the caller/live metaped slot lookup (so unknown foreign eyes classify as `Place::Face`).
+fn place_with(item: u32, live_slot: &dyn Fn(u32) -> Option<u32>) -> Place {
     for p in LUCIA.iter().chain(JASON.iter()) {
         if p.item == item {
             return p.place;
@@ -186,8 +258,12 @@ fn place(item: u32) -> Place {
     } else if BODY_LOWER.binary_search(&item).is_ok() {
         Place::Lower
     } else {
-        Place::Other
+        live_slot(item).filter(|&s| s != 0).map_or(Place::Other, place_of_slot)
     }
+}
+
+fn place(item: u32) -> Place {
+    place_with(item, &crate::probe_logic::known_slot)
 }
 
 #[derive(Default)]
@@ -218,11 +294,16 @@ fn part_at(parts: &[Part], want: Place) -> Option<u32> {
 }
 
 /// Whether a row of lead `who` holds somebody else's body: another head, or eyes, torso, legs, brows or lashes of the
-/// other lead, or `others_eyes`. A piece that is only absent does not count (`missing_anatomy` puts those back).
+/// other lead, or `others_eyes`. Deliberate active Face Swap and Body-Mesh Swap pieces for `who` are mapped back to
+/// `who`'s stock anatomy via `face_swap::beneath_ids` / `body_mesh::beneath_ids` first so a swapped lead is never
+/// mistaken for a corrupted/mixed body.
+/// A piece that is only absent does not count (`missing_anatomy` puts those back).
 pub fn anothers_body(who: u32, items: &[u32], others_eyes: &dyn Fn(u32) -> bool) -> bool {
     let (Some(own), Some(other)) = (table(who), table(if who == CHAR_LUCIA { CHAR_JASON } else { CHAR_LUCIA })) else { return false };
+    let lead_idx = usize::from(who == CHAR_JASON);
+    let normalized = crate::body_mesh::beneath_ids(lead_idx, &crate::face_swap::beneath_ids(lead_idx, items));
     let part = |parts: &[Part], i: u32| parts.iter().any(|p| p.item == i && matches!(p.place, Place::Face | Place::Head | Place::Upper | Place::Lower));
-    items.iter().any(|&i| {
+    normalized.iter().any(|&i| {
         !part(own, i) && (part(other, i) || place(i) == Place::Head || (who == CHAR_JASON && lucias_brows_or_lashes(i)) || others_eyes(i))
     })
 }
@@ -314,12 +395,12 @@ fn identity_piece(parts: &[Part], item: u32) -> bool {
     parts.iter().any(|p| p.item == item && p.place != Place::Hair && p.place != Place::Colour)
 }
 
-fn inspect(items: &[(u32, u32)]) -> Seen {
+fn inspect_with(items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Seen {
     let mut s = Seen::default();
     for &(item, var) in items {
         s.has_lucia |= identity_piece(&LUCIA, item);
         s.has_jason |= identity_piece(&JASON, item);
-        match place(item) {
+        match place_with(item, live_slot) {
             Place::Face => s.f = Some((item, var)),
             Place::Head => s.h = Some((item, var)),
             Place::Upper => s.u = Some((item, var)),
@@ -328,6 +409,35 @@ fn inspect(items: &[(u32, u32)]) -> Seen {
         }
     }
     s
+}
+
+fn own_eye(who: u32, item: u32, var: u32) -> bool {
+    if who == CHAR_LUCIA {
+        (item, var) == (0x9b09_8d4e, BASE)
+    } else if who == CHAR_JASON {
+        item == 0x9035_5d25 && (var == BASE || JASON_EYE_VARIANTS.contains(&var))
+    } else {
+        false
+    }
+}
+
+/// True when `items` holds `who`'s complete stock anatomy (own eyes, head, torso, legs) and nothing of the other lead
+/// (port of Modmee 0.43.7 `story_body::own`, GPL-3.0-or-later). Active deliberate Body-Mesh Swap upper/lower pieces
+/// for `who` are normalized via `body_mesh::beneath` so intentional torso/leg swaps validate cleanly.
+pub fn own_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+    let Some(parts) = table(who) else { return false };
+    let lead_idx = usize::from(who == CHAR_JASON);
+    let normalized = crate::body_mesh::beneath(lead_idx, items);
+    let s = inspect_with(&normalized, live_slot);
+    !s.mixed(who)
+        && s.f.is_some_and(|(f, v)| own_eye(who, f, v))
+        && s.h == part_at(parts, Place::Head).map(|i| (i, BASE))
+        && s.u == part_at(parts, Place::Upper).map(|i| (i, BASE))
+        && s.l == part_at(parts, Place::Lower).map(|i| (i, BASE))
+}
+
+pub fn own(who: u32, items: &[(u32, u32)]) -> bool {
+    own_with(who, items, &crate::probe_logic::known_slot)
 }
 
 /// The character's own pieces that are neither anatomy nor salon choices (teeth, join, brows, shape and so on).
@@ -342,8 +452,8 @@ fn own_marks(parts: &[Part], items: &[(u32, u32)]) -> usize {
 /// A story outfit the game left without its anatomy: no head, torso or legs, and no eyes (or the character's own),
 /// with at least two of the character's own non-anatomy pieces and nothing of the other lead. Refused: a list under 8
 /// or over 255 pieces (streaming, or not a story row), an empty or child item, any piece the baked people lists know
-/// as a head, torso or legs, a foreign eyes piece. Port of Modmee `story_body::hollow` (without the selected look).
-pub fn hollow(who: u32, items: &[(u32, u32)]) -> bool {
+/// as a head, torso or legs, a foreign eyes piece. Port of Modmee 0.43.7 `story_body::hollow` (GPL-3.0-or-later).
+pub fn hollow_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> bool {
     let Some(parts) = table(who) else { return false };
     if items.len() < 8 || items.len() > 255 {
         return false;
@@ -351,32 +461,31 @@ pub fn hollow(who: u32, items: &[(u32, u32)]) -> bool {
     if items.iter().any(|&(i, _)| i == 0 || is_child(i) || baked_body(i)) {
         return false;
     }
-    let s = inspect(items);
+    let s = inspect_with(items, live_slot);
     if s.mixed(who) || s.h.is_some() || s.u.is_some() || s.l.is_some() {
         return false;
     }
     if let Some((f, v)) = s.f {
-        let own = if who == CHAR_LUCIA {
-            (f, v) == (0x9b09_8d4e, BASE)
-        } else {
-            f == 0x9035_5d25 && (v == BASE || JASON_EYE_VARIANTS.contains(&v))
-        };
-        if !own {
+        if !own_eye(who, f, v) {
             return false;
         }
     }
     own_marks(parts, items) >= 2
 }
 
+pub fn hollow(who: u32, items: &[(u32, u32)]) -> bool {
+    hollow_with(who, items, &crate::probe_logic::known_slot)
+}
+
 /// The pieces to add to a hollow row: the stock pieces of the places it lacks (eyes, head, torso, legs), in stock-table
-/// order. Empty when the row is not hollow or the result would not be this character's whole body. Port of Modmee
-/// `story_body::fill` without a selected look and `bed_body.inc` (only absent anatomy, on that exact actor).
-pub fn missing_anatomy(who: u32, items: &[(u32, u32)]) -> Vec<(u32, u32)> {
+/// order. Empty when the row is not hollow or the result would not be this character's whole body. Port of Modmee 0.43.7
+/// `story_body::fill` without a selected look and `bed_body.inc` (GPL-3.0-or-later).
+pub fn missing_anatomy_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Vec<(u32, u32)> {
     let Some(parts) = table(who) else { return Vec::new() };
-    if !hollow(who, items) {
+    if !hollow_with(who, items, live_slot) {
         return Vec::new();
     }
-    let s = inspect(items);
+    let s = inspect_with(items, live_slot);
     let mut out = Vec::new();
     for p in parts {
         let have = match p.place {
@@ -392,18 +501,306 @@ pub fn missing_anatomy(who: u32, items: &[(u32, u32)]) -> Vec<(u32, u32)> {
     }
     let mut all = items.to_vec();
     all.extend_from_slice(&out);
-    let t = inspect(&all);
-    let whole = t.f.is_some() && t.h.is_some() && t.u.is_some() && t.l.is_some() && !t.mixed(who);
-    if out.is_empty() || !whole || all.len() > 255 {
+    if out.is_empty() || all.len() > 255 || !own_with(who, &all, live_slot) {
         return Vec::new();
     }
     out
 }
 
+pub fn missing_anatomy(who: u32, items: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    missing_anatomy_with(who, items, &crate::probe_logic::known_slot)
+}
+
 /// Which story character a hollow row is: the one whose own pieces it holds (`hollow` needs two of them and nothing of
 /// the other lead), so a row never reads as both.
+pub fn who_of_with(items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+    [CHAR_LUCIA, CHAR_JASON].into_iter().find(|w| hollow_with(*w, items, live_slot))
+}
+
 pub fn who_of(items: &[(u32, u32)]) -> Option<u32> {
-    [CHAR_LUCIA, CHAR_JASON].into_iter().find(|w| hollow(*w, items))
+    who_of_with(items, &crate::probe_logic::known_slot)
+}
+
+/// Damaged record or live outfit with pieces of BOTH leads and none of the four essential anatomy places (no eyes,
+/// head, torso, or legs; 8..=255 pieces; no zero, child, or baked body items). Port of Modmee 0.43.7
+/// `story_body::both_leads` (GPL-3.0-or-later).
+pub fn both_leads_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+    if table(who).is_none() || items.len() < 8 || items.len() > 255 {
+        return false;
+    }
+    if items.iter().any(|&(i, _)| i == 0 || is_child(i) || baked_body(i)) {
+        return false;
+    }
+    let s = inspect_with(items, live_slot);
+    s.has_lucia && s.has_jason && s.f.is_none() && s.h.is_none() && s.u.is_none() && s.l.is_none()
+}
+
+pub fn both_leads(who: u32, items: &[(u32, u32)]) -> bool {
+    both_leads_with(who, items, &crate::probe_logic::known_slot)
+}
+
+/// Rebuilds a `both_leads` damaged row as `who`'s own complete body: strips the other lead's stock pieces (including
+/// their hair, hair colour, and Lucia's alternate fresh hair `0xc3705dc9`), keeps `who`'s garments and choices in
+/// original order and variant, and fills every vacated stock slot with `who`'s stock piece. Returns empty if `items` is
+/// not `both_leads` or the result does not satisfy `own_with`. Port of Modmee 0.43.7 `story_body::own_from_both` and
+/// `rebuild` (GPL-3.0-or-later).
+pub fn own_from_both_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Vec<(u32, u32)> {
+    let Some(parts) = table(who) else { return Vec::new() };
+    if !both_leads_with(who, items, live_slot) {
+        return Vec::new();
+    }
+    let theirs = |h: u32| {
+        if who == CHAR_LUCIA {
+            JASON.iter().any(|p| p.item == h)
+        } else {
+            LUCIA.iter().any(|p| p.item == h) || h == 0xc370_5dc9
+        }
+    };
+    let mut rest: Vec<(u32, u32)> = Vec::new();
+    for &(item, var) in items {
+        if item == 0 || is_child(item) {
+            return Vec::new();
+        }
+        if theirs(item) {
+            continue;
+        }
+        if !essential(place_with(item, live_slot)) && !baked_body(item) && !rest.iter().any(|p| p.0 == item) {
+            rest.push((item, var));
+        }
+    }
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for p in parts {
+        if !rest.iter().any(|&(ri, _)| slot_of_item(ri, live_slot) == Some(p.slot)) {
+            out.push((p.item, p.variant));
+        }
+    }
+    out.extend(rest);
+    if out.len() > 255 || !own_with(who, &out, live_slot) {
+        return Vec::new();
+    }
+    out
+}
+
+pub fn own_from_both(who: u32, items: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    own_from_both_with(who, items, &crate::probe_logic::known_slot)
+}
+
+/// Replaces any essential anatomy (and baked body items) in `items` with `who`'s stock four anatomy pieces in
+/// stock-table order, keeping every other piece's order and variant. Refuses rows holding the other lead's identity
+/// pieces, zero/child items, or invalid results. Port of Modmee 0.43.7 `story_body::own_anatomy` (GPL-3.0-or-later).
+pub fn own_anatomy_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Vec<(u32, u32)> {
+    let Some(parts) = table(who) else { return Vec::new() };
+    if items.is_empty() || items.len() > 255 {
+        return Vec::new();
+    }
+    let other = if who == CHAR_LUCIA { &JASON[..] } else { &LUCIA[..] };
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &(item, var) in items {
+        if item == 0 || is_child(item) || identity_piece(other, item) {
+            return Vec::new();
+        }
+        if essential(place_with(item, live_slot)) || baked_body(item) {
+            continue;
+        }
+        out.push((item, var));
+    }
+    for p in parts {
+        if essential(p.place) {
+            out.push((p.item, p.variant));
+        }
+    }
+    if out.len() > 255 || !own_with(who, &out, live_slot) {
+        return Vec::new();
+    }
+    out
+}
+
+/// Headless lead detection: torso and legs match `who`'s own body, no other-lead identity pieces, no head (`s.h` is
+/// `None`), and eyes are absent or `who`'s own. Returns the stock head (and stock eye if absent) to restore, in
+/// stock-table order. Empty when the row is not headless or belongs to another character.
+pub fn missing_head_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Vec<(u32, u32)> {
+    let Some(parts) = table(who) else { return Vec::new() };
+    if items.len() < 4 || items.len() > 255 {
+        return Vec::new();
+    }
+    if items.iter().any(|&(i, _)| i == 0 || is_child(i)) {
+        return Vec::new();
+    }
+    let s = inspect_with(items, live_slot);
+    if s.mixed(who) || s.h.is_some() {
+        return Vec::new();
+    }
+    if s.u.map(|p| p.0) != part_at(parts, Place::Upper) || s.l.map(|p| p.0) != part_at(parts, Place::Lower) {
+        return Vec::new();
+    }
+    if let Some((f, v)) = s.f {
+        if !own_eye(who, f, v) {
+            return Vec::new();
+        }
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        match p.place {
+            Place::Face if s.f.is_none() => out.push((p.item, p.variant)),
+            Place::Head => out.push((p.item, p.variant)),
+            _ => {}
+        }
+    }
+    if out.is_empty() || items.len() + out.len() > 255 {
+        return Vec::new();
+    }
+    out
+}
+
+pub fn missing_head(who: u32, items: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    missing_head_with(who, items, &crate::probe_logic::known_slot)
+}
+
+/// Which lead a headless row belongs to (by matching that lead's own torso and legs).
+pub fn who_headless_with(items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+    [CHAR_LUCIA, CHAR_JASON].into_iter().find(|&w| !missing_head_with(w, items, live_slot).is_empty())
+}
+
+pub fn who_headless(items: &[(u32, u32)]) -> Option<u32> {
+    who_headless_with(items, &crate::probe_logic::known_slot)
+}
+
+/// Preserves Jason's beard, beard dye, and tattoos and Lucia's tattoos across full-body rebuilds while stripping
+/// fresh-game stubble (`0x8580b9d6`, `0x5d08bce5`, `0x55a08b23`) and donor-look pieces.
+///
+/// Port of Modmee 0.43.7 `repair_keeps.inc` (GPL-3.0-or-later).
+pub mod repair_keeps {
+    use super::*;
+
+    /// Jason's fresh-game chin stubble item (`0x8580b9d6`, slot `0x44d2709f`) and companion stubble parts.
+    pub const CHIN: u32 = 0x8580_b9d6;
+    pub const STUBBLE: [u32; 3] = [CHIN, 0x5d08_bce5, 0x55a0_8b23];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum KeepKind {
+        None,
+        Beard,
+        BeardDye,
+        Ink,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct KeptRepair {
+        pub row: Vec<(u32, u32)>,
+        /// Pieces kept directly from the live worn list.
+        pub worn: usize,
+        /// Pieces restored from the game's saved appearance record.
+        pub saved: usize,
+    }
+
+    pub fn stubble(h: u32) -> bool {
+        STUBBLE.contains(&h)
+    }
+
+    /// Classifies an item for `repair_keeps` from its metaped slot hash and/or catalog category.
+    pub fn kind_for_slot_and_cat(slot: Option<u32>, cat: Option<&str>) -> KeepKind {
+        if slot.is_some_and(crate::parlor_logic::is_tattoo_slot) || cat.is_some_and(crate::probe_logic::is_tattoo_category) {
+            return KeepKind::Ink;
+        }
+        if cat == Some("Facial Hair") || matches!(slot, Some(0x44d2_709f | 0x1a19_ee85 | 0x129c_4311 | 0x2b7f_9bc8 | 0x435c_1aa9)) {
+            return KeepKind::Beard;
+        }
+        if cat == Some("Facial Hair & Brow Color") || matches!(slot, Some(0x8c8f_5410 | 0x904b_b7ce)) {
+            return KeepKind::BeardDye;
+        }
+        KeepKind::None
+    }
+
+    /// Overlays `who`'s own beard, beard dye, and tattoos from `worn` and `saved` onto the repaired outfit `want`,
+    /// removing fresh-game stubble when Jason wears a salon beard or saved face without stubble, and skipping any
+    /// non-shop or donor-look piece. Falls back to `want` unchanged if the result is not a valid `own_with` body.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_his_own(
+        who: u32,
+        worn: &[(u32, u32)],
+        saved: &[(u32, u32)],
+        want: &[(u32, u32)],
+        slot: &dyn Fn(u32) -> Option<u32>,
+        kind_of: &dyn Fn(u32) -> KeepKind,
+        is_shop_piece: &dyn Fn(u32) -> bool,
+        is_donor_piece: &dyn Fn(u32) -> bool,
+    ) -> KeptRepair {
+        if want.is_empty() {
+            return KeptRepair::default();
+        }
+        let stubble_place = |h: u32| -> bool {
+            let Some(at) = slot_of_item(h, slot) else { return false };
+            STUBBLE.iter().any(|&s| slot_of_item(s, slot) == Some(at))
+        };
+        let asked_for = |h: u32| -> bool {
+            if h == 0 || is_child(h) || essential(place_with(h, slot)) || baked_body(h) {
+                return false;
+            }
+            let k = kind_of(h);
+            k == KeepKind::Ink || (who == CHAR_JASON && (matches!(k, KeepKind::Beard | KeepKind::BeardDye) || stubble_place(h)))
+        };
+        let same_place = |a: u32, b: u32| -> bool {
+            if a == b {
+                return true;
+            }
+            let at = slot_of_item(a, slot);
+            at.is_some() && at == slot_of_item(b, slot) && kind_of(a) != KeepKind::Ink && kind_of(b) != KeepKind::Ink
+        };
+        let contains_id = |list: &[(u32, u32)], id: u32| list.iter().any(|p| p.0 == id);
+
+        let mut out = KeptRepair { row: want.to_vec(), worn: 0, saved: 0 };
+        let mut his: Vec<(u32, u32)> = Vec::new();
+        let mut newer_beard = false;
+        let mut newer_beard_dye = false;
+
+        // Walk worn in reverse so the last piece wins its slot.
+        for &item in worn.iter().rev() {
+            if !asked_for(item.0) || his.iter().any(|p| same_place(p.0, item.0)) {
+                continue;
+            }
+            if !contains_id(saved, item.0) {
+                if stubble(item.0) || !is_shop_piece(item.0) || is_donor_piece(item.0) {
+                    continue;
+                }
+                match kind_of(item.0) {
+                    KeepKind::Beard => newer_beard = true,
+                    KeepKind::BeardDye => newer_beard_dye = true,
+                    _ => {}
+                }
+            }
+            his.push(item);
+            out.worn += 1;
+        }
+        his.reverse();
+
+        for &item in saved {
+            let k = kind_of(item.0);
+            if !asked_for(item.0)
+                || his.iter().any(|p| same_place(p.0, item.0))
+                || (k == KeepKind::Beard && newer_beard)
+                || (k == KeepKind::BeardDye && newer_beard_dye)
+                || (stubble(item.0) && newer_beard)
+            {
+                continue;
+            }
+            his.push(item);
+            out.saved += 1;
+        }
+
+        for item in &his {
+            out.row.retain(|o| !same_place(o.0, item.0));
+            out.row.push(*item);
+        }
+
+        if who == CHAR_JASON && (newer_beard || !saved.is_empty()) {
+            out.row.retain(|o| !(stubble(o.0) && !contains_id(saved, o.0) && (o.0 == CHIN || !contains_id(worn, o.0))));
+        }
+
+        if out.row.len() > 255 || !own_with(who, &out.row, slot) {
+            return KeptRepair { row: want.to_vec(), worn: 0, saved: 0 };
+        }
+        out
+    }
 }
 
 /// `story_body_repair = on|off` in the render config; on when the line is missing or not understood.
@@ -468,6 +865,13 @@ impl Episode {
             None => *self = Episode::default(),
             Some(r) => self.hash = Some(row_hash(r)),
         }
+    }
+
+    /// Refunds a try burned when an in-flight collection load was transiently blocked (e.g. pause/menu opened while
+    /// the actor's worn items stayed unchanged), clearing backoff so the repair retries promptly once free.
+    pub fn refund_try(&mut self) {
+        self.tries = self.tries.saturating_sub(1);
+        self.retry_at = 0;
     }
 }
 
@@ -606,7 +1010,46 @@ mod tests {
         let mut unknown = on(&[(0xC0, BASE)]);
         assert!(!right_face(&mut unknown, &[], &[own.clone()], &slot), "nothing known of that head");
         let mut lucia = on(&[(LUCIAS_HEAD, BASE)]);
-        assert!(!right_face(&mut lucia, &[], &[own], &slot));
+        assert!(!right_face(&mut lucia, &[], &[own.clone()], &slot));
+
+        // Lucia wearing an active same-sex Face Swap keeps her brows & lashes (`LUCIAS_FACE`).
+        let mut lucia_swapped = on(&RONNYS[..1]);
+        let before_swap = lucia_swapped.clone();
+        assert!(!right_face_with_swap(&mut lucia_swapped, &[], &[own, RONNYS.to_vec()], &slot, Some(0xA0)));
+        assert_eq!(lucia_swapped, before_swap, "LUCIAS_FACE preserved on Lucia's active Face Swap head");
+    }
+
+    #[test]
+    fn anothers_body_treats_active_face_swap_as_healthy_own_body() {
+        let _g = crate::face_swap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = crate::probe_logic::TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lucia: Vec<u32> = fresh_outfit(CHAR_LUCIA).iter().map(|p| p.0).collect();
+        // Use HEADS[1] (not HEADS[0]) so parallel tests checking HEADS[0] never observe our temporary swap.
+        let mandy_head = HEADS[1];
+        let mandy_face = 0x9342_c964u32;
+        let spec = cac_core::faces::FaceSwapSpec {
+            owner_model: 0x1122_3344_5566_7788,
+            head: (mandy_head, BASE),
+            face_part: Some((mandy_face, BASE)),
+            teeth: None,
+            name: "Mandy".into(),
+            brightness: Some(150),
+        };
+        for item in &mut lucia {
+            if *item == LUCIAS_HEAD {
+                *item = mandy_head;
+            } else if *item == 0x9b09_8d4e {
+                *item = mandy_face;
+            }
+        }
+        let others_eyes = |i: u32| i == mandy_face;
+        // Without an active Face Swap, Mandy's head+face on Lucia looks like another's body.
+        crate::face_swap::set_committed(0, None);
+        assert!(anothers_body(CHAR_LUCIA, &lucia, &others_eyes));
+        // With Mandy set as Lucia's deliberate Face Swap, beneath_ids maps them back to Lucia's stock head+face.
+        crate::face_swap::set_committed(0, Some(spec));
+        assert!(!anothers_body(CHAR_LUCIA, &lucia, &others_eyes));
+        crate::face_swap::set_committed(0, None);
     }
 
     #[test]
@@ -755,5 +1198,163 @@ mod tests {
         assert!(repair_enabled("story_body_repair = maybe"));
         assert!(!repair_enabled("Story_Body_Repair = off # x"));
         assert!(repair_enabled("story_body_repair = off\nstory_body_repair = on"));
+    }
+
+    #[test]
+    fn both_leads_detects_mixed_anatomy_less_record_and_rebuilds_cleanly() {
+        // Damaged Lucia row holding remnants of BOTH leads, a garment, and none of the four anatomy places.
+        let mut damaged = stock(CHAR_LUCIA, &ANATOMY);
+        damaged.push((0x9bb2_92b4, BASE)); // Jason identity remnant
+        damaged.push((0x6324_c736, BASE)); // Jason hair
+        damaged.push((0xca00_e972, BASE)); // Jason hair colour
+        damaged.push((0x5555_1111, 0x2222_3333)); // Lucia's garment
+        assert!(!hollow(CHAR_LUCIA, &damaged), "hollow refuses mixed leads");
+        assert!(both_leads(CHAR_LUCIA, &damaged));
+        assert!(both_leads(CHAR_JASON, &damaged));
+
+        let rebuilt = own_from_both(CHAR_LUCIA, &damaged);
+        assert!(own(CHAR_LUCIA, &rebuilt), "rebuilt Lucia must satisfy own()");
+        assert!(rebuilt.contains(&(0x5555_1111, 0x2222_3333)), "garment and variant kept");
+        assert!(!rebuilt.iter().any(|p| p.0 == 0x9bb2_92b4 || p.0 == 0x6324_c736 || p.0 == 0xca00_e972), "Jason pieces stripped");
+        assert!(rebuilt.contains(&(0x144e_6ee3, BASE)) && rebuilt.contains(&(0x9b09_8d4e, BASE)));
+        assert!(rebuilt.contains(&(0x492e_ee75, BASE)) && rebuilt.contains(&(0x07d2_7af3, BASE)));
+
+        // Adding Lucia's head means it is NOT both_leads (switch read, not damaged).
+        let mut with_head = damaged.clone();
+        with_head.push((0x144e_6ee3, BASE));
+        assert!(!both_leads(CHAR_LUCIA, &with_head));
+        assert!(own_from_both(CHAR_LUCIA, &with_head).is_empty());
+
+        // Jason rebuild strips Lucia's alternate hair 0xc3705dc9 too.
+        let mut j_damaged = stock(CHAR_JASON, &ANATOMY);
+        j_damaged.push((0x9a20_772d, BASE)); // Lucia identity remnant
+        j_damaged.push((0xc370_5dc9, BASE)); // Lucia alt fresh hair
+        let j_rebuilt = own_from_both(CHAR_JASON, &j_damaged);
+        assert!(own(CHAR_JASON, &j_rebuilt));
+        assert!(!j_rebuilt.iter().any(|p| p.0 == 0x9a20_772d || p.0 == 0xc370_5dc9));
+    }
+
+    #[test]
+    fn live_slot_fallback_classifies_unknown_foreign_eye_as_face() {
+        const FOREIGN_EYE: u32 = 0x9342_c964;
+        let slot = |i: u32| (i == FOREIGN_EYE).then_some(EYE_SLOTS[0]);
+        let mut row = stock(CHAR_LUCIA, &ANATOMY);
+        row.push((FOREIGN_EYE, BASE));
+        assert!(!hollow_with(CHAR_LUCIA, &row, &slot), "unknown foreign eyes via slot must refuse hollow");
+        assert!(!both_leads_with(CHAR_LUCIA, &[&row[..], &[(0x9bb2_92b4, BASE)]].concat(), &slot));
+        // own_anatomy_with strips the foreign eye and installs Lucia's stock four anatomy pieces.
+        let fixed = own_anatomy_with(CHAR_LUCIA, &row, &slot);
+        assert!(own_with(CHAR_LUCIA, &fixed, &slot));
+        assert!(!fixed.iter().any(|p| p.0 == FOREIGN_EYE));
+    }
+
+    #[test]
+    fn headless_lead_restores_head_and_eyes_only_when_own_body_present() {
+        // Lucia with torso + legs, missing head and eyes -> restores both eyes + head.
+        let headless = stock(CHAR_LUCIA, &[Place::Head, Place::Face]);
+        assert!(!hollow(CHAR_LUCIA, &headless));
+        assert_eq!(who_headless(&headless), Some(CHAR_LUCIA));
+        assert_eq!(missing_head(CHAR_LUCIA, &headless), vec![(0x9b09_8d4e, BASE), (0x144e_6ee3, BASE)]);
+
+        // Lucia with eyes present, only head missing -> restores only head.
+        let no_head = stock(CHAR_LUCIA, &[Place::Head]);
+        assert_eq!(missing_head(CHAR_LUCIA, &no_head), vec![(0x144e_6ee3, BASE)]);
+
+        // Jason with foreign eyes -> must NOT stamp Jason's head over an NPC's eyes.
+        const NPC_EYE: u32 = 0x9342_c964;
+        let slot = |i: u32| (i == NPC_EYE).then_some(EYE_SLOTS[0]);
+        let mut j_npc_eye = stock(CHAR_JASON, &[Place::Head, Place::Face]);
+        j_npc_eye.push((NPC_EYE, BASE));
+        assert!(missing_head_with(CHAR_JASON, &j_npc_eye, &slot).is_empty());
+
+        // Whole body -> not headless.
+        assert!(missing_head(CHAR_JASON, &stock(CHAR_JASON, &[])).is_empty());
+    }
+
+    #[test]
+    fn repair_keeps_preserves_jasons_beard_dye_and_tattoos_and_strips_stubble_and_donor() {
+        use repair_keeps::{with_his_own, KeepKind, CHIN, STUBBLE};
+        const SALON_BEARD: u32 = 0xAAAA_0001;
+        const SALON_DYE: u32 = 0xAAAA_0002;
+        const JASON_INK: u32 = 0xAAAA_0003;
+        const DONOR_BEARD: u32 = 0xBBBB_0001;
+        const LUCIA_INK: u32 = 0xCCCC_0001;
+        const TATTOO_SLOT: u32 = 0x0d1f_1b4d;
+        const BEARD_SLOT: u32 = 0x44d2_709f;
+        const DYE_SLOT: u32 = 0x8c8f_5410;
+
+        let slot = |i: u32| match i {
+            SALON_BEARD | DONOR_BEARD => Some(BEARD_SLOT),
+            SALON_DYE => Some(DYE_SLOT),
+            JASON_INK | LUCIA_INK => Some(TATTOO_SLOT),
+            _ => part_slot(i),
+        };
+        let kind = |i: u32| match i {
+            SALON_BEARD | DONOR_BEARD => KeepKind::Beard,
+            SALON_DYE => KeepKind::BeardDye,
+            JASON_INK | LUCIA_INK => KeepKind::Ink,
+            _ => KeepKind::None,
+        };
+        let is_shop = |i: u32| matches!(i, SALON_BEARD | SALON_DYE | JASON_INK | DONOR_BEARD | LUCIA_INK);
+        let is_donor = |i: u32| i == DONOR_BEARD;
+
+        let want = fresh_outfit(CHAR_JASON);
+        let worn = vec![(SALON_BEARD, 0x11), (SALON_DYE, 0x22), (JASON_INK, BASE), (DONOR_BEARD, BASE)];
+        let res = with_his_own(CHAR_JASON, &worn, &[], &want, &slot, &kind, &is_shop, &is_donor);
+        assert!(own_with(CHAR_JASON, &res.row, &slot));
+        assert!(res.row.contains(&(SALON_BEARD, 0x11)), "Jason's salon beard kept");
+        assert!(res.row.contains(&(SALON_DYE, 0x22)), "Jason's beard dye kept");
+        assert!(res.row.contains(&(JASON_INK, BASE)), "Jason's tattoo kept");
+        assert!(!res.row.iter().any(|p| p.0 == DONOR_BEARD), "donor beard stripped");
+        assert!(!res.row.iter().any(|p| p.0 == CHIN), "fresh-game chin stubble stripped");
+        for &s in &STUBBLE {
+            assert!(!res.row.iter().any(|p| p.0 == s), "all fresh stubble {s:#x} stripped when salon beard present");
+        }
+
+        // Lucia keeps tattoos, never Jason's beard.
+        let l_want = fresh_outfit(CHAR_LUCIA);
+        let l_worn = vec![(LUCIA_INK, BASE), (SALON_BEARD, 0x11)];
+        let l_res = with_his_own(CHAR_LUCIA, &l_worn, &[], &l_want, &slot, &kind, &is_shop, &is_donor);
+        assert!(own_with(CHAR_LUCIA, &l_res.row, &slot));
+        assert!(l_res.row.contains(&(LUCIA_INK, BASE)), "Lucia keeps her tattoo");
+        assert!(!l_res.row.iter().any(|p| p.0 == SALON_BEARD), "Lucia never takes a beard");
+    }
+
+    #[test]
+    fn episode_refund_try_restores_attempt_and_clears_backoff() {
+        let row = stock(CHAR_LUCIA, &ANATOMY);
+        let mut e = Episode::default();
+        assert!(e.should_repair(Some(&row), 1_000));
+        assert!(!e.should_repair(Some(&row), 1_010));
+        e.refund_try();
+        assert!(e.should_repair(Some(&row), 1_010), "refunded try fires immediately without burning an attempt");
+    }
+
+    #[test]
+    fn active_body_mesh_swap_is_exempt_in_own_with_and_anothers_body() {
+        let _g = crate::body_mesh::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = crate::probe_logic::TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CAL_UPPER: u32 = 0x7333_67a8;
+        const CAL_LOWER: u32 = 0x53a7_5c53;
+        const JASON_UPPER: u32 = 0xb9ba_b173;
+        const JASON_LOWER: u32 = 0x2578_9079;
+
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Upper, Some((CAL_UPPER, 0x78b2_6fde_4636_0cd8)));
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Lower, Some((CAL_LOWER, 0x78b2_6fde_4636_0cd8)));
+
+        let mut row = fresh_outfit(CHAR_JASON);
+        for p in &mut row {
+            if p.0 == JASON_UPPER {
+                p.0 = CAL_UPPER;
+            } else if p.0 == JASON_LOWER {
+                p.0 = CAL_LOWER;
+            }
+        }
+        assert!(own_with(CHAR_JASON, &row, &|_| None), "deliberate body-mesh swap passes own_with");
+        let ids: Vec<u32> = row.iter().map(|p| p.0).collect();
+        assert!(!anothers_body(CHAR_JASON, &ids, &|_| false), "deliberate body-mesh swap is not anothers_body");
+
+        crate::body_mesh::reset_stock(1);
+        assert!(!own_with(CHAR_JASON, &row, &|_| None), "after reset, foreign upper/lower fails own_with");
     }
 }

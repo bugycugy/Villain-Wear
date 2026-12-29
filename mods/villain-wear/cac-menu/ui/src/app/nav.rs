@@ -195,7 +195,19 @@ impl App {
         self.device = Device::Pad;
         if self.area().is_none() {
             match self.tab {
+                Tab::Character if self.char_sub_tab == CharacterSubTab::FaceSwap => {
+                    self.nav_face_swap(k);
+                }
                 Tab::Character => {
+                    // Left / Right on the [ Character | Face Swap ] sub-tab bar move strictly between its two pills
+                    if let (Some(Ctl::CharSubTab(sub)), Key::Left | Key::Right) = (self.ctl_focus, k) {
+                        self.ctl_focus = Some(Ctl::CharSubTab(match (sub, k) {
+                            (CharacterSubTab::Overview, Key::Right) => CharacterSubTab::FaceSwap,
+                            (CharacterSubTab::FaceSwap, Key::Left) => CharacterSubTab::Overview,
+                            _ => sub,
+                        }));
+                        return;
+                    }
                     // Left / Right on an option row step its value (a switch flips) instead of moving the focus
                     if let (Some(Ctl::Option(i)), Key::Left | Key::Right) = (self.ctl_focus, k) {
                         cac_core::menu_settings::ui_step(i, if k == Key::Left { -1 } else { 1 });
@@ -205,6 +217,15 @@ impl App {
                     if let (Some(Ctl::Walk), Key::Left | Key::Right) = (self.ctl_focus, k) {
                         cac_body_pure::walk::ui_step(if k == Key::Left { -1 } else { 1 });
                         self.dirty = true;
+                        return;
+                    }
+                    if let (Some(Ctl::LookStepper), Key::Left | Key::Right) = (self.ctl_focus, k) {
+                        let n = self.controls.look_count;
+                        if n > 0 {
+                            let cur = self.controls.look.min(n - 1);
+                            let next = if k == Key::Left { (cur + n - 1) % n } else { (cur + 1) % n };
+                            self.ctl_activate(Ctl::LookPick(next));
+                        }
                         return;
                     }
                     self.ctl_nav(k);
@@ -225,10 +246,11 @@ impl App {
                             let _ = self.ctl_nav(k);
                         }
                     } else if on_bottom {
-                        let on_first_btn_row = matches!(
-                            self.ctl_focus,
-                            Some(Ctl::LookBtn(LookAct::Apply | LookAct::Overwrite | LookAct::Delete | LookAct::New))
-                        );
+                        let on_first_btn_row = if self.saved.is_empty() {
+                            matches!(self.ctl_focus, Some(Ctl::LookBtn(LookAct::New)))
+                        } else {
+                            matches!(self.ctl_focus, Some(Ctl::LookBtn(LookAct::Scope(_))))
+                        };
                         if k == Key::Up && on_first_btn_row {
                             if !self.saved.is_empty() {
                                 self.ctl_focus = None;
@@ -464,6 +486,8 @@ impl App {
                     }
                 }
             }
+        } else if self.is_face_swap() {
+            self.ctl_activate(self.ctl_focus.unwrap_or(Ctl::CharSubTab(CharacterSubTab::FaceSwap)));
         } else if self.tab == Tab::Character {
             self.ctl_activate(self.ctl_focus.unwrap_or(Ctl::ModToggle));
         } else if self.tab == Tab::Looks {
@@ -495,7 +519,7 @@ impl App {
             self.note(cac_core::unavailable::NOTE, Tone::Warn);
             return;
         }
-        if !self.fits(m) {
+        if !self.can_try_or_wear(m) {
             self.note("Not compatible with this body", Tone::Warn);
             return;
         }
@@ -536,6 +560,54 @@ impl App {
             self.confirm_clear_until = 0;
         }
         match c {
+            Ctl::CharSubTab(sub) => {
+                self.set_character_sub_tab(sub);
+            }
+            Ctl::FaceAutoSkin => {
+                let next = !self.face_swap_state.auto_skin_match;
+                self.backend.set_face_auto_skin(next);
+                self.face_swap_state = self.backend.face_swap_state();
+                self.note(
+                    if next { "Auto-match skin: On" } else { "Auto-match skin: Off" },
+                    Tone::Good,
+                );
+            }
+            Ctl::FaceCopyNpc => {
+                if let Some(reason) = self.face_swap_state.blocked_reason.clone() {
+                    self.note(&reason, Tone::Warn);
+                } else {
+                    self.clear_face_preview();
+                    match self.backend.copy_nearest_npc_face() {
+                        Ok(msg) => {
+                            self.unworn = true;
+                            self.worn_mark = false;
+                            self.face_swap_state = self.backend.face_swap_state();
+                            self.note(&msg, Tone::Good);
+                        }
+                        Err(err) => {
+                            self.face_swap_state = self.backend.face_swap_state();
+                            self.note(&err, Tone::Warn);
+                        }
+                    }
+                }
+            }
+            Ctl::FaceSearch => {
+                self.face_search_focus = true;
+                self.ctl_focus = Some(Ctl::FaceSearch);
+            }
+            Ctl::FaceFilter(f) => {
+                if self.face_filter != f {
+                    self.face_filter = f;
+                    self.scroll = 0.0;
+                    self.scroll_target = 0.0;
+                    self.face_card_focus = 0;
+                    self.clear_face_preview();
+                    self.dirty = true;
+                }
+            }
+            Ctl::FaceCard(idx) => {
+                self.activate_face_card(idx);
+            }
             Ctl::ModToggle => {
                 let on = !self.controls.mod_on;
                 self.backend.controls_mut().set_mod_on(on);
@@ -550,12 +622,23 @@ impl App {
                 }
                 self.note(&format!("Look {i} chosen{}", if on_now { "" } else { ", shown at the next load" }), Tone::Good);
             }
+            Ctl::LookStepper => {
+                let count = self.controls.look_count;
+                if count > 0 {
+                    let next = (self.controls.look + 1) % count;
+                    if self.backend.controls_mut().set_look(next) {
+                        self.unworn = true;
+                        self.worn_mark = false;
+                    }
+                    self.note(&format!("Look {next} chosen{}", if on_now { "" } else { ", shown at the next load" }), Tone::Good);
+                }
+            }
             Ctl::Wardrobe(m) => {
                 self.backend.controls_mut().set_wardrobe(m);
                 let text = match m {
-                    WardrobeMode::Off => "Wardrobe: always the chosen look".to_string(),
-                    WardrobeMode::Auto => "Wardrobe: the chosen look, until the game changes it".to_string(),
-                    WardrobeMode::On => "Wardrobe: the game's clothes always win".to_string(),
+                    WardrobeMode::Off => "Swapped model: always keep chosen look".to_string(),
+                    WardrobeMode::Auto => "Swapped model: keep through cutscenes, follow game changes".to_string(),
+                    WardrobeMode::On => "Swapped model: game's clothes always win".to_string(),
                 };
                 self.note(&text, Tone::Good);
             }
@@ -654,6 +737,90 @@ impl App {
             true
         } else {
             false
+        }
+    }
+
+    /// Directional navigation for `Character -> Face Swap`:
+    /// sub-tab pills -> toggles/actions -> search -> filter pills -> responsive card grid.
+    pub(super) fn nav_face_swap(&mut self, k: Key) {
+        let total = 1 + self.face_filtered.len();
+        let cols = self.geo.cols.max(1);
+        let cur = match self.ctl_focus {
+            Some(c @ (Ctl::CharSubTab(_) | Ctl::FaceAutoSkin | Ctl::FaceCopyNpc | Ctl::FaceSearch | Ctl::FaceFilter(_) | Ctl::FaceCard(_))) => c,
+            _ => {
+                self.ctl_focus = Some(Ctl::CharSubTab(CharacterSubTab::FaceSwap));
+                return;
+            }
+        };
+        let next = match (cur, k) {
+            (Ctl::CharSubTab(CharacterSubTab::Overview), Key::Right) => Ctl::CharSubTab(CharacterSubTab::FaceSwap),
+            (Ctl::CharSubTab(CharacterSubTab::FaceSwap), Key::Left) => Ctl::CharSubTab(CharacterSubTab::Overview),
+            (Ctl::CharSubTab(CharacterSubTab::Overview), Key::Down) => Ctl::FaceAutoSkin,
+            (Ctl::CharSubTab(CharacterSubTab::FaceSwap), Key::Down) => Ctl::FaceCopyNpc,
+
+            (Ctl::FaceAutoSkin, Key::Up) => Ctl::CharSubTab(CharacterSubTab::Overview),
+            (Ctl::FaceCopyNpc, Key::Up) => Ctl::CharSubTab(CharacterSubTab::FaceSwap),
+            (Ctl::FaceAutoSkin, Key::Right) => Ctl::FaceCopyNpc,
+            (Ctl::FaceCopyNpc, Key::Left) => Ctl::FaceAutoSkin,
+            (Ctl::FaceAutoSkin | Ctl::FaceCopyNpc, Key::Down) => Ctl::FaceSearch,
+
+            (Ctl::FaceSearch, Key::Up) => Ctl::FaceAutoSkin,
+            (Ctl::FaceSearch, Key::Down) => Ctl::FaceFilter(self.face_filter),
+
+            (Ctl::FaceFilter(_), Key::Up) => Ctl::FaceSearch,
+            (Ctl::FaceFilter(FaceFilter::All), Key::Right) => Ctl::FaceFilter(FaceFilter::Story),
+            (Ctl::FaceFilter(FaceFilter::Story), Key::Left) => Ctl::FaceFilter(FaceFilter::All),
+            (Ctl::FaceFilter(FaceFilter::Story), Key::Right) => Ctl::FaceFilter(FaceFilter::Ambient),
+            (Ctl::FaceFilter(FaceFilter::Ambient), Key::Left) => Ctl::FaceFilter(FaceFilter::Story),
+            (Ctl::FaceFilter(_), Key::Down) => Ctl::FaceCard(self.face_card_focus.min(total - 1)),
+
+            (Ctl::FaceCard(idx), Key::Left) => Ctl::FaceCard(idx.saturating_sub(1)),
+            (Ctl::FaceCard(idx), Key::Right) => Ctl::FaceCard((idx + 1).min(total - 1)),
+            (Ctl::FaceCard(idx), Key::Up) => {
+                if idx < cols {
+                    Ctl::FaceFilter(self.face_filter)
+                } else {
+                    Ctl::FaceCard(idx - cols)
+                }
+            }
+            (Ctl::FaceCard(idx), Key::Down) => Ctl::FaceCard((idx + cols).min(total - 1)),
+
+            _ => cur,
+        };
+        self.ctl_focus = Some(next);
+        if let Ctl::FaceCard(i) = next {
+            self.face_card_focus = i;
+            self.scroll_to_face_focus();
+        }
+    }
+
+    /// Click or Gamepad Accept on a Face Swap card (`0` = Stock Face, `1..` = catalog face).
+    pub(super) fn activate_face_card(&mut self, card_idx: usize) {
+        if let Some(reason) = self.face_swap_state.blocked_reason.clone() {
+            self.note(&reason, Tone::Warn);
+            return;
+        }
+        self.face_hover_pending = None;
+        self.face_preview_sent = None;
+        if card_idx == 0 {
+            self.backend.restore_stock_face();
+            self.unworn = true;
+            self.worn_mark = false;
+            self.face_swap_state = self.backend.face_swap_state();
+            self.note(&format!("Restored stock {} face", self.who().0), Tone::Good);
+            return;
+        }
+        let Some(entry) = self.face_result_entry(card_idx - 1).cloned() else {
+            return;
+        };
+        self.backend.select_face(entry.head_hash);
+        self.unworn = true;
+        self.worn_mark = false;
+        self.face_swap_state = self.backend.face_swap_state();
+        if entry.residency == FaceResidency::Pack {
+            self.note(&format!("Selected face: {} (loading pack...)", entry.name), Tone::Active);
+        } else {
+            self.note(&format!("Selected face: {}", entry.name), Tone::Good);
         }
     }
 
@@ -760,14 +927,35 @@ impl App {
             self.note("Reading the shared characters", Tone::Neutral);
             return;
         }
+        if a == LookAct::CopyCode {
+            self.confirm_delete = None;
+            let pick = self.saved.get(self.look_sel).cloned().unwrap_or_else(|| {
+                let name = if self.look_name.trim().is_empty() { next_look_name(&self.saved) } else { self.look_name.clone() };
+                let look = self.capture_live_appearance().unwrap_or_else(|| self.view.committed.clone());
+                (name, look)
+            });
+            self.note(&format!("Copying share code for {}", pick.0), Tone::Neutral);
+            self.copy_code_asked = Some(pick);
+            return;
+        }
+        if a == LookAct::PasteCode {
+            self.confirm_delete = None;
+            self.paste_code_asked = true;
+            self.note("Reading share code from clipboard", Tone::Neutral);
+            return;
+        }
+        if let LookAct::Scope(s) = a {
+            self.confirm_delete = None;
+            self.set_look_scope(s);
+            return;
+        }
         if a == LookAct::New {
             self.confirm_delete = None;
             self.do_save_new();
             return;
         }
         if a == LookAct::FullReset {
-            self.confirm_delete = None;
-            self.full_reset_look();
+            self.request_full_reset();
             return;
         }
         if a == LookAct::Overwrite {
@@ -781,18 +969,43 @@ impl App {
                 // a saved NPC's person is for Spawn; wearing the look never changes the lead's model
                 let mut look = look;
                 look.model = None;
+                self.confirm_delete = None;
                 self.full_reset = false;
-                self.set_look(look.clone(), true);
-                self.wear_state_reset();
-                self.unworn = true;
-                self.wearing = true;
-                self.worn_mark = false;
-                self.applied_look = Some(look.clone());
-                self.saved_host_baseline = Some(look.outfit.pieces().to_vec());
-                self.baseline = Some(look);
-                self.look_name = name;
-                self.dirty = true;
-                self.note("Look applied", Tone::Good);
+                let scope = self.look_scope;
+                match scope {
+                    LookScope::Outfit | LookScope::Whole => {
+                        self.set_look(look.clone(), true);
+                        self.wear_state_reset();
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look.clone(), scope));
+                        self.saved_host_baseline = Some(look.outfit.pieces().to_vec());
+                        self.baseline = Some(look);
+                        self.look_name = name;
+                        self.dirty = true;
+                        self.note(
+                            if scope == LookScope::Whole { "Whole look applied" } else { "Outfit applied" },
+                            Tone::Good,
+                        );
+                    }
+                    LookScope::Body => {
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look, LookScope::Body));
+                        self.dirty = true;
+                        self.note("Body sliders applied", Tone::Good);
+                    }
+                    LookScope::Face => {
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look, LookScope::Face));
+                        self.dirty = true;
+                        self.note("Face sliders applied", Tone::Good);
+                    }
+                }
             }
             LookAct::Delete => {
                 if self.confirm_delete != Some(self.look_sel) {
@@ -814,29 +1027,8 @@ impl App {
             }
             #[cfg(feature = "testkit")]
             LookAct::PhotoSpot => {}
-            LookAct::New | LookAct::Overwrite | LookAct::Export | LookAct::Import | LookAct::BugReport | LookAct::MoveUp | LookAct::MoveDown | LookAct::Spawn | LookAct::Rename | LookAct::DressTarget | LookAct::Wardrobe | LookAct::WardSlot(_) | LookAct::FullReset => {}
+            LookAct::Scope(_) | LookAct::New | LookAct::Overwrite | LookAct::Export | LookAct::Import | LookAct::CopyCode | LookAct::PasteCode | LookAct::BugReport | LookAct::MoveUp | LookAct::MoveDown | LookAct::Spawn | LookAct::Rename | LookAct::DressTarget | LookAct::Wardrobe | LookAct::WardSlot(_) | LookAct::FullReset => {}
         }
-    }
-
-    /// Full reset: the outfit the loaded save gave the character becomes the draft as Apply makes a saved look one. The
-    /// character changes only on Wear (owner 12-20), which also puts body, face, skin, eyes and hair colour back to the
-    /// character's own (the host, `take_full_reset`): "Not worn" leaves everything as it was.
-    pub(super) fn full_reset_look(&mut self) {
-        let Some(pieces) = self.save_look.clone() else {
-            self.note("Load a save to use Full reset", Tone::Warn);
-            return;
-        };
-        let mut look = Appearance::new();
-        look.outfit = cac_core::Outfit::from_pieces(pieces);
-        self.set_look(look.clone(), true);
-        self.wear_state_reset();
-        self.wearing = true;
-        self.applied_look = Some(look);
-        self.saved_host_baseline = None;
-        self.baseline = None;
-        self.full_reset = true;
-        self.dirty = true;
-        self.note("Your character's own look: Wear puts it on", Tone::Good);
     }
 
     pub(super) fn click(&mut self) {
@@ -844,9 +1036,42 @@ impl App {
         if hit != Hit::Search && hit != Hit::SearchX {
             self.search_focus = false;
         }
+        if hit != Hit::Ctl(Ctl::FaceSearch) && hit != Hit::FaceSearchX {
+            self.face_search_focus = false;
+        }
         match hit {
             Hit::Tab(i) => self.set_tab(TABS[i].0),
             Hit::Cam(a) => self.camera_action(a),
+            Hit::StudioBar(a) => {
+                match a {
+                    StudioBarAction::Camera(framing, back) => {
+                        self.studio_bar_state.framing = framing;
+                        self.studio_bar_state.back = back;
+                        self.studio_camera_ask = Some((framing, back));
+                        if self.studio_active {
+                            self.presenter.camera_mut().set_framing(framing);
+                            self.presenter.camera_mut().set_angle(if back {
+                                cac_core::camera::AnglePreset::Back
+                            } else {
+                                cac_core::camera::AnglePreset::Front
+                            });
+                        }
+                    }
+                    StudioBarAction::LightingNext | StudioBarAction::LightingPrev => {
+                        let next = if a == StudioBarAction::LightingNext {
+                            self.studio_bar_state.lighting.next()
+                        } else {
+                            self.studio_bar_state.lighting.prev()
+                        };
+                        self.studio_bar_state.lighting = next;
+                        cac_core::menu_settings::ui_set(
+                            cac_core::menu_settings::STUDIO_LIGHTING,
+                            f32::from(next.as_index()),
+                        );
+                    }
+                }
+                self.dirty = true;
+            }
             Hit::Btn(b) => self.press_btn(b),
             Hit::Search => self.search_focus = true,
             Hit::ChipScroll(d) => {
@@ -972,7 +1197,37 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Hit::Ctl(Ctl::LookStepper) => {
+                self.ctl_focus = Some(Ctl::LookStepper);
+                let at = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
+                let row = self.geo.ctl.iter().find(|(c, _)| *c == Ctl::LookStepper).map(|(_, r)| *r);
+                let n = self.controls.look_count;
+                if let (Some((x, y)), Some(r)) = (at, row) {
+                    if n > 0 {
+                        if let Some(d) = crate::settings_panel::stepper_click(r, x, y) {
+                            let cur = self.controls.look.min(n - 1);
+                            let next = if d < 0 { (cur + n - 1) % n } else { (cur + 1) % n };
+                            self.ctl_activate(Ctl::LookPick(next));
+                            return;
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
             Hit::Ctl(c) => self.ctl_activate(c),
+            Hit::FaceSearchX => {
+                self.face_search.clear();
+                self.face_search_focus = true;
+                self.scroll = 0.0;
+                self.scroll_target = 0.0;
+                self.face_card_focus = 0;
+                self.dirty = true;
+            }
+            Hit::FaceCard(idx) => {
+                self.ctl_focus = Some(Ctl::FaceCard(idx));
+                self.face_card_focus = idx;
+                self.activate_face_card(idx);
+            }
             Hit::GarmentDyeBtn => {
                 self.garment_dye_open = !self.garment_dye_open;
                 self.search_focus = false;
@@ -1047,7 +1302,7 @@ impl App {
         let raw_target = self.target_piece();
         let unloaded = raw_target.is_some_and(|p| self.unavailable.contains(&p.item));
         let unwearable_note = raw_target.and_then(|p| self.model_of_piece(p)).filter(|&m| models::is_unwearable_card(&self.models[m])).and_then(|m| self.models[m].note.clone());
-        let target = raw_target.filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.fits(m)));
+        let target = raw_target.filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.can_try_or_wear(m)));
         let why = if let Some(n) = unwearable_note.as_deref() { n } else if unloaded { cac_core::unavailable::NOTE } else { "Not compatible with this body" };
         if raw_target.is_some_and(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item)) && target.is_none() && self.note.as_ref().is_none_or(|n| n.0 != why) {
             self.note(why, Tone::Warn);

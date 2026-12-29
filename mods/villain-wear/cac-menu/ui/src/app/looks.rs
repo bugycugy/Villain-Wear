@@ -345,11 +345,6 @@ impl App {
         }
     }
 
-    /// Whether Full reset can load a look.
-    pub(crate) fn has_save_look(&self) -> bool {
-        self.save_look.is_some()
-    }
-
     /// Full reset's look is the draft (its preview dresses the outfit only: the rest changes on Wear).
     pub fn full_reset_pending(&self) -> bool {
         self.full_reset
@@ -360,9 +355,27 @@ impl App {
         std::mem::take(&mut self.full_reset)
     }
 
+    /// Active Saved Looks apply scope (`LookScope::Outfit` by default).
+    pub fn look_scope(&self) -> LookScope {
+        self.look_scope
+    }
+
+    /// Sets the Saved Looks apply scope.
+    pub fn set_look_scope(&mut self, s: LookScope) {
+        if self.look_scope != s {
+            self.look_scope = s;
+            self.dirty = true;
+        }
+    }
+
+    /// Returns a saved look applied from the Looks tab once along with its selected `LookScope`.
+    pub fn take_applied_look_scoped(&mut self) -> Option<(Appearance, LookScope)> {
+        self.applied_look.take()
+    }
+
     /// Returns a saved look applied from the Looks tab once so the host can dress it on the preview character.
     pub fn take_applied_look(&mut self) -> Option<Appearance> {
-        self.applied_look.take()
+        self.applied_look.take().map(|(a, _)| a)
     }
 
     /// The played model is not a player rig: wardrobe cards are greyed with a note (`foreign_note`).
@@ -376,16 +389,9 @@ impl App {
     /// A random hair colour on the copy (kept with Keep like any hair colour).
     pub(super) fn random_hair_colour(&mut self) {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let rnd = |k: u64, n: u64| cac_core::wardrobe_reset::random_index(n as usize, seed ^ k).unwrap_or(0) as i32;
-        // one of the title's hair colours (the hair panel's deck); a free colour only when the palette is not loaded
-        let deck: Vec<[u8; 3]> = self.fur_palettes.hair_deck().into_iter().flat_map(|(_, v)| v).map(|s| s.mid).collect();
-        let hair = match deck.get(rnd(10, deck.len().max(1) as u64) as usize) {
-            Some(c) => {
-                let (h, s, v) = cac_body_pure::haircol::hsv(c[0], c[1], c[2]);
-                cac_body_pure::haircol::HairCol { h, s, v, ..Default::default() }
-            }
-            None => cac_body_pure::haircol::HairCol { h: rnd(11, 360), s: 25 + rnd(12, 70), v: 20 + rnd(13, 75), ..Default::default() },
-        };
+        let swatches = cac_body_pure::haircol::SALON_SWATCHES;
+        let idx = cac_core::wardrobe_reset::random_index(swatches.len(), seed ^ 10).unwrap_or(0);
+        let hair = swatches[idx].to_haircol();
         let _ = cac_body_pure::haircol::ui_try(0, hair);
     }
 
@@ -461,14 +467,15 @@ impl App {
     /// The card's selected variation: the one chosen (chip, keys, a search that matched it), else the worn one, else the
     /// first visible variation. Hover, try-on and keep all use the exact item id of this variation.
     pub(crate) fn variant_of(&self, m: usize) -> usize {
-        let items = &self.models[m].items;
+        let model = &self.models[m];
+        let items = &model.items;
         let worn = self.equipped_variant(m);
-        // with nothing chosen, the first variation the title draws and loads (skipping hidden/unavailable/bare)
-        let first = || items.iter().position(|&i| !self.variant_hidden(i)).unwrap_or(0);
+        // with nothing chosen, the first variation the title draws and loads (skipping hidden/unavailable/bare/uncovered)
+        let first = || items.iter().position(|&i| !self.variant_hidden(model, i)).unwrap_or(0);
         self.variant_sel
             .get(&m)
             .copied()
-            .filter(|&v| v < items.len() && (Some(v) == worn || !self.variant_hidden(items[v])))
+            .filter(|&v| v < items.len() && (Some(v) == worn || !self.variant_hidden(model, items[v])))
             .or(worn)
             .unwrap_or_else(first)
             .min(items.len() - 1)
@@ -648,9 +655,9 @@ impl App {
     pub(crate) fn fits(&self, m: usize) -> bool {
         let model = &self.models[m];
         // the body worn now: the played model's when the lead plays another one
-        let body = self.played_body.unwrap_or(self.body);
+        let body = self.active_body();
         // a twin made for this body fits it (a twin for the other body does not)
-        if model.items.iter().any(|i| self.cross_fit[usize::from(body == Gender::Female)].contains(i)) {
+        if model.items.iter().any(|i| self.active_cross_fit().contains(i)) {
             return true;
         }
         // fur fits both bodies through its female versions (owner 12-11), except:
@@ -678,6 +685,15 @@ impl App {
         // the catalog knows each hairstyle's body; the game's own answer is asked once a session, so one early no hid a
         // good hairstyle until the next start (dexter, Frosty 12-23)
         model.gender.fits(body) && (hair || !model.items.iter().all(|i| self.refused.contains(i)))
+    }
+
+    /// True when the card can be previewed or worn on the current body. Turning off `Fits my body` unlocks
+    /// cross-gender hairstyles and facial hair even without the optional hair remesh pack (`villain-wear-meshpatch`),
+    /// while incompatible garments stay blocked.
+    pub(crate) fn can_try_or_wear(&self, m: usize) -> bool {
+        self.fits(m)
+            || (!self.fits_body
+                && matches!(self.models[m].category.as_str(), "Hairstyles" | "Facial Hair"))
     }
 
     /// The items the game refused for the loaded body (replaces the previous set; the grid rebuilds).
@@ -718,23 +734,33 @@ impl App {
         }
     }
 
-    /// Variations the host hides on this body (not drawn per the card capture, dropped, left off) leave their cards
-    /// entirely: no swatch, no hover, no strip, no Random (owner 12-17: "they should be ENTIRELY hidden"). A worn one
-    /// stays so it can be taken off; "Show unnamed" puts them all back. A card with every variation hidden is hidden
-    /// whole (`is_hidden`).
+    /// Variations the host hides on this body (not drawn per the card capture, dropped, left off, or unremeshed on a
+    /// cross-fit-only card) leave their cards entirely: no swatch, no hover, no strip, no Random (owner 12-17: "they
+    /// should be ENTIRELY hidden"). A worn one stays so it can be taken off; "Show unnamed" puts dropped ones back
+    /// (bare and uncovered cross-fit variations stay hidden). A card with every variation hidden is hidden whole (`is_hidden`).
     pub(super) fn prune_hidden_variations(&mut self) {
         self.restore_pruned();
         let hide_bare = !cac_core::addon::is_loaded();
         let hide_dropped = !self.show_unnamed && !self.hidden.is_empty();
-        if !hide_bare && !hide_dropped {
+        let hide_cross_fit = !self.active_cross_fit().is_empty();
+        if !hide_bare && !hide_dropped && !hide_cross_fit {
             return;
         }
         let worn = self.equipped_items();
-        let is_pruned = |x: u32| (hide_bare && cac_core::bare::shows_nudity(x)) || (hide_dropped && self.hidden.contains(&x));
         let mut pruned_any = false;
         for i in 0..self.models.len() {
             let m = &self.models[i];
-            if models::is_reset_card(m) || !m.items.iter().any(|&x| is_pruned(x)) {
+            if models::is_reset_card(m) {
+                continue;
+            }
+            let cross_fit_only = hide_cross_fit && self.is_cross_fit_card(m);
+            let cf = self.active_cross_fit();
+            let is_pruned = |x: u32| {
+                (hide_bare && cac_core::bare::shows_nudity(x))
+                    || (hide_dropped && self.hidden.contains(&x))
+                    || (cross_fit_only && !cf.contains(&x))
+            };
+            if !m.items.iter().any(|&x| is_pruned(x)) {
                 continue;
             }
             let keep: Vec<usize> = (0..m.items.len()).filter(|&v| !is_pruned(m.items[v]) || worn.contains(&m.items[v])).collect();
@@ -776,7 +802,7 @@ impl App {
             .models
             .iter()
             .enumerate()
-            .map(|(i, m)| self.in_area(m, area) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(m) && !self.unavailable_hidden(m))
+            .map(|(i, m)| self.in_area(m, area) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(i) && !self.unavailable_hidden(m))
             .collect();
         let mut chip_names: Vec<String> = Vec::new();
         let mut chip_n: Vec<usize> = Vec::new();

@@ -9,8 +9,10 @@
 #![allow(non_snake_case, static_mut_refs, clippy::all)]
 
 pub(crate) mod hook;
-mod menu;
+pub(crate) mod menu;
 pub(crate) mod mem;
+pub(crate) mod profile;
+pub(crate) mod registry;
 pub(crate) mod roster;
 pub(crate) mod settings;
 pub(crate) mod wears;
@@ -101,6 +103,7 @@ pub fn start(data_dir: PathBuf, game: usize) -> bool {
                 if STOP.load(Acquire) || crate::stopping() {
                     return;
                 }
+                profile::worker_tick();
                 wears::body_give_back(None, true);
                 for _ in 0..10 {
                     if STOP.load(Acquire) || crate::stopping() {

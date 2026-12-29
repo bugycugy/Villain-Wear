@@ -53,6 +53,55 @@ fn bone(h: H, id: u32, near: [f32; 3]) -> Option<[f32; 3]> {
     (p.iter().all(|v| v.is_finite()) && d2 < 2.5 * 2.5 && d2 > 0.0).then_some(p)
 }
 
+/// Live preview-copy head pose for Sims 4 face sculpt: exact `FB_L_EYEBALL` / `FB_R_EYEBALL` / `SKEL_HEAD` /
+/// `SKEL_NECK1` world bone frame when available, falling back to `SKEL_HEAD` + `SKEL_NECK1`/`SKEL_SPINE3` +
+/// `SKEL_L_UPPERARM`/`SKEL_R_UPPERARM` (matching `face_sculpt.rs`) for NPCs/Jason without eyeball bones,
+/// and finally `(origin, ped_heading)`.
+pub(crate) fn head_pose(h: H, ped_heading: f32) -> Option<LiveHeadPose> {
+    let at = v3(&invoke(GET_ENTITY_COORDS, &[h.0, h.1, 0])?);
+    if !at.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let hd = bone(h, SKEL_HEAD, at);
+    let nk = bone(h, SKEL_NECK1, at);
+    if let (Some(el), Some(er), Some(hd), Some(nk)) = (
+        bone(h, FB_L_EYEBALL, at),
+        bone(h, FB_R_EYEBALL, at),
+        hd,
+        nk,
+    ) {
+        if let Some(p) = cac_body_pure::face_mesh::PedPose::from_bones(el, er, hd, nk) {
+            return Some(LiveHeadPose::Bones(p));
+        }
+    }
+    if let (Some(la), Some(ra), Some(hd_p), Some(nk_p)) = (
+        bone(h, SKEL_L_UPPERARM, at),
+        bone(h, SKEL_R_UPPERARM, at),
+        hd,
+        nk.or_else(|| bone(h, cac_body_pure::face::joaat("skel_spine3"), at)),
+    ) {
+        if let Some(p) = cac_body_pure::face_mesh::PedPose::from_arms(la, ra, hd_p, nk_p) {
+            return Some(LiveHeadPose::Bones(p));
+        }
+    }
+    Some(LiveHeadPose::Entity { origin: at, heading: ped_heading })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LiveHeadPose {
+    Bones(cac_body_pure::face_mesh::PedPose),
+    Entity { origin: [f32; 3], heading: f32 },
+}
+
+impl LiveHeadPose {
+    pub fn resolve(self, lm: &cac_body_pure::face_mesh::Landmarks) -> cac_body_pure::face_mesh::PedPose {
+        match self {
+            LiveHeadPose::Bones(p) => p,
+            LiveHeadPose::Entity { origin, heading } => cac_body_pure::face_mesh::PedPose::from_entity(origin, heading, lm),
+        }
+    }
+}
+
 /// The lower of the ped's two foot bones, world place (script thread). None: not readable.
 fn lower_foot(h: H) -> Option<[f32; 3]> {
     let at = v3(&invoke(GET_ENTITY_COORDS, &[h.0, h.1, 0])?);
@@ -101,6 +150,8 @@ const SKEL_L_FOOT: u32 = 0x3EC3BB37;
 const SKEL_R_FOOT: u32 = 0xAFCE3373;
 const SKEL_L_HAND: u32 = 0xA49BBD43;
 const SKEL_R_HAND: u32 = 0xB35ABA83;
+const SKEL_L_UPPERARM: u32 = 0x3363_E579;
+const SKEL_R_UPPERARM: u32 = 0x0295_D8F8;
 const SKEL_L_FOREARM: u32 = 0x052EA8FA;
 const EARRIG_L_LOBE: u32 = 0xD72E561E;
 const EARRIG_R_LOBE: u32 = 0x3C93EA81;
@@ -347,7 +398,12 @@ where
         }
         // card capture: full head-to-toe framing so Outfit and full-suit cards show the entire outfit
         View::Whole if capture_centred && !parlor_capture => (up(pelvis(), -0.02), front, deg(6.0), 3.65, 0.25),
-        View::Whole => (up(pelvis(), -0.05), front, deg(6.0), 3.7, 0.25),
+        View::Whole => {
+            // Modmee 0.43.7 creator.inc:10535: scale whole-body distance for taller models so head-to-toe always fits.
+            let (hb, pv) = (head_b(), pelvis());
+            let tall = ((hb[2] - pv[2]) / 0.64).clamp(1.0, 1.6);
+            (up(pv, -0.05), front, deg(6.0), 3.7 * tall, 0.25)
+        }
         View::Legs => {
             let pv = pelvis();
             let ft = match (bone_pos(SKEL_L_FOOT), bone_pos(SKEL_R_FOOT)) {

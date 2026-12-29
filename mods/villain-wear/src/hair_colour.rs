@@ -272,8 +272,15 @@ struct St {
     fights: u32,
     writes: u32,
     writes_since: u64,
+    last_worn: [hc::Spec; hc::LEADS],
+    worn_changed_at: u64,
     last_lead: [Option<usize>; 2],
     active_key: [u64; hc::LEADS],
+    /// Cached hair-colour file for Model Browser previews (`previewing_other_model`), avoiding 100 ms disk reads.
+    preview_look: Option<(u64, hc::LeadLook)>,
+    /// Stock hair colour set name last seen on each lead's world ped per target: fallback when a newly spawned
+    /// copy/mirror inherits our already-dyed set name and lacks its own handle entry in `orig`.
+    lead_orig: [[Option<u32>; hc::TARGETS]; hc::LEADS],
     last_player: usize,
     last_copy: usize,
     /// The player's model when the twin lists were built: a model swap makes them stale.
@@ -398,9 +405,12 @@ fn make(base: usize, st: &mut St, slot: usize, t: usize, c: &hc::HairCol) -> Res
 
 /// One ped: every strand hair of a coloured target names our set; hair of a target turned off gets the game's name
 /// back. Returns the writes made.
-fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now: u64, who: &str) -> u32 {
+#[allow(clippy::too_many_arguments)]
+fn apply(base: usize, st: &mut St, ped: usize, slot: usize, lead: usize, spec: &hc::Spec, now: u64, who: &str) -> u32 {
+    let lead_idx = lead.min(hc::LEADS - 1);
+    let has_fallback = matches!(who, "copy" | "mirror" | "parlor") && st.lead_orig[lead_idx].iter().any(Option::is_some);
     // no target coloured and no original name remembered: nothing below can write, so the hair walk is skipped
-    if st.orig.is_empty() && !spec.iter().any(|t| t.on) {
+    if st.orig.is_empty() && !has_fallback && !spec.iter().any(|t| t.on) {
         return 0;
     }
     let ours = ours_sets();
@@ -420,6 +430,9 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
             let Some(cur) = rd32(at) else { continue };
             let want_ours = spec[h.target].on && st.made[slot][h.target].is_some();
             let mine = set_of(slot, h.target);
+            if !ours.contains(&cur) && matches!(who, "player" | "partner") {
+                st.lead_orig[lead_idx][h.target] = Some(cur);
+            }
             if want_ours {
                 if cur == mine {
                     continue;
@@ -428,7 +441,10 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
                     let o = st.orig.entry(h.handle).or_insert(Orig { name: cur, back: hc::Back::default() });
                     if o.name != cur {
                         o.name = cur; // the game gave a new look its own name: that is the one to restore
-                    } else if o.back.again(now) {
+                    } else if !crate::preview_copy::WANT.load(Relaxed)
+                        && now.saturating_sub(st.worn_changed_at) >= 3_000
+                        && o.back.again(now)
+                    {
                         st.fights += 1;
                         st.rest_until = now + hc::REST_MS;
                         note_with("refused", || format!("{who}: the game kept putting its own colour back (fight {})", st.fights));
@@ -440,10 +456,15 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
                     note_with("set", || format!("{who} target {} hair {:08x} set {mine:08x}", h.target, h.handle));
                 }
             } else if ours.contains(&cur) {
-                if let Some(o) = st.orig.get(&h.handle) {
-                    if poke(at, &o.name.to_le_bytes()) {
+                let restore_name = st
+                    .orig
+                    .get(&h.handle)
+                    .map(|o| o.name)
+                    .or_else(|| matches!(who, "copy" | "mirror" | "parlor").then(|| st.lead_orig[lead_idx][h.target]).flatten());
+                if let Some(name) = restore_name {
+                    if poke(at, &name.to_le_bytes()) {
                         writes += 1;
-                        note_with("restored", || format!("{who} target {} hair {:08x} set {:08x}", h.target, h.handle, o.name));
+                        note_with("restored", || format!("{who} target {} hair {:08x} set {name:08x}", h.target, h.handle));
                     }
                 }
             }
@@ -461,30 +482,47 @@ fn char_file_name(lead: usize, key: u64) -> String {
     }
 }
 
-fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
+fn load_char_look_in(dir: Option<&std::path::Path>, lead: usize, key: u64) -> hc::LeadLook {
     let fname = char_file_name(lead, key);
-    let text = crate::beside(&fname)
+    let text = dir
+        .map(|d| d.join(&fname))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .filter(|t| t.len() < 64 * 1024);
     if let Some(t) = text {
-        let (l, bad) = hc::lead_from_text(&t);
+        let (mut l, bad) = hc::lead_from_text(&t);
         if bad > 0 {
             note_with("refused", || format!("{}: {bad} unreadable lines in {fname}", hc::lead_name(lead)));
         }
+        // Only committed `worn` hair colours survive across sessions; stale un-worn `kept` entries
+        // from older files must never desync menu preview vs world.
+        l.kept = l.worn;
         l
     } else {
         hc::LeadLook::default()
     }
 }
 
-fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
+    load_char_look_in(crate::data_dir(), lead, key)
+}
+
+fn save_char_look_in(dir: Option<&std::path::Path>, lead: usize, key: u64, l: &hc::LeadLook) {
+    if key == 0 {
+        return;
+    }
     let fname = char_file_name(lead, key);
-    if let Some(p) = crate::beside(&fname) {
+    if let Some(p) = dir.map(|d| d.join(&fname)) {
+        // Persist only committed `worn` hair colours so transient un-worn `kept` menu edits never hit disk.
+        let synced = hc::LeadLook { kept: l.worn, worn: l.worn };
         let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, hc::lead_to_text(l)).is_ok() {
+        if std::fs::write(&tmp, hc::lead_to_text(&synced)).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
+}
+
+fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+    save_char_look_in(crate::data_dir(), lead, key, l);
 }
 
 fn load_files(st: &mut St) {
@@ -493,30 +531,36 @@ fn load_files(st: &mut St) {
         let key = if lead == hc::LUCIA { hc::LUCIA_MODEL } else { hc::JASON_MODEL };
         st.active_key[lead] = key;
         g.leads[lead] = load_char_look(lead, key);
+        st.last_worn[lead] = g.leads[lead].worn;
     }
     g.loaded = true;
     st.saved_rev = g.rev;
     st.loaded = true;
 }
 
-fn save_files(st: &mut St, now: u64) {
+/// Persists only leads whose committed `worn` look changed since last save. Transient `kept`-only
+/// menu edits still advance `saved_rev` (letting `tick()` wake immediately without disk writes).
+/// Returns `true` when any lead's `worn` look changed and was saved.
+fn save_files(st: &mut St) -> bool {
     let (rev, leads) = {
         let g = hc::lock();
         (g.rev, g.leads)
     };
     if rev == st.saved_rev {
         st.dirty_at = None;
-        return;
+        return false;
     }
-    let at = *st.dirty_at.get_or_insert(now);
-    if now.saturating_sub(at) < 500 {
-        return;
-    }
+    let mut worn_saved = false;
     for (lead, l) in leads.iter().enumerate() {
-        save_char_look(lead, st.active_key[lead], l);
+        if l.worn != st.last_worn[lead] {
+            st.last_worn[lead] = l.worn;
+            save_char_look(lead, st.active_key[lead], l);
+            worn_saved = true;
+        }
     }
     st.saved_rev = rev;
     st.dirty_at = None;
+    worn_saved
 }
 
 /// Owner 12-12 ("the custom hair color still takes a second or two to load in"): the colour goes on this long after a
@@ -974,6 +1018,46 @@ fn probe_stock_set(base: usize, item: u32, set: u32) {
     }
 }
 
+/// Menu closed: reverts any un-worn `trial`/`kept` edits back to `worn` and resets the flicker guard
+/// so a post-close Wear redress never counts as a fight.
+pub fn on_menu_closed() {
+    hc::revert_unworn_all();
+    let mut clear_reason = false;
+    {
+        let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            let now = crate::preview_copy::now_ms();
+            clear_reason = st.ready && st.fights >= hc::FIGHTS_MAX;
+            st.worn_changed_at = now;
+            st.writes = 0;
+            st.writes_since = now;
+            st.fights = 0;
+            st.rest_until = 0;
+            for o in st.orig.values_mut() {
+                o.back = hc::Back::default();
+            }
+        }
+    }
+    if clear_reason {
+        hc::lock().reason.clear();
+    }
+}
+
+/// Called when Wear dresses the player or Protagonist Swap switches characters: resets the flicker
+/// guard window and per-hair counters so rebuilding hair objects never trips a 30 s fight reset.
+pub fn note_player_dressed() {
+    let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = guard.as_mut() {
+        let now = crate::preview_copy::now_ms();
+        st.worn_changed_at = now;
+        st.writes = 0;
+        st.writes_since = now;
+        for o in st.orig.values_mut() {
+            o.back = hc::Back::default();
+        }
+    }
+}
+
 /// Save-load teardown: drops cached twin ped pointers and per-session hair handle maps before the title frees them.
 pub fn on_save_load() {
     let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
@@ -998,11 +1082,21 @@ pub fn on_save_load() {
         st.zone_err_noted.clear();
         // Force next tick to reload lead hair colours from disk so a previous session's NPC swap never leaks onto a lead.
         st.active_key = [0, 0];
+        st.preview_look = None;
+        st.lead_orig = [[None; hc::TARGETS]; hc::LEADS];
         st.fights = 0;
         st.rest_until = 0;
+        st.writes = 0;
+        st.writes_since = 0;
+        st.last_worn = [hc::empty_spec(); hc::LEADS];
+        st.worn_changed_at = 0;
         st.sig = 0;
         st.still_since = 0;
     }
+    let mut g = hc::lock();
+    g.leads = [hc::LeadLook::default(); hc::LEADS];
+    g.trial = None;
+    g.edit_lead = None;
 }
 
 pub fn tick() {
@@ -1029,8 +1123,12 @@ pub fn tick() {
         fights: 0,
         writes: 0,
         writes_since: 0,
+        last_worn: [hc::empty_spec(); hc::LEADS],
+        worn_changed_at: 0,
         last_lead: [None, None],
         active_key: [hc::JASON_MODEL, hc::LUCIA_MODEL],
+        preview_look: None,
+        lead_orig: [[None; hc::TARGETS]; hc::LEADS],
         last_player: 0,
         last_copy: 0,
         last_player_model: 0,
@@ -1080,7 +1178,6 @@ pub fn tick() {
     if st.ready && now < st.next_try && st.dirty_at.is_none() && hc::lock().rev == st.saved_rev {
         return;
     }
-    save_files(st, now);
     // the colour tables are watched for stillness during the load too (reads only), so the colour can go on as soon
     // as the screen opens
     if !st.ready && now >= st.next_try {
@@ -1124,13 +1221,13 @@ pub fn tick() {
             }
         }
     }
-    if now < st.next_try {
+    if now < st.next_try && st.dirty_at.is_none() {
         let cur_rev = hc::lock().rev;
         if cur_rev == st.saved_rev {
             return;
         }
     }
-    st.next_try = now + 100;
+    st.next_try = now + if crate::preview_copy::WANT.load(Relaxed) { 50 } else { 100 };
     let copy = crate::preview_copy::COPY_PED.load(Acquire);
     let parlor = crate::preview_copy::PARLOR_PED.load(Acquire);
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
@@ -1162,18 +1259,21 @@ pub fn tick() {
         })
     };
     let player_model = now_model;
+    let copy_is_lead = copy != 0 && copy != player && crate::preview_copy::is_lead_copy(copy);
     let copy_lead = (copy != 0 && copy != player).then(|| lead_of(copy, crate::probe_logic::edited_body())).flatten();
     let player_lead = (player != 0).then(|| lead_of(player, crate::add_items::player_body())).flatten();
-    // Each character (story-cast swap or NPC model swap) keeps its own hair-colour file instead of inheriting the
-    // lead's custom colour values.
-    let resolve_key = |ped: usize, lead: usize| -> u64 {
+    let pswap_key = |lead: usize| -> u64 {
+        let pswap_lead = if lead == hc::LUCIA { 0 } else { 1 };
+        let pk = crate::pswap::settings::character(pswap_lead).key;
+        let def = if lead == hc::LUCIA { hc::LUCIA_MODEL } else { hc::JASON_MODEL };
+        if pk != 0 && !crate::pswap::settings::restore() { pk } else { def }
+    };
+    // Each character (story-cast swap or NPC model swap) keeps its own hair-colour file.
+    // Stock-lead previews in Model Browser (`!is_lead_copy`) keep their stock model key instead of being overwritten by pswap.
+    let resolve_key = |ped: usize, lead: usize, allow_pswap: bool| -> u64 {
         let mut ck = model_of(ped).unwrap_or(0);
-        if ck == 0 || ck == hc::LUCIA_MODEL || ck == hc::JASON_MODEL {
-            let pswap_lead = if lead == hc::LUCIA { 0 } else { 1 };
-            let pk = crate::pswap::settings::character(pswap_lead).key;
-            if pk != 0 && !crate::pswap::settings::restore() {
-                ck = pk;
-            }
+        if allow_pswap && (ck == 0 || ck == hc::LUCIA_MODEL || ck == hc::JASON_MODEL) {
+            ck = pswap_key(lead);
         }
         if ck == 0 {
             if lead == hc::LUCIA { hc::LUCIA_MODEL } else { hc::JASON_MODEL }
@@ -1181,32 +1281,6 @@ pub fn tick() {
             ck
         }
     };
-    let mut target_keys = st.active_key;
-    if let Some(l) = player_lead {
-        target_keys[l] = resolve_key(player, l);
-    }
-    if let Some(l) = copy_lead {
-        target_keys[l] = resolve_key(copy, l);
-    }
-    if target_keys != st.active_key {
-        let mut g = hc::lock();
-        if g.rev != st.saved_rev {
-            for (i, l) in g.leads.iter().enumerate() {
-                save_char_look(i, st.active_key[i], l);
-            }
-            st.saved_rev = g.rev;
-            st.dirty_at = None;
-        }
-        for l in 0..hc::LEADS {
-            if target_keys[l] != st.active_key[l] {
-                st.active_key[l] = target_keys[l];
-                g.leads[l] = load_char_look(l, target_keys[l]);
-                if g.edit_lead == Some(l) {
-                    g.trial = None;
-                }
-            }
-        }
-    }
     let partner = match player_model {
         hc::LUCIA_MODEL => Some((hc::JASON, hc::JASON_MODEL)),
         hc::JASON_MODEL => Some((hc::LUCIA, hc::LUCIA_MODEL)),
@@ -1216,18 +1290,130 @@ pub fn tick() {
             _ => None,
         },
     };
-    let (copy_spec, player_spec, partner_spec) = {
+    let player_key = player_lead.map(|l| resolve_key(player, l, true));
+    let partner_key = partner.map(|(ol, _)| pswap_key(ol));
+    let copy_key = copy_lead.map(|l| resolve_key(copy, l, copy_is_lead));
+    let target_keys = next_active_keys(
+        st.active_key,
+        player_lead,
+        player_key,
+        partner.map(|(ol, _)| ol),
+        partner_key,
+        copy_lead,
+        copy_key,
+        copy_is_lead,
+    );
+    if target_keys != st.active_key || st.active_key.iter().any(|&k| k == 0) {
         let mut g = hc::lock();
-        if g.edit_lead != copy_lead {
-            g.edit_lead = copy_lead;
-            g.trial = None;
+        for (i, l) in g.leads.iter().enumerate() {
+            if st.active_key[i] != 0 && l.worn != st.last_worn[i] {
+                save_char_look(i, st.active_key[i], l);
+                st.last_worn[i] = l.worn;
+            }
         }
+        if g.rev != st.saved_rev {
+            st.saved_rev = g.rev;
+            st.dirty_at = None;
+        }
+        let mut switched = false;
+        for l in 0..hc::LEADS {
+            let next_k = if target_keys[l] != 0 {
+                target_keys[l]
+            } else {
+                pswap_key(l)
+            };
+            if next_k != st.active_key[l] {
+                switched = true;
+                st.active_key[l] = next_k;
+                st.lead_orig[l] = [None; hc::TARGETS];
+                g.leads[l] = load_char_look(l, next_k);
+                st.last_worn[l] = g.leads[l].worn;
+                if g.edit_lead == Some(l) || g.trial.is_some_and(|(tl, _)| tl == l) {
+                    g.trial = None;
+                }
+            }
+        }
+        if switched {
+            if st.ready && st.fights >= hc::FIGHTS_MAX {
+                g.reason.clear();
+            }
+            st.worn_changed_at = now;
+            st.writes = 0;
+            st.writes_since = now;
+            st.fights = 0;
+            st.rest_until = 0;
+            for o in st.orig.values_mut() {
+                o.back = hc::Back::default();
+            }
+        }
+    }
+    let saved_worn = save_files(st);
+    // Any non-lead copy (Model Browser Kind::Stand / Create / Nearest) or a same-lead model mismatch previews
+    // through cached `preview_look` without touching either lead's `active_key` or `g.leads`.
+    let previewing_other_model = copy_lead.is_some()
+        && (!copy_is_lead || (copy_lead == player_lead && copy_key != player_key));
+    let preview_spec = if previewing_other_model {
+        match (copy_lead, copy_key) {
+            (Some(l), Some(ck)) => {
+                let look = match st.preview_look {
+                    Some((k, look)) if k == ck => look,
+                    _ => {
+                        let look = load_char_look(l, ck);
+                        st.preview_look = Some((ck, look));
+                        look
+                    }
+                };
+                Some(look.kept)
+            }
+            _ => None,
+        }
+    } else {
+        st.preview_look = None;
+        None
+    };
+    let (copy_spec, player_spec, partner_spec, worn_changed) = {
+        let mut g = hc::lock();
+        let edit = if previewing_other_model { None } else { copy_lead };
+        if g.edit_lead != edit {
+            g.edit_lead = edit;
+            if edit.is_some_and(|l| g.trial.is_some_and(|(tl, _)| tl != l)) {
+                g.trial = None;
+            }
+        }
+        let mut worn_changed = saved_worn;
+        for l in 0..hc::LEADS {
+            if g.leads[l].worn != st.last_worn[l] {
+                st.last_worn[l] = g.leads[l].worn;
+                worn_changed = true;
+                save_char_look(l, st.active_key[l], &g.leads[l]);
+            }
+        }
+        if worn_changed {
+            st.saved_rev = g.rev;
+            st.dirty_at = None;
+        }
+        let cspec = if previewing_other_model {
+            preview_spec
+        } else {
+            copy_lead.map(|l| g.wanted(true, l))
+        };
         (
-            copy_lead.map(|l| g.wanted(true, l)),
+            cspec,
             player_lead.map(|l| g.wanted(false, l)),
             partner.map(|(ol, _)| g.wanted(false, ol)),
+            worn_changed,
         )
     };
+    if worn_changed {
+        st.worn_changed_at = now;
+        st.rest_until = 0;
+        st.fights = 0;
+        st.writes = 0;
+        st.writes_since = now;
+        for o in st.orig.values_mut() {
+            o.back = hc::Back::default();
+        }
+    }
     if st.last_lead != [copy_lead, player_lead] {
         st.last_lead = [copy_lead, player_lead];
         note_with("peds", || format!("copy lead {copy_lead:?} player lead {player_lead:?}"));
@@ -1237,21 +1423,21 @@ pub fn tick() {
         // resting after a fight (Modmee: all hair and dyed fur strands get the title's own colour meanwhile)
         let off: hc::Spec = [hc::HairCol::default(); hc::TARGETS];
         if let Some(l) = copy_lead {
-            apply(base, st, copy, hc::slot_of(true, l), &off, now, "copy");
+            apply(base, st, copy, hc::slot_of(true, l), l, &off, now, "copy");
         }
         if copy != 0 {
             restore_mask_fur(base, st, copy);
         }
         if let Some((is_copy, l)) = parlor_tgt {
-            apply(base, st, parlor, hc::slot_of(is_copy, l), &off, now, "parlor");
+            apply(base, st, parlor, hc::slot_of(is_copy, l), l, &off, now, "parlor");
         }
         if let Some(l) = player_lead {
-            apply(base, st, player, hc::slot_of(false, l), &off, now, "player");
+            apply(base, st, player, hc::slot_of(false, l), l, &off, now, "player");
             // Modmee haircol_game.inc:897-913 hc_sweep(true): all hair gets the game's colour, mirrors included
             let twins = std::mem::take(&mut st.twins);
             for &p in &twins {
                 if p != parlor {
-                    apply(base, st, p, hc::slot_of(false, l), &off, now, "mirror");
+                    apply(base, st, p, hc::slot_of(false, l), l, &off, now, "mirror");
                 }
             }
             st.twins = twins;
@@ -1268,7 +1454,7 @@ pub fn tick() {
             let ptwins = std::mem::take(&mut st.partner_twins);
             for &p in &ptwins {
                 if p != parlor {
-                    apply(base, st, p, hc::slot_of(false, other_lead), &off, now, "partner");
+                    apply(base, st, p, hc::slot_of(false, other_lead), other_lead, &off, now, "partner");
                 }
             }
             st.partner_twins = ptwins;
@@ -1285,15 +1471,16 @@ pub fn tick() {
     }
     let mut w = 0;
     if let (Some(l), Some(spec)) = (copy_lead, copy_spec) {
-        w += apply(base, st, copy, hc::slot_of(true, l), &spec, now, "copy");
+        w += apply(base, st, copy, hc::slot_of(true, l), l, &spec, now, "copy");
     }
     if let Some((is_copy, l)) = parlor_tgt {
         if let Some(spec) = if is_copy { copy_spec } else { player_spec } {
-            w += apply(base, st, parlor, hc::slot_of(is_copy, l), &spec, now, "parlor");
+            w += apply(base, st, parlor, hc::slot_of(is_copy, l), l, &spec, now, "parlor");
         }
     }
-    // Refresh same-model player twins (mirrors / cutscene clones) and partner lead peds every 500 ms,
-    // only when custom hair colour or dyed fur strands are actually active (avoids idle double ped-pool scans).
+    // Refresh same-model player twins (mirrors / cutscene clones — leads only so swapping to an ambient NPC model
+    // never dyes street NPCs!) and partner lead peds every 500 ms.
+    let is_lead_model = matches!(player_model, hc::LUCIA_MODEL | hc::JASON_MODEL);
     let need_twins = player_spec.is_some_and(|s| hc::spec_any(&s))
         || !st.orig.is_empty()
         || !st.mask_orig.is_empty()
@@ -1301,7 +1488,7 @@ pub fn tick() {
     let need_partner = partner_spec.is_some_and(|s| hc::spec_any(&s)) || !st.orig.is_empty();
     if now >= st.twins_at {
         st.twins_at = now + 500;
-        if need_twins && player_model != 0 {
+        if need_twins && is_lead_model {
             st.twins = crate::preview_copy::peds_of_model(base, player_model);
             st.twins.retain(|p| *p != player && *p != copy && *p != parlor && !crate::preview_copy::is_our_ped(*p));
         } else {
@@ -1317,23 +1504,24 @@ pub fn tick() {
         }
     }
     if let (Some(l), Some(spec)) = (player_lead, player_spec) {
-        w += apply(base, st, player, hc::slot_of(false, l), &spec, now, "player");
+        w += apply(base, st, player, hc::slot_of(false, l), l, &spec, now, "player");
         if !st.twins.is_empty() {
             let twins = std::mem::take(&mut st.twins);
             for &p in &twins {
                 if p != parlor {
-                    w += apply(base, st, p, hc::slot_of(false, l), &spec, now, "mirror");
+                    w += apply(base, st, p, hc::slot_of(false, l), l, &spec, now, "mirror");
                 }
             }
             st.twins = twins;
         }
     }
     if let (Some((other_lead, _)), Some(other_spec)) = (partner, partner_spec) {
-        if hc::spec_any(&other_spec) && !st.partner_twins.is_empty() {
+        // Also run restore pass on partner_twins when !spec_any(&other_spec) while !st.orig.is_empty()
+        if (hc::spec_any(&other_spec) || !st.orig.is_empty()) && !st.partner_twins.is_empty() {
             let ptwins = std::mem::take(&mut st.partner_twins);
             for &p in &ptwins {
                 if p != parlor {
-                    w += apply(base, st, p, hc::slot_of(false, other_lead), &other_spec, now, "partner");
+                    w += apply(base, st, p, hc::slot_of(false, other_lead), other_lead, &other_spec, now, "partner");
                 }
             }
             st.partner_twins = ptwins;
@@ -1362,7 +1550,7 @@ pub fn tick() {
         }
         st.twins = twins;
     }
-    if crate::vise_link::cutscene_playing() {
+    if crate::vise_link::cutscene_playing() || now.saturating_sub(st.worn_changed_at) < 3_000 {
         st.writes = 0;
         st.writes_since = now;
     } else {
@@ -1379,6 +1567,38 @@ pub fn tick() {
         // them lost the names of hairs still wearing our set, so those were never restored (findings/EH P1 1).
         st.orig.retain(|h, _| inst(base, *h).is_some());
     }
+}
+
+/// Computes the next `active_key` pair without letting a Model Browser preview on `copy`
+/// (`copy_is_lead == false`) clobber either `player`'s or `partner`'s active key.
+#[allow(clippy::too_many_arguments)]
+fn next_active_keys(
+    current: [u64; hc::LEADS],
+    player_lead: Option<usize>,
+    player_key: Option<u64>,
+    partner_lead: Option<usize>,
+    partner_key: Option<u64>,
+    copy_lead: Option<usize>,
+    copy_key: Option<u64>,
+    copy_is_lead: bool,
+) -> [u64; hc::LEADS] {
+    let mut next = current;
+    if let (Some(l), Some(k)) = (player_lead, player_key) {
+        next[l] = k;
+    }
+    if let (Some(l), Some(k)) = (partner_lead, partner_key) {
+        if player_lead != Some(l) {
+            next[l] = k;
+        }
+    }
+    if copy_is_lead {
+        if let (Some(l), Some(k)) = (copy_lead, copy_key) {
+            if player_lead != Some(l) {
+                next[l] = k;
+            }
+        }
+    }
+    next
 }
 
 /// Which `(is_copy_slot, lead)` `PARLOR_PED` uses when it is a distinct live ped (`!= 0`, `!= copy`, `!= player`):
@@ -1402,5 +1622,131 @@ mod tests {
         assert_eq!(parlor_target(0x30, 0x10, 0x20, Some(hc::LUCIA), Some(hc::JASON)), Some((true, hc::LUCIA)));
         assert_eq!(parlor_target(0x30, 0, 0x20, None, Some(hc::LUCIA)), Some((false, hc::LUCIA)));
         assert_eq!(parlor_target(0x30, 0, 0, None, None), None);
+    }
+
+    #[test]
+    fn preview_copy_other_model_does_not_clobber_player_or_partner_active_key() {
+        let cur = [hc::JASON_MODEL, hc::LUCIA_MODEL];
+        // Same lead previewing another model: player's active key stays intact.
+        let same_lead = next_active_keys(
+            cur,
+            Some(hc::JASON),
+            Some(hc::JASON_MODEL),
+            Some(hc::LUCIA),
+            Some(hc::LUCIA_MODEL),
+            Some(hc::JASON),
+            Some(0x78b2_6fde_4636_0cd8),
+            false,
+        );
+        assert_eq!(same_lead[hc::JASON], hc::JASON_MODEL);
+        // Opposite-gender Model Browser preview (`copy_is_lead = false`) must NOT clobber partner's active key!
+        let opp_preview = next_active_keys(
+            cur,
+            Some(hc::JASON),
+            Some(hc::JASON_MODEL),
+            Some(hc::LUCIA),
+            Some(hc::LUCIA_MODEL),
+            Some(hc::LUCIA),
+            Some(0xf2e1_4bd4_fceb_b54f),
+            false,
+        );
+        assert_eq!(opp_preview[hc::JASON], hc::JASON_MODEL);
+        assert_eq!(opp_preview[hc::LUCIA], hc::LUCIA_MODEL);
+        // Editing the actual partner lead (`copy_is_lead = true`) updates partner's active key.
+        let edit_partner = next_active_keys(
+            cur,
+            Some(hc::JASON),
+            Some(hc::JASON_MODEL),
+            Some(hc::LUCIA),
+            Some(0xf2e1_4bd4_fceb_b54f),
+            Some(hc::LUCIA),
+            Some(0xf2e1_4bd4_fceb_b54f),
+            true,
+        );
+        assert_eq!(edit_partner[hc::JASON], hc::JASON_MODEL);
+        assert_eq!(edit_partner[hc::LUCIA], 0xf2e1_4bd4_fceb_b54f);
+        // After save load (`[0, 0]`), both player and unplayed partner resolve cleanly without a copy.
+        let after_load = next_active_keys(
+            [0, 0],
+            Some(hc::JASON),
+            Some(hc::JASON_MODEL),
+            Some(hc::LUCIA),
+            Some(0x1111_2222_3333_4444),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(after_load, [hc::JASON_MODEL, 0x1111_2222_3333_4444]);
+    }
+
+    #[test]
+    fn load_char_look_syncs_kept_to_worn() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-haircol-load-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: stale disk file with kept ON and worn OFF (exact Bug 4 failure mode)
+        let stale_path = dir.join(char_file_name(hc::JASON, hc::JASON_MODEL));
+        std::fs::write(
+            &stale_path,
+            "# Villain Wear hair colour\nkept haircol 0 1 300 80 70 0 45 70 85 0\n",
+        )
+        .unwrap();
+        let loaded = load_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL);
+        assert_eq!(loaded.kept, loaded.worn);
+        assert!(!loaded.kept[0].on, "stale un-worn kept must not stay enabled on load");
+
+        // Case 2: file where kept != worn (kept = purple, worn = orange) -> both sync to worn (orange)
+        std::fs::write(
+            &stale_path,
+            "# Villain Wear hair colour\nkept haircol 0 1 280 90 60 0 45 70 85 0\nworn haircol 0 1 25 85 75 0 45 70 85 10\n",
+        )
+        .unwrap();
+        let loaded = load_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL);
+        assert_eq!(loaded.kept, loaded.worn);
+        assert!(loaded.worn[0].on);
+        assert_eq!((loaded.kept[0].h, loaded.kept[0].s, loaded.kept[0].v, loaded.kept[0].streak), (25, 85, 75, 10));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_char_look_persists_only_worn() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-haircol-save-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let purple = hc::HairCol { on: true, h: 280, s: 90, v: 60, ..hc::HairCol::default() };
+        let cyan = hc::HairCol { on: true, h: 185, s: 75, v: 80, ..hc::HairCol::default() };
+
+        // Un-worn kept edit with worn OFF writes no active haircol lines
+        let unworn_only = hc::LeadLook {
+            kept: [purple, hc::HairCol::default()],
+            worn: hc::empty_spec(),
+        };
+        save_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL, &unworn_only);
+        let text = std::fs::read_to_string(dir.join(char_file_name(hc::JASON, hc::JASON_MODEL))).unwrap();
+        let (parsed, bad) = hc::lead_from_text(&text);
+        assert_eq!(bad, 0);
+        assert_eq!(parsed, hc::LeadLook::default());
+
+        // Committed worn = cyan with differing kept = purple persists ONLY cyan in both kept and worn
+        let mixed = hc::LeadLook {
+            kept: [purple, hc::HairCol::default()],
+            worn: [cyan, hc::HairCol::default()],
+        };
+        save_char_look_in(Some(&dir), hc::LUCIA, hc::LUCIA_MODEL, &mixed);
+        let text = std::fs::read_to_string(dir.join(char_file_name(hc::LUCIA, hc::LUCIA_MODEL))).unwrap();
+        let (parsed, bad) = hc::lead_from_text(&text);
+        assert_eq!(bad, 0);
+        assert_eq!(parsed.worn[0], cyan);
+        assert_eq!(parsed.kept[0], cyan);
+        assert_eq!(parsed.kept, parsed.worn);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -489,10 +489,7 @@ fn back_in_each_zone() {
     assert!(r.app.geo_has_strip());
     assert!(matches!(r.app.zone_now(), Zone::Wear | Zone::Toggles), "{:?}", r.app.zone_now());
     r.key(Key::Back);
-    assert_eq!(r.app.zone_now(), Zone::Chips, "B from a filter row goes up to the category bar (owner, 2026-12-10)");
-    r.key(Key::Back);
-    assert_eq!(r.app.zone_now(), Zone::TopBar, "then up to Save look");
-    r.key(Key::Back);
+    assert!(r.app.take_close() || r.app.wear_card_for_close(), "B at top level exits Wear menu");
     r.idle(900);
     assert!(r.worn().contains(&tried), "B never undoes a wear: {:?}", r.worn());
 }

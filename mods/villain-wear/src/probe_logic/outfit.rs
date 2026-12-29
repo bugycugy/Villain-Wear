@@ -207,13 +207,48 @@ pub fn put_back(base: &mut Vec<u32>, replaced: &[u32], cat: &mut dyn FnMut(u32) 
 }
 
 /// Pieces of `look` that lose their game slot to one of `newest` (the title draws one piece per slot, so the older one
-/// would silently not draw and the guard would not know). Stacking categories never clash: tattoos, jewellery and a
-/// character's own pieces share slot values without replacing each other.
+/// would silently not draw and the guard would not know). Stacking categories, makeup subcategories, and base lash/brow
+/// kits never clash here: tattoos, jewellery, makeup layers, and a lead's own lashes/brows must never evict each other.
 pub(super) fn slot_losers(look: &[u32], newest: &[u32], slot: &mut dyn FnMut(u32) -> Option<u32>, cat: &dyn Fn(u32) -> Option<String>) -> Vec<u32> {
-    let stacks = |i: u32| cat(i).is_some_and(|c| STACKING_CATEGORIES.contains(&c.as_str()) || is_tattoo_category(&c));
-    let won: Vec<u32> = newest.iter().copied().filter(|n| look.contains(n) && !stacks(*n)).filter_map(|n| slot(n)).collect();
+    let exempt = |i: u32| {
+        BASE_LASH_KITS.contains(&i)
+            || BASE_BROW_KITS.contains(&i)
+            || cat(i).is_some_and(|c| STACKING_CATEGORIES.contains(&c.as_str()) || is_tattoo_category(&c) || is_makeup_category(&c))
+    };
+    let won: Vec<u32> = newest.iter().copied().filter(|n| look.contains(n) && !exempt(*n)).filter_map(|n| slot(n)).collect();
     if won.is_empty() {
         return Vec::new();
     }
-    look.iter().copied().filter(|i| !newest.contains(i) && !stacks(*i) && slot(*i).is_some_and(|c| won.contains(&c))).collect()
+    look.iter().copied().filter(|i| !newest.contains(i) && !exempt(*i) && slot(*i).is_some_and(|c| won.contains(&c))).collect()
+}
+
+#[cfg(test)]
+mod slot_losers_tests {
+    use super::*;
+
+    #[test]
+    fn makeup_never_strips_base_lashes_or_brows() {
+        let lash = BASE_LASH_KITS[2]; // Lucia's 0x5305_781b
+        let brow = BASE_BROW_KITS[2]; // Lucia's 0x2e50_b2e8
+        let eyeliner = 0x1111_2222;
+        let lipstick = 0x1111_3333;
+        let shirt_a = 0x2222_0001;
+        let shirt_b = 0x2222_0002;
+        let look = vec![lash, brow, eyeliner, lipstick, shirt_a, shirt_b];
+        let mut slot = |i: u32| match i {
+            x if x == lash || x == eyeliner || x == lipstick => Some(0x83a6_64e7),
+            x if x == brow => Some(0x7c50_ad43),
+            x if x == shirt_a || x == shirt_b => Some(0x1b3e_549c),
+            _ => None,
+        };
+        let cat = |i: u32| match i {
+            x if x == eyeliner => Some("Eyeliner".to_string()),
+            x if x == lipstick => Some("Lipstick".to_string()),
+            x if x == shirt_a || x == shirt_b => Some("Shirts".to_string()),
+            _ => None,
+        };
+        assert!(slot_losers(&look, &[eyeliner], &mut slot, &cat).is_empty());
+        assert!(slot_losers(&look, &[lipstick], &mut slot, &cat).is_empty());
+        assert_eq!(slot_losers(&look, &[shirt_b], &mut slot, &cat), vec![shirt_a]);
+    }
 }

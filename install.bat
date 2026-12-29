@@ -141,11 +141,12 @@ if not exist "%TARGET%\villain-wear-render.txt" (
 )
 
 echo.
-set /p "DL_ASSETS=Download optional HD Card Thumbnails pack (cards.pack, 14,436 HD card thumbnails)? [Y/n]: "
+set /p "DL_ASSETS=Download recommended Asset Pack (HD card thumbnails, cross-body hair & Crossfit clothing remeshes, style variants, ~327 MB)? [Y/n]: "
 if /i not "%DL_ASSETS%"=="n" if /i not "%DL_ASSETS%"=="no" (
     call "%TARGET%\download-assets.bat" "%TARGET%"
 ) else (
-    echo Skipped optional HD Card Thumbnails. You can run download-assets.bat in "%TARGET%" later.
+    echo Skipped Asset Pack. Without it, cards have no preview images and cross-body hair is un-remeshed.
+    echo You can run download-assets.bat in "%TARGET%" anytime to install it.
 )
 
 echo.

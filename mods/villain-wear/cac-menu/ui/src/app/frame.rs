@@ -73,6 +73,18 @@ impl App {
             self.drop_equipped_cache();
         }
         self.controls = self.backend.controls();
+        let light_idx = cac_core::menu_settings::snapshot()
+            .0
+            .get(cac_core::menu_settings::STUDIO_LIGHTING)
+            .round()
+            .clamp(0.0, 4.0) as u8;
+        self.studio_bar_state.lighting = StudioLighting::from_index(light_idx);
+        if self.tab == Tab::Character {
+            self.face_swap_state = self.backend.face_swap_state();
+            if self.char_sub_tab == CharacterSubTab::FaceSwap {
+                self.refresh_face_catalog();
+            }
+        }
         let nav = |k: &Key| matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back | Key::CatNext | Key::CatPrev | Key::VarNext | Key::VarPrev);
         if input.pad || input.keys.iter().any(nav) {
             self.device = Device::Pad;
@@ -172,6 +184,13 @@ impl App {
             }
         }
         self.handle_input(input, w, h);
+        self.flush_kept_haircol_clears();
+        if self.tab == Tab::Character {
+            self.face_swap_state = self.backend.face_swap_state();
+            if self.char_sub_tab == CharacterSubTab::FaceSwap {
+                self.refresh_face_catalog();
+            }
+        }
         // layout may have changed (scroll, category): lay out again so what is drawn matches what was hit
         if self.dirty {
             self.rebuild();
@@ -184,6 +203,7 @@ impl App {
         self.tx = Some(tx);
         self.follow_page_focus();
         self.step_try_on();
+        self.step_face_swap_preview();
         self.animate(dt);
         self.camera_tick(input, dt, scale);
     }
@@ -191,7 +211,7 @@ impl App {
     /// Keyboard / pad focus on a page screen (Character, Looks) scrolls the focused control, or the selected saved
     /// look, into view. Only a change of focus scrolls, so the wheel is never fought.
     pub(super) fn follow_page_focus(&mut self) {
-        if !matches!(self.tab, Tab::Character | Tab::Looks) {
+        if !matches!(self.tab, Tab::Character | Tab::Looks) || self.is_face_swap() {
             return;
         }
         let key = (self.ctl_focus, self.look_sel, self.tab);
@@ -219,12 +239,23 @@ impl App {
     }
 
     pub(super) fn animate(&mut self, dt: u32) {
+        const FACE_ANIM_TAG: u64 = 1u64 << 62;
         let k = 1.0 - (-(dt as f32) / 90.0).exp();
         let hovered: Option<u64> = match self.hit {
             Hit::Card(i) | Hit::CardChip(i, _) | Hit::CardZones(i) => Some(i as u64),
+            Hit::FaceCard(i) => Some(FACE_ANIM_TAG | i as u64),
             _ => None,
         };
-        let focused = (self.device == Device::Pad && self.area().is_some()).then_some(self.focus as u64);
+        let focused = if self.device == Device::Pad && self.area().is_some() {
+            Some(self.focus as u64)
+        } else if self.device == Device::Pad && self.is_face_swap() {
+            match self.ctl_focus {
+                Some(Ctl::FaceCard(i)) => Some(FACE_ANIM_TAG | i as u64),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let want = hovered.or(focused);
         if let Some(id) = want {
             self.anim.entry(id).or_insert(0.0);
@@ -243,6 +274,151 @@ impl App {
 
     pub(crate) fn hover_t(&self, idx: usize) -> f32 {
         self.anim.get(&(idx as u64)).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn face_hover_t(&self, idx: usize) -> f32 {
+        const FACE_ANIM_TAG: u64 = 1u64 << 62;
+        self.anim.get(&(FACE_ANIM_TAG | idx as u64)).copied().unwrap_or(0.0)
+    }
+
+    /// Rebuilds `self.face_filtered` strictly for `self.body`, `self.face_filter`, and `self.face_search`.
+    pub(super) fn refresh_face_catalog(&mut self) {
+        let cat = self.backend.face_catalog();
+        let (ptr, len) = cat.as_ref().map_or((0usize, 0usize), |c| (Arc::as_ptr(c) as usize, c.len()));
+        let key = (ptr, len, self.body, self.face_filter, self.face_search.clone());
+        if key == self.face_filter_key {
+            return;
+        }
+        self.face_filter_key = key;
+        self.face_catalog_cache = cat;
+        self.face_filtered.clear();
+        if let Some(cat) = &self.face_catalog_cache {
+            let q = self.face_search.trim().to_ascii_lowercase();
+            let q_hex = q.strip_prefix("0x").unwrap_or(&q);
+            for (i, e) in cat.entries().iter().enumerate() {
+                if !e.fits_body(self.body) {
+                    continue;
+                }
+                let src_ok = match self.face_filter {
+                    FaceFilter::All => true,
+                    FaceFilter::Story => e.source == FaceSource::Story,
+                    FaceFilter::Ambient => e.source == FaceSource::Ambient,
+                };
+                if !src_ok {
+                    continue;
+                }
+                if !q.is_empty() {
+                    let name_match = e.name.to_ascii_lowercase().contains(&q);
+                    let hex = format!("{:08x}", e.head_hash);
+                    let hex_match = !q_hex.is_empty() && hex.contains(q_hex);
+                    if !name_match && !hex_match {
+                        continue;
+                    }
+                }
+                self.face_filtered.push(i);
+            }
+        }
+        let max_card = self.face_filtered.len();
+        self.face_card_focus = self.face_card_focus.min(max_card);
+        if let Some(Ctl::FaceCard(i)) = self.ctl_focus {
+            if i > max_card {
+                self.ctl_focus = Some(Ctl::FaceCard(max_card));
+            }
+        }
+    }
+
+    /// Cancels any pending or active debounced hover preview of a donor face.
+    pub(crate) fn clear_face_preview(&mut self) {
+        self.face_hover_pending = None;
+        if self.face_preview_sent.take().is_some() {
+            self.backend.preview_face(None);
+            self.face_swap_state = self.backend.face_swap_state();
+        }
+    }
+
+    /// Debounced (~150 ms) hover preview for base-resident (`Instant`) faces only.
+    /// Never triggers pack streaming on hover over `Pack` story faces.
+    pub(super) fn step_face_swap_preview(&mut self) {
+        if !self.is_face_swap()
+            || self.mb_open
+            || self.panel_open
+            || self.wear_confirm.is_some()
+            || self.target_confirm.is_some()
+            || self.face_swap_state.blocked_reason.is_some()
+        {
+            self.clear_face_preview();
+            return;
+        }
+        let target: Option<u32> = if self.device == Device::Mouse {
+            if self.hover_hold.is_some() {
+                self.face_preview_sent
+            } else if let Hit::FaceCard(idx) = self.hit {
+                idx.checked_sub(1)
+                    .and_then(|i| self.face_result_entry(i))
+                    .filter(|e| e.residency == FaceResidency::Base)
+                    .map(|e| e.head_hash)
+            } else {
+                None
+            }
+        } else if let Some(Ctl::FaceCard(idx)) = self.ctl_focus {
+            if self.face_search_focus {
+                None
+            } else {
+                idx.checked_sub(1)
+                    .and_then(|i| self.face_result_entry(i))
+                    .filter(|e| e.residency == FaceResidency::Base)
+                    .map(|e| e.head_hash)
+            }
+        } else {
+            None
+        };
+
+        // Do not re-trigger a hover preview for the face that is already active/committed.
+        if let Some(h) = target {
+            if self.face_preview_sent.is_none() && self.face_swap_state.active_head == Some(h) {
+                self.face_hover_pending = None;
+                return;
+            }
+        }
+
+        if target == self.face_preview_sent {
+            self.face_hover_pending = None;
+            return;
+        }
+
+        match target {
+            Some(head) => match self.face_hover_pending {
+                Some((pending, since)) if pending == head => {
+                    if self.now >= since + FACE_HOVER_DEBOUNCE_MS {
+                        self.face_hover_pending = None;
+                        self.face_preview_sent = Some(head);
+                        self.backend.preview_face(Some(head));
+                        self.face_swap_state = self.backend.face_swap_state();
+                    }
+                }
+                _ => {
+                    self.face_hover_pending = Some((head, self.now));
+                }
+            },
+            None => {
+                self.clear_face_preview();
+            }
+        }
+    }
+
+    pub(super) fn scroll_to_face_focus(&mut self) {
+        let Some(Ctl::FaceCard(idx)) = self.ctl_focus else { return };
+        let cols = self.geo.cols.max(1);
+        let gap = 12.0;
+        let row = idx / cols;
+        let top = row as f32 * (self.geo.card_h + gap);
+        let bottom = top + self.geo.card_h;
+        if top < self.scroll_target {
+            self.scroll_target = top;
+        } else if bottom > self.scroll_target + self.geo.grid.h {
+            self.scroll_target = bottom - self.geo.grid.h;
+        }
+        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll());
     }
 
     /// A grid that shrank under a host-driven rebuild (see `refresh`) must not leave the scroll past its end.
@@ -306,9 +482,34 @@ impl App {
         self.take_kept_styled().into_iter().map(|k| k.0).collect()
     }
 
+    fn clear_haircol_for_item(&self, item: u32) {
+        let Some(cat) = self.backend.catalog().get(item).map(|i| i.category.as_str()) else { return };
+        let target = match cat {
+            "Hair Color" => 0,
+            "Facial Hair & Brow Color" => 1,
+            _ => return,
+        };
+        let hc_lead = if self.body == Gender::Male {
+            cac_body_pure::haircol::JASON
+        } else {
+            cac_body_pure::haircol::LUCIA
+        };
+        let _ = cac_body_pure::haircol::ui_clear_target_for_card(hc_lead, target);
+    }
+
+    fn flush_kept_haircol_clears(&mut self) {
+        let start = self.kept_hc_checked.min(self.kept.len());
+        for i in start..self.kept.len() {
+            self.clear_haircol_for_item(self.kept[i].0);
+        }
+        self.kept_hc_checked = self.kept.len();
+    }
+
     /// As `take_kept`, with the wear style chosen for each (Some(variant): chosen in the Style row, the default
     /// variant included; None: the piece keeps its own).
     pub fn take_kept_styled(&mut self) -> Vec<(u32, Option<u32>)> {
+        self.flush_kept_haircol_clears();
+        self.kept_hc_checked = 0;
         std::mem::take(&mut self.kept)
     }
 
@@ -385,6 +586,7 @@ impl App {
             }
             _ => {}
         }
+        self.flush_kept_haircol_clears();
         self.kept.len() > before
     }
 
@@ -488,6 +690,9 @@ impl App {
 
     /// A None / Default / Random change: the look changes at once, the host's copy gets it as one change, one Undo step.
     pub(super) fn apply_kind_change(&mut self, change: cac_core::wardrobe_reset::Change) {
+        for p in &change.add {
+            self.clear_haircol_for_item(p.item);
+        }
         self.wear_state_reset();
         if self.kind_changes.len() < 16 {
             self.kind_changes.push((change.remove.iter().map(|p| p.item).collect(), change.add.iter().map(|p| (p.item, p.pack)).collect()));
@@ -511,13 +716,24 @@ impl App {
 
     /// A random variation of card `m` the game draws on this body (the lead when the card shows none).
     pub(super) fn random_variant(&self, m: usize, seed: u64) -> usize {
-        let items = &self.models[m].items;
-        // never a variation the title does not draw or load (or shows nudity without NSFWear)
-        let drawn: Vec<usize> = (0..items.len()).filter(|&v| !self.bare_hidden(items[v]) && !self.hidden.contains(&items[v]) && !self.random_skip.contains(&items[v]) && !self.unavailable.contains(&items[v])).collect();
+        let model = &self.models[m];
+        let items = &model.items;
+        // never a variation the title does not draw or load (or shows nudity without NSFWear, or is uncovered on a cross-fit card)
+        let drawn: Vec<usize> = (0..items.len())
+            .filter(|&v| {
+                !self.bare_hidden(items[v])
+                    && !self.hidden.contains(&items[v])
+                    && !self.random_skip.contains(&items[v])
+                    && !self.unavailable.contains(&items[v])
+                    && !self.cross_fit_uncovered(model, items[v])
+            })
+            .collect();
         cac_core::wardrobe_reset::random_index(drawn.len(), seed).map_or(0, |i| drawn[i])
     }
 
     /// Whether Random may pick card `m`: a piece this body can wear, listed by the menu, and not worn already.
+    /// Opposite-gender cross-fit clothing is kept out of Random so Random Look dresses Jason/Lucia in native-gender
+    /// clothing (hair, fur, and universal pieces keep their existing behavior).
     pub(super) fn random_pick_ok(&self, m: usize, worn: &HashSet<u32>) -> bool {
         let x = &self.models[m];
         !models::is_reset_card(x)
@@ -525,8 +741,9 @@ impl App {
             && x.note.is_none()
             && !x.unnamed
             && !models::auto_named(&x.name)
-            && !self.is_hidden(x)
+            && !self.is_hidden(m)
             && !self.unavailable_hidden(x)
+            && !self.is_cross_fit_card(x)
             && !x.items.iter().any(|i| cac_core::outfits::is_placeholder(*i) || worn.contains(i))
             // a card with a hidden variation stays in play: only that variation is skipped (`random_variant`, owner 12-17)
             && x.items.iter().any(|i| !self.unavailable.contains(i) && !self.hidden.contains(i) && !self.random_skip.contains(i))
@@ -980,6 +1197,7 @@ impl App {
             self.note("No other character to pick", Tone::Neutral);
             return;
         };
+        self.apply_from_random = true;
         self.model_tried = true;
         self.mb_push(apply);
         self.note("Changing character...", Tone::Neutral);
@@ -1064,6 +1282,16 @@ impl App {
     /// True once per press of Import: the host lists the shared character files (`add_shared`).
     pub fn take_import(&mut self) -> bool {
         std::mem::take(&mut self.import_asked)
+    }
+
+    /// The look to encode into a 1-line `VW1:...` clipboard share code, once per press of Copy code.
+    pub fn take_copy_code(&mut self) -> Option<(String, Appearance)> {
+        self.copy_code_asked.take()
+    }
+
+    /// True once per press of Paste code: the host reads a `VW1:...` share code from the clipboard.
+    pub fn take_paste_code(&mut self) -> bool {
+        std::mem::take(&mut self.paste_code_asked)
     }
 
     /// The saved look whose person the host spawns, once per press of Spawn (Kerosene's Saved NPCs: Spawn Them).

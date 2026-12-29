@@ -58,6 +58,9 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static PATCHES: Mutex<Vec<crate::hook::Patch>> = Mutex::new(Vec::new());
+static LINKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static CAPSULE_ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SPHERE_ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct BusyGuard;
 
@@ -160,6 +163,37 @@ fn install() {
         STATE.store(0, Release);
         return;
     }
+    if crate::hook::host_has_detours() {
+        let mut links = Vec::new();
+        for (rva, prologue, orig, what) in [
+            (hl::RVA_CAPSULE, &hl::PROLOGUE_CAPSULE[..], &CAPSULE_ORIGINAL, "hair capsule hook"),
+            (hl::RVA_SPHERE, &hl::PROLOGUE_SPHERE[..], &SPHERE_ORIGINAL, "hair sphere hook"),
+        ] {
+            match crate::hook::join_chain_rbx(base + rva, prologue, entered, orig) {
+                Ok(h) => links.push(h),
+                Err(e) => {
+                    for h in links {
+                        let _ = crate::hook::leave_chain(h);
+                    }
+                    note(&format!("off, {what} detour chain refused: {e}"));
+                    STATE.store(2, Release);
+                    return;
+                }
+            }
+        }
+        if UNLOADING.load(Acquire) {
+            for h in links {
+                let _ = crate::hook::leave_chain(h);
+            }
+            STATE.store(2, Release);
+            return;
+        }
+        if let Ok(mut g) = LINKS.lock() {
+            *g = links;
+        }
+        note("hooks in place (capsules and round pieces; in the host's detour chain)");
+        return;
+    }
     let mut patches = Vec::new();
     let sites: [(usize, &[u8], &'static str); 2] = [
         (hl::RVA_CAPSULE, &hl::PROLOGUE_CAPSULE, "hair capsule hook"),
@@ -201,6 +235,11 @@ pub fn unload() {
     STATE.store(2, Release);
     PLAYER.clear();
     COPY.clear();
+    if let Ok(mut g) = LINKS.try_lock() {
+        for h in g.drain(..) {
+            let _ = crate::hook::leave_chain(h);
+        }
+    }
     let undo: Vec<crate::hook::Patch> = PATCHES
         .try_lock()
         .map(|p| p.iter().map(crate::hook::undo).collect())

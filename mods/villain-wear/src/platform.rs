@@ -63,6 +63,7 @@ pub(crate) mod tex {
     }
     /// Script-thread tick of the texture backend: PengVIn's runs on its own thread.
     pub(crate) fn tick() {}
+    pub(crate) fn on_save_load() {}
     pub(crate) fn set_enabled(on: bool) {
         gpu(|g| g.tex_set_enabled(on));
     }
@@ -105,6 +106,7 @@ pub(crate) mod tex {
 pub(crate) mod iris {
     /// Script-thread tick of the iris backend.
     pub(crate) fn tick() {}
+    pub(crate) fn on_save_load() {}
 
     pub(crate) fn available() -> bool {
         false
@@ -202,12 +204,250 @@ mod tests {
         assert!(rss_bytes().is_some_and(|b| b > 0));
         assert!(cpu_time_us().is_some());
     }
+
+    #[test]
+    fn bounded_command_stdout_reads_truncates_and_times_out() {
+        use std::time::{Duration, Instant};
+
+        let ok = read_command_stdout_bounded(
+            "sh",
+            &["-c", "printf 'VW1:hello_world'"],
+            CLIPBOARD_MAX_BYTES,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(ok.as_deref(), Some("VW1:hello_world"));
+
+        let capped = read_command_stdout_bounded(
+            "sh",
+            &["-c", "head -c 40000 /dev/zero | tr '\\0' 'A'"],
+            CLIPBOARD_MAX_BYTES,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("large valid utf8 is truncated cleanly");
+        assert_eq!(capped.len(), CLIPBOARD_MAX_BYTES);
+
+        let started = Instant::now();
+        let timed_out = read_command_stdout_bounded(
+            "sh",
+            &["-c", "sleep 5"],
+            CLIPBOARD_MAX_BYTES,
+            started + Duration::from_millis(120),
+        );
+        assert_eq!(timed_out, None);
+        assert!(started.elapsed() < Duration::from_millis(600));
+
+        let failed = read_command_stdout_bounded(
+            "sh",
+            &["-c", "exit 1"],
+            CLIPBOARD_MAX_BYTES,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(failed, None);
+
+        let bad_utf8 = read_command_stdout_bounded(
+            "sh",
+            &["-c", "printf '\\377\\376'"],
+            CLIPBOARD_MAX_BYTES,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(bad_utf8, None);
+    }
 }
 
 /// Sends a short status toast via PengVIn's ABI v1.0 host overlay (visible even when our studio UI is closed).
 pub(crate) fn host_toast(msg: &str, duration_ms: u32) {
     if let Some(h) = crate::host() {
         h.toast(msg, duration_ms);
+    }
+}
+
+/// Maximum UTF-8 bytes read from the system clipboard (32 KiB).
+const CLIPBOARD_MAX_BYTES: usize = 32 * 1024;
+/// Overall wall-clock deadline for [`get_clipboard_text`] so the game thread can never stall.
+const CLIPBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Per-tool cap inside [`CLIPBOARD_READ_TIMEOUT`] so one wedged backend leaves budget for fallbacks.
+const CLIPBOARD_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Reads UTF-8 text from the system clipboard (`wl-paste`, `xclip`, `xsel`).
+/// Bounded to at most 32 KiB and at most 1 s total wait so it never hangs the game thread.
+pub fn get_clipboard_text() -> Option<String> {
+    let tools: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    let overall_deadline = std::time::Instant::now() + CLIPBOARD_READ_TIMEOUT;
+    for (bin, args) in tools {
+        let now = std::time::Instant::now();
+        if now >= overall_deadline {
+            break;
+        }
+        let tool_deadline = overall_deadline.min(now + CLIPBOARD_TOOL_TIMEOUT);
+        if let Some(text) = read_command_stdout_bounded(bin, args, CLIPBOARD_MAX_BYTES, tool_deadline) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn read_command_stdout_bounded(
+    bin: &str,
+    args: &[&str],
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is the live pipe read end owned by `stdout`; setting `O_NONBLOCK` ensures reads never block past `deadline`.
+    let nonblock_ok = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if !nonblock_ok {
+        drop(stdout);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    let mut read_ok = false;
+
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to a single valid `pollfd` struct for the duration of the syscall.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 || (pfd.revents & libc::POLLNVAL) != 0 {
+            break;
+        }
+
+        let mut eof = false;
+        let mut err = false;
+        loop {
+            let cap_left = (max_bytes + 1).saturating_sub(buf.len());
+            if cap_left == 0 {
+                truncated = true;
+                break;
+            }
+            let want = chunk.len().min(cap_left);
+            match stdout.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    err = true;
+                    break;
+                }
+            }
+        }
+        if truncated || eof {
+            read_ok = true;
+            break;
+        }
+        if err {
+            break;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            read_ok = (pfd.revents & libc::POLLERR) == 0;
+            break;
+        }
+    }
+
+    drop(stdout);
+
+    if !read_ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    if truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        buf.truncate(max_bytes);
+        return decode_utf8_prefix_bounded(buf);
+    }
+
+    let exit_ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    if !exit_ok {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn decode_utf8_prefix_bounded(mut buf: Vec<u8>) -> Option<String> {
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let utf8_err = e.utf8_error();
+            if utf8_err.error_len().is_none() {
+                let valid = utf8_err.valid_up_to();
+                buf = e.into_bytes();
+                buf.truncate(valid);
+                String::from_utf8(buf).ok()
+            } else {
+                None
+            }
+        }
     }
 }
 

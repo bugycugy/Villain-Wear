@@ -73,9 +73,25 @@ pub const FUR_ANGER: usize = 25;
 pub const RANDOM_ACCESSORIES: usize = 26;
 /// How many cards the item browser shows side by side.
 pub const CARDS_PER_ROW: usize = 27;
-pub const COUNT: usize = 28;
+/// Keep Wear look locked instead of letting missions, trunk, wardrobe, mirror, salon & stores update it (off by
+/// default: Wear items still stay through cutscenes, while normal in-game changes update properly).
+pub const KEEP_WEAR_LOOK: usize = 28;
+/// Show the experimental Garment Studio tab on the left rail (off by default to keep the menu clean for regular users).
+pub const SHOW_GARMENT_STUDIO: usize = 29;
+/// Studio lighting preset (`0` = World, `1` = Daylight Noon, `2` = Neutral Studio, `3` = Golden Hour, `4` = Night Neon).
+pub const STUDIO_LIGHTING: usize = 30;
+/// Strip hidden stock NPC tattoos & decals from swapped story characters (Cal, Vicki, etc.); off by default.
+pub const STORY_CLEAN_NPC: usize = 31;
+pub const COUNT: usize = 32;
 /// A lead's fighting moves with the character's body: theirs own, the other lead's, or the character's.
 const MOVES: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Own", "Other lead's", "Character's"] };
+const STUDIO_LIGHT_PRESETS: Kind = Kind::Range {
+    min: 0.0,
+    max: 4.0,
+    step: 1.0,
+    unit: "",
+    labels: &["World", "Daylight Noon", "Neutral Studio", "Golden Hour", "Night Neon"],
+};
 
 const PER_ROW: Kind = Kind::Range { min: 3.0, max: 5.0, step: 1.0, unit: "", labels: &["3 wide", "4 wide", "5 wide"] };
 const RULE: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Random", "Always keep", "Never change"] };
@@ -112,7 +128,7 @@ pub const DEFS: [Def; COUNT] = [
     Def { key: "random_bottoms", label: "Random look: bottoms", help: "Always keep: the worn bottom stays (a random one if none). Never change: left alone", kind: RULE, default: 0.0 },
     Def { key: "random_shoes", label: "Random look: shoes", help: "Always keep: the worn shoes stay (random ones if none). Never change: left alone", kind: RULE, default: 0.0 },
     Def { key: "random_covering", label: "Random look: jackets, hats, masks", help: "Random: hats and masks come off; jackets may layer over a top or dress. Always keep or Never change: they stay on", kind: RULE, default: 0.0 },
-    Def { key: "keep_it_on", label: "Keep It On", help: "A look swap stays on through game redresses", kind: Kind::Toggle, default: 1.0 },
+    Def { key: "keep_it_on", label: "Keep It On", help: "Swapped NPC look stays on through game redresses (when playing another model)", kind: Kind::Toggle, default: 1.0 },
     Def { key: "match_body", label: "Match Body", help: "A woman's look goes on Lucia, a man's on Jason", kind: Kind::Toggle, default: 1.0 },
     Def { key: "studio_portrait", label: "Portrait blur", help: "The studio camera blurs the background and keeps the section sharp", kind: Kind::Toggle, default: 1.0 },
     Def { key: "studio_lights", label: "Studio lights", help: "Two plain lamps light the preview so colours read true", kind: Kind::Toggle, default: 1.0 },
@@ -121,6 +137,10 @@ pub const DEFS: [Def; COUNT] = [
     Def { key: "furry_hostility_anger", label: "Fur hostility", help: "How people and police react when they see you in fur", kind: FUR_LEVELS, default: 25.0 },
     Def { key: "random_accessories", label: "Random look: accessories", help: "Always keep: worn accessories stay (random ones if none). Never change: left alone", kind: RULE, default: 0.0 },
     Def { key: "cards_per_row", label: "Cards per row", help: "Fewer, larger cards or more, smaller ones", kind: PER_ROW, default: 4.0 },
+    Def { key: "keep_wear_look", label: "Keep Wear look", help: "Off (default): stays through cutscenes; missions, trunk, wardrobe, mirror, salon & stores update", kind: Kind::Toggle, default: 0.0 },
+    Def { key: "show_garment_studio", label: "Garment Studio (experimental)", help: "Show the Garment Studio tab on the left rail to import and fit custom 3D garments", kind: Kind::Toggle, default: 0.0 },
+    Def { key: "studio_lighting", label: "Studio lighting preset", help: "Time-of-day and studio lamp lighting preset while Wear is open", kind: STUDIO_LIGHT_PRESETS, default: 2.0 },
+    Def { key: "story_clean_npc", label: "Clean story NPC", help: "Strip hidden stock tattoos and decals from swapped story characters (Cal, Vicki, etc.)", kind: Kind::Toggle, default: 0.0 },
 ];
 
 /// What a Random look does with one group of categories.
@@ -297,10 +317,17 @@ pub fn on_step(i: usize, v: f32) -> f32 {
     }
 }
 
-/// The help under option `i` at value `v`: Fur hostility says what its level does.
+/// The help under option `i` at value `v`: Fur hostility and Keep Wear look explain their active state.
 pub fn help(i: usize, v: f32) -> &'static str {
     if i == FUR_ANGER {
         return FUR_LEVEL_HELP.get(level(i, v)).copied().unwrap_or(DEFS[i].help);
+    }
+    if i == KEEP_WEAR_LOOK {
+        return if v != 0.0 {
+            "On: Wear look stays locked through cutscenes, missions, trunk, wardrobe, mirror, salon & stores"
+        } else {
+            "Off (default): stays through cutscenes; missions, trunk, wardrobe, mirror, salon & stores update"
+        };
     }
     DEFS[i].help
 }
@@ -342,13 +369,13 @@ pub fn install(v: Values) {
 
 /// Whether option `i` is the built-in Protagonist Swap's.
 pub fn is_story(i: usize) -> bool {
-    (STORY_SWAP_PLACES..=STORY_JASON_MOVES).contains(&i)
+    (STORY_SWAP_PLACES..=STORY_JASON_MOVES).contains(&i) || i == STORY_CLEAN_NPC
 }
 
-/// Whether option `i` is shown on the Character tab, not the Settings page: the built-in Protagonist Swap's, Keep It
-/// On and Match Body.
+/// Whether option `i` is shown on the Character tab, not the Settings page: Keep Wear look, the built-in Protagonist
+/// Swap's options, Keep It On and Match Body.
 pub fn is_character_option(i: usize) -> bool {
-    is_story(i) || i == KEEP_IT_ON || i == MATCH_BODY
+    is_story(i) || i == KEEP_WEAR_LOOK || i == KEEP_IT_ON || i == MATCH_BODY
 }
 
 /// Host: the built-in Protagonist Swap's values onto the page, not counted as a menu change. Shows its options.
@@ -358,6 +385,12 @@ pub fn show_story(swap_places: bool, moves: [u8; 2]) {
     s.vals.set(STORY_LUCIA_MOVES, moves[0] as f32);
     s.vals.set(STORY_JASON_MOVES, moves[1] as f32);
     s.story = true;
+}
+
+/// Host: syncs the built-in Protagonist Swap's `story_clean_npc` value onto the Character tab without bumping `version`.
+pub fn set_story_clean_npc(clean: bool) {
+    let mut s = lock();
+    s.vals.set(STORY_CLEAN_NPC, clean as u8 as f32);
 }
 
 /// Held by every writer of the settings file (the Settings page's values and the built-in Protagonist Swap's lines
@@ -477,9 +510,14 @@ mod tests {
         let v = Values::default();
         assert!(!v.on(NPC) && !v.on(POLICE) && !v.on(WILDLIFE));
         assert_eq!((v.get(NPC_RADIUS), v.get(POLICE_RADIUS), v.get(WILDLIFE_RADIUS)), (20.0, 30.0, 15.0));
-        // on by default: everything but fur hostility, the mask vignette, NSFW content and the experimental sliders (owner 12-25)
+        // on by default: everything but fur hostility, the mask vignette, NSFW content, the experimental sliders, Keep Wear look, and Garment Studio
         for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| d.kind == Kind::Toggle) {
-            assert_eq!(v.on(i), ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS].contains(&i), "{}", d.key);
+            assert_eq!(
+                v.on(i),
+                ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS, KEEP_WEAR_LOOK, SHOW_GARMENT_STUDIO, STORY_CLEAN_NPC].contains(&i),
+                "{}",
+                d.key
+            );
         }
         assert_eq!(DEFS[NPC].key, "furry_hostility_npc");
         assert_eq!(DEFS[POLICE_RADIUS].key, "furry_hostility_police_radius_m");
@@ -625,5 +663,28 @@ mod tests {
         assert!(!RandomRule::Never.picks(false));
         assert!(RandomRule::Random.may_remove() && !RandomRule::Keep.may_remove() && !RandomRule::Never.may_remove());
         assert_eq!(RandomRule::from_value(f32::NAN), RandomRule::Random);
+    }
+
+    #[test]
+    fn studio_lighting_and_story_clean_npc_load_save_and_clamp() {
+        let mut v = Values::default();
+        assert_eq!(v.get(STUDIO_LIGHTING), 2.0, "defaults to Neutral Studio");
+        assert_eq!(shown(STUDIO_LIGHTING, v.get(STUDIO_LIGHTING)), "Neutral Studio");
+        assert!(!v.on(STORY_CLEAN_NPC), "story_clean_npc defaults to off");
+        assert!(is_story(STORY_CLEAN_NPC) && is_character_option(STORY_CLEAN_NPC));
+        assert!(!is_story(STUDIO_LIGHTING) && !is_character_option(STUDIO_LIGHTING));
+        assert!(matches!(DEFS[STUDIO_LIGHTING].kind, Kind::Range { min: 0.0, max: 4.0, step: 1.0, .. }));
+
+        let (loaded, w) = Values::load("studio_lighting = 3\n", Some("studio_lighting = 4\n"));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(loaded.get(STUDIO_LIGHTING), 4.0);
+        assert_eq!(shown(STUDIO_LIGHTING, loaded.get(STUDIO_LIGHTING)), "Night Neon");
+        let text = loaded.to_text();
+        assert!(text.contains("studio_lighting = 4\n"));
+        assert!(!text.contains("story_clean_npc"), "pswap owns story_* lines");
+
+        let w = v.read("studio_lighting = 9\n");
+        assert_eq!(w.len(), 1);
+        assert_eq!(v.get(STUDIO_LIGHTING), 4.0);
     }
 }

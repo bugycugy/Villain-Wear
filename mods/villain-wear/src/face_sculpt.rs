@@ -227,6 +227,9 @@ impl EntryHook {
                 Err(why) => crate::log(&format!("{what}: not at the routine's end: {why}")),
             }
         }
+        if crate::hook::host_has_detours() {
+            return Err(format!("{what}: detour chain refused ({alone}); leaving {entry:#x} untouched for other mods"));
+        }
         let (patch, chained) = crate::hook::hook_entry_after_chainable(entry, site.bytes, after, what)?;
         write_one(&patch)?;
         let onto = if chained { "chained onto existing detour; " } else { "" };
@@ -498,7 +501,7 @@ impl HlState {
             }
         }
         for e in &self.fr {
-            if e.f != 0 && e.lift != 0.0 && (e.z - z).abs() < 1e-4 {
+            if e.f != 0 && e.lift != 0.0 && (e.z - z).abs() < 2.5e-2 {
                 return e.lift;
             }
         }
@@ -926,7 +929,9 @@ unsafe extern "win64" fn pose_cb(skel: usize) {
         let res = crate::guard::guarded(|| apply(set.skel, set.extra_slot, &mut body));
         drop(body);
         if let Err(f) = res {
-            let _ = LIVE.compare_exchange(p, std::ptr::null_mut(), AcqRel, Relaxed);
+            if LIVE.compare_exchange(p, std::ptr::null_mut(), AcqRel, Relaxed).is_ok() {
+                retire_ptr(p, crate::preview_copy::now_ms());
+            }
             if FAULTS.fetch_add(1, Relaxed) == 0 {
                 FAULT_CODE.store(f.code, Relaxed);
                 FAULT_ADDR.store(f.address, Relaxed);
@@ -943,7 +948,9 @@ unsafe extern "win64" fn pose_cb(skel: usize) {
                 let res = crate::guard::guarded(|| apply(set.skel, set.extra_slot, &mut body));
                 drop(body);
                 if let Err(f) = res {
-                    let _ = slot.compare_exchange(ep, std::ptr::null_mut(), AcqRel, Relaxed);
+                    if slot.compare_exchange(ep, std::ptr::null_mut(), AcqRel, Relaxed).is_ok() {
+                        retire_ptr(ep, crate::preview_copy::now_ms());
+                    }
                     if FAULTS.fetch_add(1, Relaxed) == 0 {
                         FAULT_CODE.store(f.code, Relaxed);
                         FAULT_ADDR.store(f.address, Relaxed);
@@ -1371,13 +1378,18 @@ fn hip_lift_now(st: &mut St, target: usize, copy: usize, player: usize, size: f3
         st.trim = cf::FeetTrim::default();
         st.trim_ped = target;
     }
-    // a stride or a run lifts both feet: only a body standing still is measured, otherwise the trim holds
+    // a stride or a run lifts both feet: only a body standing still is measured, otherwise the trim holds.
+    // Only allow FeetTrim to push lower than `model` on genuinely small bodies (`size < 0.85`) when either stock ankle
+    // height was measured or the feet are clearly floating (> 6 cm above nominal), so unmeasured boot soles at slight
+    // short scales (e.g. 0.95x) never get driven into the ground. Upward recovery when sunk in the ground always runs.
+    let measured = st.ankles.contains_key(&st.model);
     let ankle = st.ankles.get(&st.model).copied().unwrap_or(cf::HIP_ANKLE_M);
     let over = (size < 0.999 && crate::cam_frame::stands_still(h))
         .then(|| crate::cam_frame::feet_over_ground(h))
         .flatten()
         .map(|o| o - ankle * shown + cf::HIP_ANKLE_M * size);
-    model + st.trim.step(size, model, 0.96, over)
+    let allow_lower = size < 0.85 && (measured || over.is_some_and(|h| h - cf::HIP_ANKLE_M * size > 0.06));
+    model + st.trim.step_with(size, model, 0.96, over, allow_lower)
 }
 
 /// Builds a binding of `values` onto the skeleton (Modmee fs_bind). Returns the set and how many listed bones this
@@ -1537,6 +1549,7 @@ fn bind(base: usize, s: &Skel, values: &fp::Values, jv: &jg::Values, fv: &cf::Va
 #[derive(Default)]
 struct ExtraSlot {
     ped: usize,
+    raw_model: u64,
     model: u64,
     skel: usize,
     bound_rev: u64,
@@ -1623,20 +1636,24 @@ pub(crate) fn model_of(ped: usize) -> Option<u64> {
 }
 
 fn load(model: u64) {
-    let (v, bad) = crate::beside(&fp::file_name(model)).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 64 * 1024).map_or((fp::Values::default(), 0), |t| fp::from_text(&t));
+    let text = crate::beside(&fp::file_name(model)).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 64 * 1024);
+    let (v, bad) = text.as_deref().map_or((fp::Values::default(), 0), fp::from_text);
+    let (warp, bad_warp) = text.as_deref().map_or((Vec::new(), 0), fp::warp_from_text);
+    let warp_n = warp.len();
     let mut g = fp::lock();
     g.model = model;
     g.values = v;
+    g.warp = warp;
     g.rev += 1;
     g.loaded_rev = g.rev;
     drop(g);
-    note_with("character", || format!("model={model:#x} refused_lines={bad}"));
+    note_with("character", || format!("model={model:#x} refused_lines={} warp_handles={warp_n}", bad + bad_warp));
 }
 
-fn save(model: u64, v: &fp::Values) {
+fn save(model: u64, v: &fp::Values, warp: &[fp::WarpPt]) {
     let Some(p) = crate::beside(&fp::file_name(model)) else { return };
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, fp::to_text(v)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+    if std::fs::write(&tmp, fp::to_text(v) + &fp::warp_to_text(warp)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
         note_with("saved", || format!("model={model:#x}"));
     }
 }
@@ -1693,14 +1710,177 @@ pub fn reload_on_open() {
     crate::skin_tone::reload_on_open();
 }
 
+/// Protagonist Swap switched `lead` (0 Lucia, 1 Jason) to another character (or back to themselves):
+/// detach active pose bindings, clear cached per-character state, and force a clean reload on next tick.
+pub fn on_character_switch(_lead: usize) {
+    let now = crate::preview_copy::now_ms();
+    HL_SKEL.store(0, Release);
+    HL_OWNER.store(0, Release);
+    HL_SEATED.store(false, Relaxed);
+    HIP_LIFT.store(0, Release);
+    HIP_RAISE.store(0, Release);
+    HL_NOW.store(0, Release);
+    STALE.store(false, Relaxed);
+    if let Some(mut hl) = HL.try_lock_spins(4096) {
+        hl.clear_all();
+    }
+    publish(None);
+    unpublish_all_extra(now);
+    if let Ok(mut guard) = ST.lock() {
+        if let Some(st) = guard.as_mut() {
+            st.ped = 0;
+            st.model = 0;
+            st.skel = 0;
+            st.bound_rev = u64::MAX;
+            st.next_check = 0;
+            st.dirty_at = None;
+            st.proof_at = None;
+            st.partial = None;
+            st.trim = cf::FeetTrim::default();
+            st.trim_ped = 0;
+            st.hip_probe_ped = 0;
+            st.hip_probe_next = 0;
+            st.hip_probe_seated = false;
+            for x in &mut st.extras {
+                *x = ExtraSlot::default();
+            }
+            st.next_extra_scan = 0;
+            st.model_cache.clear();
+            st.extra_cache_rev = st.extra_cache_rev.wrapping_add(1);
+        }
+    }
+    RELOAD_PENDING.store(true, Release);
+    crate::skin_tone::reload_on_open();
+    crate::walk_style::reload_on_open();
+}
+
+/// Full reset: clears `cac_body_pure::{face, fit, jiggle, skin, walk, eyes}`, wipes per-character
+/// disk files (`villain-wear-{face,fit,jiggle,skin,walk}-{key}.txt`) and eye-colour entries for BOTH
+/// `lead_model` and `active_key` (if distinct & non-zero), and detaches live/extra pose bindings so
+/// both live player and preview copy immediately restore to stock.
+pub fn full_reset(lead_model: u64, active_key: u64) {
+    full_reset_in(crate::data_dir(), lead_model, active_key);
+}
+
+fn full_reset_in(dir: Option<&std::path::Path>, lead_model: u64, active_key: u64) {
+    let mut keys = Vec::with_capacity(2);
+    if lead_model != 0 {
+        keys.push(lead_model);
+    }
+    if active_key != 0 && active_key != lead_model {
+        keys.push(active_key);
+    }
+    if let Some(d) = dir {
+        for &k in &keys {
+            for name in [
+                fp::file_name(k),
+                cf::file_name(k),
+                jg::file_name(k),
+                bp::skin::file_name(k),
+                bp::walk::file_name(k),
+            ] {
+                let p = d.join(name);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    {
+        let mut g = fp::lock();
+        g.values = fp::Values::default();
+        g.warp.clear();
+        g.sculpt_dragging = false;
+        g.sculpt_dots.clear();
+        g.sculpt_guide = None;
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    {
+        let mut g = cf::lock();
+        g.values = cf::Values::default();
+        g.rev += 1;
+    }
+    {
+        let mut g = jg::lock();
+        g.values = jg::Values::default();
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    {
+        let mut g = bp::skin::lock();
+        g.values = bp::skin::Values::default();
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    {
+        let mut g = bp::walk::lock();
+        g.pick = 0;
+        g.gait = 0;
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    {
+        let mut g = bp::eyes::lock();
+        g.rgb = None;
+        g.hover = None;
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    for &k in &keys {
+        let _ = crate::eye_colour::set_model_eye(k, None);
+    }
+    let now = crate::preview_copy::now_ms();
+    HL_SKEL.store(0, Release);
+    HL_OWNER.store(0, Release);
+    HL_SEATED.store(false, Relaxed);
+    HIP_LIFT.store(0, Release);
+    HIP_RAISE.store(0, Release);
+    HL_NOW.store(0, Release);
+    STALE.store(false, Relaxed);
+    if let Some(mut hl) = HL.try_lock_spins(4096) {
+        hl.clear_all();
+    }
+    publish(None);
+    unpublish_all_extra(now);
+    if let Ok(mut guard) = ST.lock() {
+        if let Some(st) = guard.as_mut() {
+            st.ped = 0;
+            st.model = 0;
+            st.skel = 0;
+            st.bound_rev = u64::MAX;
+            st.next_check = 0;
+            st.dirty_at = None;
+            st.proof_at = None;
+            st.partial = None;
+            st.trim = cf::FeetTrim::default();
+            st.trim_ped = 0;
+            st.ankles.clear();
+            st.hip_probe_ped = 0;
+            st.hip_probe_next = 0;
+            st.hip_probe_seated = false;
+            for x in &mut st.extras {
+                *x = ExtraSlot::default();
+            }
+            st.next_extra_scan = 0;
+            st.model_cache.clear();
+            st.extra_cache_rev = st.extra_cache_rev.wrapping_add(1);
+        }
+    }
+    RELOAD_PENDING.store(true, Release);
+    crate::skin_tone::reload_on_open();
+    crate::walk_style::reload_on_open();
+}
+
 /// Saves the face and bounce choices of `model` (each only when its feature is on).
 fn save_all(model: u64) {
     if model == 0 {
         return;
     }
     if ENABLED.load(Relaxed) {
-        let v = fp::lock().values;
-        save(model, &v);
+        let (v, warp) = {
+            let g = fp::lock();
+            (g.values, g.warp.clone())
+        };
+        save(model, &v, &warp);
     }
     if JIGGLE_ON.load(Relaxed) {
         let v = jg::lock().values;
@@ -1724,6 +1904,49 @@ pub fn place_early(game: usize) {
         // Join PengVIn's detour chain early when available; on Windows / non-chain hosts, defer S_POSE_JOB & S_COPY_JOB
         // until height actually differs from 1.0 so Kerosene's own height hooks always see original prologues.
         install_hl_hooks_chain_only(game);
+    }
+}
+
+/// Save-load teardown: detaches `LIVE` and `EXTRA` bindings (safely retiring old pointers), zeroes
+/// hip-lift skeleton/owner latches, clears `HL` frame tracking, and resets script-thread ped state so
+/// callbacks never dereference pre-load skeleton pointers across a save reload.
+pub(crate) fn on_save_load() {
+    let now = crate::preview_copy::now_ms();
+    HL_SKEL.store(0, Release);
+    HL_OWNER.store(0, Release);
+    HL_SEATED.store(false, Relaxed);
+    HIP_LIFT.store(0, Release);
+    HIP_RAISE.store(0, Release);
+    HL_NOW.store(0, Release);
+    STALE.store(false, Relaxed);
+    if let Some(mut hl) = HL.try_lock_spins(4096) {
+        hl.clear_all();
+    }
+    let old_live = LIVE.swap(std::ptr::null_mut(), AcqRel);
+    retire_ptr(old_live, now);
+    unpublish_all_extra(now);
+    if let Ok(mut guard) = ST.try_lock() {
+        if let Some(st) = guard.as_mut() {
+            st.ped = 0;
+            st.model = 0;
+            st.skel = 0;
+            st.bound_rev = u64::MAX;
+            st.next_check = 0;
+            st.dirty_at = None;
+            st.proof_at = None;
+            st.had_copy = false;
+            st.partial = None;
+            st.trim = cf::FeetTrim::default();
+            st.trim_ped = 0;
+            st.hip_probe_ped = 0;
+            st.hip_probe_next = 0;
+            st.hip_probe_seated = false;
+            for x in &mut st.extras {
+                *x = ExtraSlot::default();
+            }
+            st.next_extra_scan = 0;
+            st.model_cache.clear();
+        }
     }
 }
 
@@ -1896,12 +2119,17 @@ fn extra_tick(
             continue;
         }
         let still_live = !excluded(ped)
-            && live_peds.iter().any(|&(p, m)| p == ped && m == st.extras[i].model);
+            && live_peds.iter().any(|&(p, m)| {
+                p == ped
+                    && m == st.extras[i].raw_model
+                    && crate::body_shape::body_key(m) == st.extras[i].model
+            });
         let still_wanted = still_live
             && extra_values_for(st, st.extras[i].model, face_on, jig_on, active_fv, active_jv, active_cf, active_rev).is_some();
         if !still_wanted {
             publish_extra(i, None, now);
             st.extras[i].ped = 0;
+            st.extras[i].raw_model = 0;
             st.extras[i].model = 0;
             st.extras[i].skel = 0;
             st.extras[i].partial = None;
@@ -1918,7 +2146,8 @@ fn extra_tick(
         if st.extras.iter().any(|x| x.ped == ped) {
             continue;
         }
-        if extra_values_for(st, m, face_on, jig_on, active_fv, active_jv, active_cf, active_rev).is_none() {
+        let key = crate::body_shape::body_key(m);
+        if extra_values_for(st, key, face_on, jig_on, active_fv, active_jv, active_cf, active_rev).is_none() {
             continue;
         }
         let Some(slot) = (0..EXTRA_MAX).find(|&i| {
@@ -1930,7 +2159,8 @@ fn extra_tick(
         };
         st.extras[slot] = ExtraSlot {
             ped,
-            model: m,
+            raw_model: m,
+            model: key,
             skel: 0,
             bound_rev: u64::MAX,
             next_bind: 0,
@@ -2080,9 +2310,12 @@ pub fn tick() {
         extra_cache_rev: 0,
         hl_fault_logged: false,
     });
-    if RELOAD_PENDING.swap(false, Relaxed) {
+    if RELOAD_PENDING.swap(false, AcqRel) {
         st.dirty_at = None;
+        st.ped = 0;
         st.model = 0;
+        st.skel = 0;
+        st.bound_rev = u64::MAX;
         st.model_cache.clear();
         st.extra_cache_rev = st.extra_cache_rev.wrapping_add(1);
     }
@@ -2177,7 +2410,8 @@ pub fn tick() {
         not_ready("Waiting for the game to finish loading.");
         return;
     }
-    let Some(model) = model_of(target) else { return not_ready("Waiting for the character.") };
+    let Some(raw_model) = model_of(target) else { return not_ready("Waiting for the character.") };
+    let model = crate::body_shape::body_key(raw_model);
     if model != st.model {
         st.dirty_at = None; // another character: choices not worn are dropped
         st.model = model;
@@ -2217,7 +2451,8 @@ pub fn tick() {
     }
     let values = if face_on { fvalues } else { fp::Values::default() };
     let jv = if jig_on { jvalues } else { jg::Values([0.0, 0.0, 0.5, 0.5]) };
-    let rev = frev ^ (jrev << 21) ^ (cf_rev << 42) ^ (body_size.to_bits() as u64);
+    let fswap_gen = crate::face_swap::FACE_SWAP_GEN.load(Relaxed);
+    let rev = frev ^ (jrev << 21) ^ (cf_rev << 42) ^ (body_size.to_bits() as u64) ^ fswap_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if rev != st.last_rev {
         st.last_rev = rev;
         if frev != floaded || jrev != jloaded {
@@ -2478,5 +2713,95 @@ mod tests {
         // Sitting down (lift = 0.0) restores base Z from negative lift.
         let (z_seat, r_seat) = hl.on_pose_job(work0, map, owner, Some(zd), 0.0).unwrap();
         assert!((z_seat - 1.0).abs() < 1e-6 && r_seat == 0.0);
+    }
+
+    static FACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn on_character_switch_clears_hip_latches_and_arms_reload() {
+        let _guard = FACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        HIP_LIFT.store(0.12_f32.to_bits(), Release);
+        HIP_RAISE.store(0.05_f32.to_bits(), Release);
+        HL_NOW.store(0.05_f32.to_bits(), Release);
+        RELOAD_PENDING.store(false, Release);
+
+        on_character_switch(1);
+
+        assert_eq!(HIP_LIFT.load(Acquire), 0);
+        assert_eq!(HIP_RAISE.load(Acquire), 0);
+        assert_eq!(HL_NOW.load(Acquire), 0);
+        assert!(LIVE.load(Acquire).is_null());
+        assert!(RELOAD_PENDING.load(Acquire));
+
+        RELOAD_PENDING.store(false, Release);
+    }
+
+    #[test]
+    fn full_reset_wipes_face_fit_jiggle_skin_walk_files_and_pure_state() {
+        let _guard = FACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-face-sculpt-reset-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cal_key: u64 = 0x5544_3322_1100_aa99;
+        for &k in &[cac_core::JASON_KEY, cal_key] {
+            for name in [
+                fp::file_name(k),
+                cf::file_name(k),
+                jg::file_name(k),
+                bp::skin::file_name(k),
+                bp::walk::file_name(k),
+            ] {
+                std::fs::write(dir.join(name), "dirty\n").unwrap();
+            }
+        }
+        // Unrelated lead file stays untouched.
+        let lucia_face = dir.join(fp::file_name(cac_core::LUCIA_KEY));
+        std::fs::write(&lucia_face, "face eye_s 0.05\n").unwrap();
+
+        {
+            let mut g = fp::lock();
+            g.values.set(0, 0.05);
+            g.warp.push(fp::WarpPt { v: 1, d: [0.01, 0.0, 0.0] });
+        }
+        cf::lock().values.set(0, 3.0);
+        jg::lock().values.set(0, 1.0);
+        bp::skin::lock().values.set(0, 40.0);
+        bp::walk::lock().pick = 0x1234_5678;
+        bp::eyes::lock().rgb = Some([10, 20, 30]);
+
+        full_reset_in(Some(&dir), cac_core::JASON_KEY, cal_key);
+
+        for &k in &[cac_core::JASON_KEY, cal_key] {
+            for name in [
+                fp::file_name(k),
+                cf::file_name(k),
+                jg::file_name(k),
+                bp::skin::file_name(k),
+                bp::walk::file_name(k),
+            ] {
+                assert!(!dir.join(&name).exists(), "{name} should be removed by full_reset");
+            }
+        }
+        assert!(lucia_face.exists(), "unrelated lead file must remain untouched");
+
+        {
+            let g = fp::lock();
+            assert!(!g.values.any());
+            assert!(g.warp.is_empty());
+            assert_eq!(g.rev, g.loaded_rev);
+        }
+        assert!(!cf::lock().values.any());
+        assert!(!jg::lock().values.any());
+        assert!(bp::skin::lock().values.is_default());
+        assert_eq!(bp::walk::lock().pick, 0);
+        assert_eq!(bp::eyes::lock().rgb, None);
+        assert!(LIVE.load(Acquire).is_null());
+        assert!(RELOAD_PENDING.load(Acquire));
+
+        RELOAD_PENDING.store(false, Release);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

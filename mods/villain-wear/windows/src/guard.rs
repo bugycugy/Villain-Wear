@@ -287,7 +287,11 @@ unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(p: *mut c_void) -> u64 {
 /// not caught).
 pub fn guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, Fault> {
     if SLOT.load(Relaxed) == NO_SLOT {
-        return Ok(f());
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| Fault {
+            code: PANIC,
+            address: 0,
+            data: 0,
+        });
     }
     // The TLS calls set the thread's last-error value; the game may be about to read its own.
     // SAFETY: plain reads and writes of this thread's last-error value.

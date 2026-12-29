@@ -57,6 +57,8 @@ static FORCED_HANDLER: AtomicU32 = AtomicU32::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 static PATCHES: Mutex<Vec<Patch>> = Mutex::new(Vec::new());
+static LINK: Mutex<Option<u64>> = Mutex::new(None);
+static IDENTITY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Answer {
@@ -95,20 +97,25 @@ fn part(base: usize, site: &Site, entity: u32) -> usize {
 }
 
 unsafe extern "win64" fn identity_asked(regs: *mut Regs) {
-    let regs = unsafe { &mut *regs };
-    regs.rax = 0;
-    let lent = LENT.load(Acquire);
-    if lent == 0 {
-        return;
-    }
-    BUSY.fetch_add(1, AcqRel);
-    // SAFETY of the call: a lookup without side effects, bytes checked before the hook was placed
-    match answer(lent, regs.rcx as u32, || part(GAME.load(Acquire), &S_PLAYER_PART, regs.rcx as u32) != 0) {
-        Answer::Own => {}
-        Answer::Lead => regs.rax = IDENTITY.as_ptr() as u64,
-        Answer::Nobody => regs.rcx = 0,
-    }
-    BUSY.fetch_sub(1, AcqRel);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let regs = unsafe { &mut *regs };
+        regs.rax = 0;
+        let lent = LENT.load(Acquire);
+        if lent == 0 {
+            return;
+        }
+        BUSY.fetch_add(1, AcqRel);
+        let is_player = || {
+            crate::guard::guarded(|| part(GAME.load(Acquire), &S_PLAYER_PART, regs.rcx as u32) != 0)
+                .unwrap_or(false)
+        };
+        match answer(lent, regs.rcx as u32, is_player) {
+            Answer::Own => {}
+            Answer::Lead => regs.rax = IDENTITY.as_ptr() as u64,
+            Answer::Nobody => regs.rcx = 0,
+        }
+        BUSY.fetch_sub(1, AcqRel);
+    }));
 }
 
 fn log(line: &str) {
@@ -125,16 +132,27 @@ pub fn place_early(game: usize) {
         return log("not the title build this knows, a swapped person gets copies of the lead's weapons only");
     }
     GAME.store(game, Release);
-    let patch = match hook::hook_entry_skippable(game + RVA_IDENTITY, &IDENTITY_PROLOGUE, identity_asked, "wheels: identity") {
-        Ok(p) => p,
-        Err(e) => return log(&format!("hook not placed: {e}")),
-    };
-    let patches = vec![patch];
-    if let Err(e) = hook::write_live(&patches) {
-        return log(&format!("hook not placed: {}", e.reason));
-    }
-    if let Ok(mut p) = PATCHES.lock() {
-        *p = patches;
+    if hook::host_has_detours() {
+        match hook::join_chain_skippable(game + RVA_IDENTITY, &IDENTITY_PROLOGUE, identity_asked, &IDENTITY_ORIGINAL) {
+            Ok(h) => {
+                if let Ok(mut g) = LINK.lock() {
+                    *g = Some(h);
+                }
+            }
+            Err(e) => return log(&format!("hook not placed: {e}")),
+        }
+    } else {
+        let patch = match hook::hook_entry_skippable(game + RVA_IDENTITY, &IDENTITY_PROLOGUE, identity_asked, "wheels: identity") {
+            Ok(p) => p,
+            Err(e) => return log(&format!("hook not placed: {e}")),
+        };
+        let patches = vec![patch];
+        if let Err(e) = hook::write_live(&patches) {
+            return log(&format!("hook not placed: {}", e.reason));
+        }
+        if let Ok(mut p) = PATCHES.lock() {
+            *p = patches;
+        }
     }
     HOOKED.store(true, Release);
     log("ready, a swapped person gets the lead's own weapon and item wheels");
@@ -268,6 +286,11 @@ pub fn let_go(person: H) {
 pub fn unload() {
     end();
     HOOKED.store(false, Release);
+    if let Ok(mut g) = LINK.try_lock() {
+        if let Some(h) = g.take() {
+            let _ = hook::leave_chain(h);
+        }
+    }
     let undo: Vec<Patch> = PATCHES.try_lock().map(|p| p.iter().map(hook::undo).collect()).unwrap_or_default();
     if !undo.is_empty() && hook::write_live(&undo).is_ok() {
         if let Ok(mut p) = PATCHES.try_lock() {

@@ -68,6 +68,9 @@ pub(crate) mod tex {
     pub(crate) fn bump_custom_bc7(name_hash: u64) -> bool {
         crate::tex_native::bump_custom_bc7(name_hash)
     }
+    pub(crate) fn on_save_load() {
+        crate::tex_native::on_save_load();
+    }
 }
 
 /// The native iris patch (`iris_native`): eye colours on Windows.
@@ -82,6 +85,9 @@ pub(crate) mod iris {
     }
     pub(crate) fn set_want(model: u64, rgb: Option<[u8; 3]>, is_preview: bool) {
         crate::iris_native::set_want(model, rgb, is_preview);
+    }
+    pub(crate) fn on_save_load() {
+        crate::iris_native::on_save_load();
     }
 }
 
@@ -217,4 +223,62 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
         CloseClipboard();
         ok
     }
+}
+
+/// Maximum UTF-8 bytes returned by [`get_clipboard_text`] (32 KiB).
+const CLIPBOARD_MAX_BYTES: usize = 32 * 1024;
+
+/// Reads `CF_UNICODETEXT` from the Windows clipboard, bounded to 32 KiB of decoded UTF-8.
+/// Returns `None` if the clipboard is busy, holds no Unicode text, or contains invalid UTF-16.
+pub fn get_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: `OpenClipboard(null)` opens the clipboard for reading and `CloseClipboard` runs on every path that
+    // opened it. `GetClipboardData` returns a clipboard-owned `HGLOBAL` (never freed by us); we lock it with
+    // `GlobalLock`, read at most `GlobalSize(handle) / 2` u16 units (capped at `CLIPBOARD_MAX_BYTES + 1` so we never
+    // scan huge clipboard payloads or split a surrogate right at the byte cap), and pair every lock with `GlobalUnlock`.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if !handle.is_null() {
+            let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(CLIPBOARD_MAX_BYTES + 1);
+            let ptr = GlobalLock(handle);
+            if !ptr.is_null() {
+                if max_units > 0 {
+                    let mut units = Vec::with_capacity(max_units.min(1024));
+                    let p = ptr.cast::<u16>();
+                    for i in 0..max_units {
+                        let u = p.add(i).read_unaligned();
+                        if u == 0 {
+                            break;
+                        }
+                        units.push(u);
+                    }
+                    out = decode_utf16_bounded(&units, CLIPBOARD_MAX_BYTES);
+                }
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+fn decode_utf16_bounded(units: &[u16], max_bytes: usize) -> Option<String> {
+    let mut s = String::with_capacity(units.len().min(max_bytes));
+    for r in char::decode_utf16(units.iter().copied()) {
+        if s.len() >= max_bytes {
+            break;
+        }
+        let ch = r.ok()?;
+        if s.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        s.push(ch);
+    }
+    Some(s)
 }

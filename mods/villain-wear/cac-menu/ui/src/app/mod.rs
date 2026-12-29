@@ -12,19 +12,21 @@ use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cac_core::camera::{CameraConventions, CameraInput, CameraKeys, ViewPreset};
+use cac_core::camera::{CameraConventions, CameraInput, CameraKeys, FramingPreset, StudioLighting, ViewPreset};
+use cac_core::faces::{FaceCatalog, FaceEntry, FaceFilter, FaceResidency, FaceSource};
 use cac_core::models::{Kind, Level, Mechanism, ModelCatalog, Protagonist as ModelProtagonist};
 use cac_core::presenter::{CharacterBounds, Protagonist, Readout, StagePresenter, StudioArea};
 use cac_core::world::CameraMode;
 use cac_core::{Appearance, Environment, Gender, Piece, TryOnInput, TryOnStatus};
 
-use crate::backend::{Backend, Controls, HookState, View, WardrobeMode};
+use crate::backend::{Backend, Controls, FaceSwapState, HookState, View, WardrobeMode};
 use crate::camera_ui::{self, CameraAction, CameraWidget};
 use crate::environment::EntryRefusal;
 use crate::model_confirm::{self, ConfirmButton};
 use crate::model_browser::{AppearanceStateView, BrowserAction, BrowserKey, BrowserLayout, ModelBrowser, ModelBrowserView, PendingOp, Target as BrowserTarget};
 use crate::studio_panel::{PanelAction, PanelKey, PanelLayout, StudioPanel, Target};
 use crate::target_select::{self as ts, Choice, Confirm, TargetAsk, TargetView};
+use crate::viewport::{StudioBarAction, StudioBarState};
 use crate::world_status::WorldStatusView;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::gfx::Gfx;
@@ -83,6 +85,8 @@ pub enum Tab {
     Fur,
     /// Garment Studio (garment_panel; on the rail only while `garment_studio = on`).
     Garment,
+    /// Villain-Voice pack switcher (voice_panel; shown on the rail only when VillainVoice is installed).
+    Voice,
     /// Options (settings_panel; cac_core::menu_settings, owner 12-11): last on the rail.
     Settings,
 }
@@ -90,7 +94,7 @@ pub enum Tab {
 /// Height kept under the tabs for the controller note (LB / RB).
 pub const RAIL_NOTE_H: f32 = 96.0;
 
-pub const TABS: [(Tab, &str, Icon); 17] = [
+pub const TABS: [(Tab, &str, Icon); 18] = [
     (Tab::Character, "Character", Icon::Character),
     (Tab::Body, "Body", Icon::Body),
     (Tab::Skin, "Skin", Icon::Skin),
@@ -105,6 +109,7 @@ pub const TABS: [(Tab, &str, Icon); 17] = [
     (Tab::Fur, "Fur", Icon::Mask),
     (Tab::Looks, "Saved outfits", Icon::Looks),
     (Tab::Animations, "Animations", Icon::Dance),
+    (Tab::Voice, "Voice", Icon::Character),
     (Tab::Addon, "Add-on", Icon::Body),
     (Tab::Garment, "Garment Studio", Icon::Clothing),
     (Tab::Settings, "Settings", Icon::Gear),
@@ -269,8 +274,33 @@ pub enum Btn {
     RandomCharacter,
 }
 
+/// Which sections of a saved look `Apply` loads (Modmee `saved_part` style): outfit-only by default so loading
+/// an outfit leaves body and face sculpts untouched unless explicitly chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LookScope {
+    #[default]
+    Outfit,
+    Whole,
+    Body,
+    Face,
+}
+
+impl LookScope {
+    pub const ALL: [LookScope; 4] = [LookScope::Outfit, LookScope::Whole, LookScope::Body, LookScope::Face];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LookScope::Outfit => "Outfit only",
+            LookScope::Whole => "Whole look",
+            LookScope::Body => "Body only",
+            LookScope::Face => "Face only",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookAct {
+    Scope(LookScope),
     Apply,
     Overwrite,
     Delete,
@@ -301,6 +331,10 @@ pub enum LookAct {
     Wardrobe,
     /// One wardrobe slot (0-based): pressed twice, it saves the look there (`take_wardrobe_save`).
     WardSlot(usize),
+    /// Copies a compact 1-line `VW1:...` character share code to the clipboard (`take_copy_code`).
+    CopyCode,
+    /// Imports a compact 1-line `VW1:...` character share code from the clipboard (`take_paste_code`).
+    PasteCode,
 }
 
 /// One slot of the title's wardrobe as the host read it.
@@ -340,11 +374,44 @@ pub fn version() -> Option<&'static str> {
     VERSION.get().copied()
 }
 
+/// Sub-tabs inside `Tab::Character` (keeps the 18-tab rail untouched).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CharacterSubTab {
+    #[default]
+    Overview,
+    FaceSwap,
+}
+
+impl CharacterSubTab {
+    pub const ALL: [CharacterSubTab; 2] = [CharacterSubTab::Overview, CharacterSubTab::FaceSwap];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CharacterSubTab::Overview => "Character",
+            CharacterSubTab::FaceSwap => "Face Swap",
+        }
+    }
+}
+
 /// The look controls of the Character and Looks screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctl {
+    /// Segmented sub-tab inside the Character screen (`[ Character | Face Swap ]`).
+    CharSubTab(CharacterSubTab),
+    /// Face Swap: Auto-match body skin color toggle pill.
+    FaceAutoSkin,
+    /// Face Swap: Copy Nearest NPC face action button.
+    FaceCopyNpc,
+    /// Face Swap: search input box.
+    FaceSearch,
+    /// Face Swap: source filter pills (`All | Story | Ambient`).
+    FaceFilter(FaceFilter),
+    /// Face Swap: card in the filtered face grid (`0` = Stock Face, `1..` = catalog entries).
+    FaceCard(usize),
     ModToggle,
     LookPick(usize),
+    /// Compact look stepper used when a model has many outfits (>10), replacing a multi-page number grid.
+    LookStepper,
     Wardrobe(WardrobeMode),
     SaveOutfit,
     PutOn,
@@ -401,10 +468,16 @@ pub enum Hit {
     Panel,
     /// A camera widget button (only while the studio is active).
     Cam(CameraAction),
+    /// A compact floating Studio Bar camera preset or lighting stepper button.
+    StudioBar(StudioBarAction),
     /// Anywhere inside the open studio panel: it wins over the camera widget, the stage drag and everything else.
     StudioPanel,
     /// Anywhere inside the open model browser (it covers the same dock as the studio panel and wins over everything behind).
     ModelBrowser,
+    /// Clear `"x"` inside the Face Swap search box.
+    FaceSearchX,
+    /// A card in the Face Swap grid (`0` = pinned Stock Face, `1..` = filtered catalog entries).
+    FaceCard(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,6 +544,16 @@ pub struct Geo {
     /// Zone colourway picker buttons on visible Fur tab cards: (result index, button rect).
     pub card_zones: Vec<(usize, Rect)>,
     pub ctl: Vec<(Ctl, Rect)>,
+    /// Face Swap sub-tab: visible face cards `(card_idx, rect)` where `0` = Stock Face and `1..` = filtered catalog faces.
+    pub face_cards: Vec<(usize, Rect)>,
+    /// Face Swap sub-tab: active face status readout line.
+    pub face_status: Option<Rect>,
+    /// Face Swap sub-tab: optional blocked-reason info banner.
+    pub face_blocked: Option<Rect>,
+    /// Face Swap sub-tab: live match count rect on the filter row.
+    pub face_count: Option<Rect>,
+    /// Face Swap sub-tab: clear `"x"` rect inside the search box.
+    pub face_search_x: Option<Rect>,
 }
 
 pub struct App {
@@ -511,10 +594,12 @@ pub struct App {
     /// A Random character press that came while a character change ran: it goes again once that change ends (owner
     /// 12-17: the press was dropped and had to be made twice).
     random_queued: bool,
-    /// Random character changed the model and no Wear kept it since: closing without Wear switches back
-    /// (`take_model_revert`).
+    /// Random character or Stand trial changed the model and no Wear kept it since: closing without Wear asks first
+    /// and switches back (`take_model_revert`).
     model_tried: bool,
     model_revert: bool,
+    /// True when the queued `BrowserAction::Apply` came from `random_character()` instead of explicit Models -> Apply.
+    apply_from_random: bool,
     /// Random look: worn pieces still to be dyed their palette colour once the preview copy wears them, and until when.
     random_dyes: (Vec<(u32, [u8; 3])>, u64),
     /// The top bar button pressed last and when (`now`): drawn pressed in, then lit for a second (owner 12-17).
@@ -593,6 +678,8 @@ pub struct App {
     pub(crate) garment: crate::garment_panel::GarmentPanel,
     /// The Settings tab (settings_panel).
     pub(crate) settings: crate::settings_panel::SettingsPanel,
+    /// The Voice tab (voice_panel; shown when VillainVoice is present).
+    pub(crate) voice: crate::voice_panel::VoicePanel,
     /// The scroll the last drawn frame was laid out with (a glide moves `scroll` after layout, before the next input).
     scroll_drawn: f32,
     /// A card to keep where it is on screen across the next layout: (result index, its top before, design units).
@@ -641,7 +728,8 @@ pub struct App {
     saved_dirty: Vec<Gender>,
     /// Leads whose looks file could not be written.
     saved_unwritten: Vec<Gender>,
-    applied_look: Option<Appearance>,
+    applied_look: Option<(Appearance, LookScope)>,
+    pub(crate) look_scope: LookScope,
     /// The look the loaded save gave the played character (the host reads it at each load): Full reset loads it.
     save_look: Option<Vec<Piece>>,
     /// The host's load count of `save_look` last taken as Reset's look.
@@ -687,6 +775,8 @@ pub struct App {
     /// Pieces the player chose to keep (A, click, Enter on a fitting piece not yet worn), for the host to put on its
     /// preview character whatever the try-on backend made of the click (owner 2026-12-10: nothing kept in game).
     kept: Vec<(u32, Option<u32>)>,
+    /// Index in `kept` up to which catalog Hair Color / Facial Hair & Brow Color clears have already run.
+    kept_hc_checked: usize,
     /// None / Default changes for the host's copy, each one base change (pieces off, pieces on): `take_kind_changes`.
     kind_changes: Vec<(Vec<u32>, Vec<(u32, u32)>)>,
     /// The Fur tab's items (`set_fur`).
@@ -738,6 +828,10 @@ pub struct App {
     section_out: SectionCamInput,
     /// The view button last chosen for the section camera (lit in the widget); none after Reset or a new screen.
     section_view: Option<ViewPreset>,
+    /// Active camera & lighting state rendered by the bottom-center Studio Bar.
+    pub(crate) studio_bar_state: StudioBarState,
+    /// Queued Studio Bar camera preset request `(framing, back)` drained by the host via `take_studio_camera_ask`.
+    studio_camera_ask: Option<(FramingPreset, bool)>,
     /// Milliseconds not yet consumed by a fixed camera step.
     cam_acc: f32,
     /// Drag and wheel deltas waiting for the next fixed step.
@@ -785,6 +879,10 @@ pub struct App {
     export_asked: Option<(String, Appearance)>,
     /// Import asked: `take_import`.
     import_asked: bool,
+    /// Copy 1-line share code asked (name, look): `take_copy_code`.
+    copy_code_asked: Option<(String, Appearance)>,
+    /// Paste 1-line share code asked: `take_paste_code`.
+    paste_code_asked: bool,
     /// Copy bug report asked: `take_bug_report`.
     bug_report_asked: bool,
     /// Spawn asked (the saved look): `take_spawn`.
@@ -827,6 +925,18 @@ pub struct App {
     target_confirm: Option<(Confirm, ConfirmButton)>,
     /// Each lead's own menu state (undo, redo, saved looks), kept while the other is edited.
     lead_book: Vec<(Gender, LeadState)>,
+    // ---- Character -> Face Swap sub-tab
+    pub(crate) char_sub_tab: CharacterSubTab,
+    pub(crate) face_filter: FaceFilter,
+    pub(crate) face_search: String,
+    pub(crate) face_search_focus: bool,
+    pub(crate) face_swap_state: FaceSwapState,
+    pub(crate) face_catalog_cache: Option<Arc<FaceCatalog>>,
+    pub(crate) face_filtered: Vec<usize>,
+    pub(crate) face_filter_key: (usize, usize, Gender, FaceFilter, String),
+    pub(crate) face_hover_pending: Option<(u32, u64)>,
+    pub(crate) face_preview_sent: Option<u32>,
+    pub(crate) face_card_focus: usize,
 }
 
 /// One lead's menu state while the other lead is edited (`App::set_edited_lead`).
@@ -841,6 +951,11 @@ struct LeadState {
     baseline: Option<Appearance>,
     saved_host_baseline: Option<Vec<Piece>>,
     wore_this_session: bool,
+    unworn: bool,
+    full_reset: bool,
+    wearing: bool,
+    wearing_name: Option<(String, u64)>,
+    worn_mark: bool,
 }
 
 /// The height of the card's plate at four cards per row: the garment's picture area across the top of the card (design
@@ -986,17 +1101,29 @@ const CAM_MAX_STEPS: u32 = 16;
 const CAM_PRESS_MIN_MS: u64 = 120;
 /// A mouse hover rests this long on a piece before its preview starts (owner 12-13).
 pub const HOVER_DWELL_MS: u64 = 300;
+/// Hover debounce before previewing a base-resident donor face on the preview copy (ms).
+pub const FACE_HOVER_DEBOUNCE_MS: u64 = 150;
+/// Height of the `[ Character | Face Swap ]` segmented sub-tab pills (matches `LookScope` pills).
+pub const CHAR_SUBTAB_H: f32 = 40.0;
+/// Gap beneath the `[ Character | Face Swap ]` segmented sub-tab pills.
+pub const CHAR_SUBTAB_GAP: f32 = 14.0;
+/// Card height in the Face Swap responsive grid (design units).
+pub const FACE_CARD_H: f32 = 144.0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CharLayout {
+    pub subtabs: [Rect; 2],
     pub banner: Option<Rect>,
     pub mod_row: Rect,
     pub look_label: f32,
     pub looks: Vec<Rect>,
+    /// Compact `-  N / M  +` look stepper when `look_count > 10` (empty `looks` grid).
+    pub look_stepper: Option<Rect>,
     pub ward_label: f32,
     pub ward: Vec<Rect>,
     pub ward_desc: Rect,
-    pub commit: Rect,
+    /// Only laid out when the backend reports `controls.commit`.
+    pub commit: Option<Rect>,
     /// Header baseline of the option rows, and the rows (option index, place); empty when none is shown.
     pub options_label: f32,
     pub options: Vec<(usize, Rect)>,

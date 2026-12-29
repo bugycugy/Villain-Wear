@@ -17,10 +17,22 @@
 /// How a piece takes part in the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Body, head, skin, hair, make-up: always the set's.
+    /// Core anatomy (body, head, eyes, teeth, eyecaps, skintone): always the set's.
     Person,
-    /// Anything else: gives way under the rules above.
+    /// Salon, barber, mirror, makeup, nails and tattoos: stays through cutscenes and trunk/wardrobe outfit swaps,
+    /// steps aside per kind when the title shows a new pick (or a restyle variant of the same piece) unless `lock_wear`.
+    Grooming,
+    /// Clothes & accessories: gives way per kind on store previews/purchases, steps aside as a whole on trunk /
+    /// wardrobe / mission outfit swaps (>= 2 new kinds), stays through cutscenes (and always when `lock_wear`).
     Clothing,
+}
+
+/// Runtime policy for [`SetState::gate_with_policy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatePolicy {
+    /// User enabled "Keep Wear look" on the Model/Character tab: keep Wear look through missions, trunk, wardrobe,
+    /// mirror, salon and stores instead of updating from game changes.
+    pub lock_wear: bool,
 }
 
 /// One piece of an outfit: the item, its variant, the kind (the item's category) and its role.
@@ -44,6 +56,48 @@ pub struct SetState {
     /// full-outfit preview) stepped aside so unrepresented Wear accessories (hats, eyewear, gloves, masks) do not layer
     /// over it. Clears back to false as soon as the title returns to `base` (0 new clothing kinds).
     whole_aside: bool,
+}
+
+/// Builds the title baseline (`before`) for a new Wear publish so consecutive Wear presses and post-reload
+/// Wear presses (after `live_hair_tick`/`kept_look_tick`) never replace the title's underlying stock/salon/store
+/// items with Wear's own previous picks.
+///
+/// - Any `(item, pack)` in `before` that matches `prev_wear` (and not `prev_base`) is replaced by `prev_base`'s
+///   entry(s) of the same kind (or omitted when `prev_base` had none in that kind).
+/// - Any `(item, pack)` in `before` that is not in `prev_wear` is kept as-is (a genuine title/store/salon/mirror/
+///   wardrobe change).
+/// - Any grooming item in `prev_base` whose kind is absent from the result (e.g. a fur mask hid hair during Wear #1)
+///   is carried forward so the title's underlying hair/brows stay in `base`.
+pub fn merge_before_pairs(
+    prev_wear: &[(u32, u32)],
+    prev_base: &[(u32, u32)],
+    before: &[(u32, u32)],
+    kind_of: &dyn Fn(u32) -> u32,
+    is_grooming_kind: &dyn Fn(u32) -> bool,
+) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(before.len().max(prev_base.len()));
+    let matches_pair = |list: &[(u32, u32)], item: u32, pack: u32| {
+        list.iter().any(|&(li, lp)| li == item && (lp == 0 || pack == 0 || lp == pack))
+    };
+    for &(item, pack) in before {
+        if matches_pair(prev_wear, item, pack) && !matches_pair(prev_base, item, pack) {
+            let k = kind_of(item);
+            for &pb in prev_base.iter().filter(|&&(bi, _)| kind_of(bi) == k) {
+                if !out.iter().any(|&(i, _)| i == pb.0) {
+                    out.push(pb);
+                }
+            }
+        } else if !out.iter().any(|&(i, _)| i == item) {
+            out.push((item, pack));
+        }
+    }
+    for &pb in prev_base {
+        let k = kind_of(pb.0);
+        if is_grooming_kind(k) && !out.iter().any(|&(i, _)| kind_of(i) == k) {
+            out.push(pb);
+        }
+    }
+    out
 }
 
 /// The clothes a dress of the title takes off: the title shows `game`, the character wears `worn` (clothes only matter).
@@ -80,8 +134,37 @@ pub enum Verdict {
     Replace(Vec<(u32, u32)>),
 }
 
+/// Hair colour metaped slot hash (`haircolor`, `0x83BC_550A`).
+pub const HAIR_COLOUR_KIND: u32 = 0x83BC_550A;
+
+/// Removable salon/barber/parlor cosmetic slot hashes: makeup (lipstick, eyeshadow, eyeliner, blush, full-face),
+/// facial hair / beards, fingernails, and tattoos (`parlor_logic::is_tattoo_slot`).
+/// Excludes primary hairstyles, brows, and lashes so those never vanish to empty.
+pub fn is_removable_cosmetic_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        0x9F7C_E58F
+            | 0x8CBF_FD53
+            | 0x424F_80A0
+            | 0x8397_3CBA
+            | 0xD45C_C3CE
+            | 0x44D2_709F
+            | 0xB84D_B493
+            | 0x85DC_8364
+            | 0x1A19_EE85
+            | 0x129C_4311
+            | 0xB7F3_ECA1
+            | 0xC97C_0C01
+            | 0x2F85_56CD
+    ) || crate::parlor_logic::is_tattoo_slot(kind)
+}
+
 fn has(list: &[Piece], kind: u32, item: u32) -> bool {
     list.iter().any(|p| p.kind == kind && p.item == item)
+}
+
+fn has_same_pair(list: &[Piece], kind: u32, item: u32, pack: u32) -> bool {
+    list.iter().any(|p| p.kind == kind && p.item == item && (p.pack == pack || p.pack == 0 || pack == 0))
 }
 
 fn kinds_of(list: &[Piece], kind: u32) -> usize {
@@ -152,15 +235,29 @@ impl SetState {
         game.iter().any(|g| g.kind == k && g.role == Role::Clothing && self.is_new(g) && choice(g))
     }
 
-    /// Like [`gate`], also knowing what the character was wearing right before this dress (`worn`). When the title puts
-    /// on a whole new outfit at once (>= 2 distinct clothing kinds new against both `base` and `worn`: a car-trunk or
-    /// home-wardrobe outfit, a mission outfit, or a shop full-outfit preview), every clothing kind steps aside so old
-    /// Wear accessories (hats, eyewear, shorts, gloves, masks) do not layer over it while `Role::Person` stays the set's.
-    /// Single-item shop previews and consecutive single-item purchases change one kind at a time and keep the rest of the
-    /// set; returning to `base` (0 new clothing kinds, e.g. leaving a shop without buying) brings the set right back.
-    pub fn gate_with_worn(&mut self, game: &[Piece], worn: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> Verdict {
+    /// Like [`gate_with_worn`], parameterized by [`GatePolicy`] (`lock_wear = false` by default: keep Wear items
+    /// through cutscenes, update on story missions, trunk/wardrobe, mirror, salon and stores; `lock_wear = true`:
+    /// keep the Wear look through all of them).
+    pub fn gate_with_policy(&mut self, game: &[Piece], worn: &[Piece], policy: GatePolicy, choice: &dyn Fn(&Piece) -> bool) -> Verdict {
         if self.mine.is_empty() || game.is_empty() {
             return Verdict::Leave;
+        }
+        let plain = |v: &[Piece]| -> Vec<(u32, u32)> {
+            let mut r: Vec<(u32, u32)> = v.iter().map(|p| (p.item, p.pack)).collect();
+            r.sort_unstable();
+            r.dedup();
+            r
+        };
+        if policy.lock_wear {
+            let mut out: Vec<Piece> = Vec::new();
+            out.extend(self.mine.iter().copied());
+            for g in game {
+                if !out.iter().any(|p| p.kind == g.kind) {
+                    out.push(*g);
+                }
+            }
+            let (a, b) = (plain(&out), plain(game));
+            return if a == b { Verdict::Leave } else { Verdict::Replace(a) };
         }
         let mut new_vs_base: Vec<u32> = Vec::new();
         let mut new_vs_both: Vec<u32> = Vec::new();
@@ -177,19 +274,8 @@ impl SetState {
         if !self.base.is_empty() && (new_vs_both.len() >= 2 || (self.whole_aside && new_vs_base.len() >= 2)) {
             self.whole_aside = true;
             let mut out: Vec<Piece> = Vec::new();
-            out.extend(self.mine.iter().filter(|p| p.role == Role::Person));
-            for g in game.iter().filter(|g| g.role == Role::Person) {
-                if !out.iter().any(|p| p.kind == g.kind) {
-                    out.push(*g);
-                }
-            }
+            self.push_person_and_grooming(&mut out, game, false, choice);
             out.extend(game.iter().copied().filter(|g| g.role == Role::Clothing));
-            let plain = |v: &[Piece]| -> Vec<(u32, u32)> {
-                let mut r: Vec<(u32, u32)> = v.iter().map(|p| (p.item, p.pack)).collect();
-                r.sort_unstable();
-                r.dedup();
-                r
-            };
             let (a, b) = (plain(&out), plain(game));
             return if a == b { Verdict::Leave } else { Verdict::Replace(a) };
         }
@@ -199,19 +285,106 @@ impl SetState {
         self.gate(game, choice)
     }
 
-    /// Works out the outfit for the title's `game` outfit.
-    pub fn gate(&self, game: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> Verdict {
-        if self.mine.is_empty() || game.is_empty() {
-            return Verdict::Leave;
+    /// Returns `true` ONLY when `!policy.lock_wear` AND `game` carries a `0x83BC_550A` (hair colour) piece that is
+    /// genuinely new (not already in `self.base` and not already in `self.mine` with the same `(item, pack)`) AND is
+    /// kept in the final outfit (`verdict_list` is `None` for `Verdict::Leave`, or present in `verdict_list`).
+    pub fn title_changed_hair_colour(&self, game: &[Piece], verdict_list: Option<&[(u32, u32)]>, policy: GatePolicy) -> bool {
+        if policy.lock_wear {
+            return false;
         }
-        let mut out: Vec<Piece> = Vec::new();
-        // the person: the set's pieces; the title's person pieces only in kinds the set has none of
+        game.iter().any(|g| {
+            g.kind == HAIR_COLOUR_KIND
+                && !has_same_pair(&self.base, HAIR_COLOUR_KIND, g.item, g.pack)
+                && !has_same_pair(&self.mine, HAIR_COLOUR_KIND, g.item, g.pack)
+                && verdict_list.is_none_or(|list| list.iter().any(|&(li, lp)| li == g.item && lp == g.pack))
+        })
+    }
+
+    /// Backwards-compatible wrapper with default policy (`lock_wear = false`).
+    pub fn gate_with_worn(&mut self, game: &[Piece], worn: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> Verdict {
+        self.gate_with_policy(game, worn, GatePolicy::default(), choice)
+    }
+
+    /// Whether an empty grooming kind `k` in `game` represents an explicit salon/barber/parlor removal of a
+    /// removable cosmetic (makeup, beard, nails, tattoos) rather than a cutscene redress or full outfit wipe.
+    fn salon_removed_cosmetic(&self, k: u32, game: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> bool {
+        if self.base.is_empty() || !is_removable_cosmetic_kind(k) {
+            return false;
+        }
+        // Reject full outfit wipes or partial clothing-only/body-only fragments.
+        let has_clothing = game.iter().any(|g| g.role == Role::Clothing);
+        let has_body_or_grooming = game.iter().any(|g| g.role == Role::Person || g.role == Role::Grooming);
+        if !has_clothing || !has_body_or_grooming {
+            return false;
+        }
+        // Case 1: the cosmetic existed in `base` (the game's saved appearance knew it), and now the title omitted it.
+        if self.base.iter().any(|b| b.kind == k && b.role == Role::Grooming) {
+            return true;
+        }
+        // Case 2: `game` is demonstrably a live salon/barber/parlor dress (carries another new grooming choice,
+        // or carries Wear-only pieces from the live ped rather than pre-Wear stock clothes).
+        let has_new_grooming = game.iter().any(|g| g.role == Role::Grooming && self.is_new(g) && choice(g));
+        let carries_wear_piece = game.iter().any(|g| has(&self.mine, g.kind, g.item) && !has(&self.base, g.kind, g.item));
+        let has_new_clothing = game.iter().any(|g| g.role == Role::Clothing && self.is_new(g) && choice(g));
+        has_new_grooming || (carries_wear_piece && !has_new_clothing)
+    }
+
+    /// Appends `Role::Person` (always the set's) and `Role::Grooming` (stays unless the title shows a new pick in that
+    /// kind, a variant change on the same item, or a salon removal of a removable cosmetic when `allow_cosmetic_removal`).
+    fn push_person_and_grooming(&self, out: &mut Vec<Piece>, game: &[Piece], allow_cosmetic_removal: bool, choice: &dyn Fn(&Piece) -> bool) {
+        // Core anatomy: always the set's; title anatomy only in kinds the set lacks.
         out.extend(self.mine.iter().filter(|p| p.role == Role::Person));
         for g in game.iter().filter(|g| g.role == Role::Person) {
             if !out.iter().any(|p| p.kind == g.kind) {
                 out.push(*g);
             }
         }
+        // Salon / barber / mirror / makeup / nails / tattoos: step aside per kind on new title picks, restyle
+        // variants, or explicit salon removals of removable cosmetics.
+        let mut gkinds: Vec<u32> = self
+            .mine
+            .iter()
+            .chain(game.iter())
+            .filter(|p| p.role == Role::Grooming)
+            .map(|p| p.kind)
+            .collect();
+        gkinds.sort_unstable();
+        gkinds.dedup();
+        for k in gkinds {
+            let mine: Vec<Piece> = self.mine.iter().copied().filter(|p| p.kind == k && p.role == Role::Grooming).collect();
+            let theirs: Vec<Piece> = game.iter().copied().filter(|p| p.kind == k && p.role == Role::Grooming).collect();
+            if mine.is_empty() {
+                out.extend(theirs);
+            } else if theirs.is_empty() && allow_cosmetic_removal && self.salon_removed_cosmetic(k, game, choice) {
+                // Salon explicitly removed this cosmetic (makeup, beard, nails, tattoo): leave kind empty.
+            } else if mine.len() > 1 {
+                out.extend(mine.iter().copied());
+                out.extend(theirs.iter().copied().filter(|g| self.is_new(g) && choice(g) && !has(&mine, k, g.item)));
+            } else {
+                let m = mine[0];
+                let step = !self.base.is_empty()
+                    && theirs.iter().any(|g| {
+                        let same_as_base_pack =
+                            self.base.iter().any(|b| b.kind == k && b.item == g.item && b.pack != 0 && b.pack == g.pack);
+                        let restyled = g.item == m.item && g.pack != 0 && g.pack != m.pack && !same_as_base_pack;
+                        choice(g) && (self.is_new(g) || restyled)
+                    });
+                if step {
+                    out.extend(theirs);
+                } else {
+                    out.extend(mine);
+                }
+            }
+        }
+    }
+
+    /// Works out the outfit for the title's `game` outfit.
+    pub fn gate(&self, game: &[Piece], choice: &dyn Fn(&Piece) -> bool) -> Verdict {
+        if self.mine.is_empty() || game.is_empty() {
+            return Verdict::Leave;
+        }
+        let mut out: Vec<Piece> = Vec::new();
+        self.push_person_and_grooming(&mut out, game, true, choice);
         let mut kinds: Vec<u32> = self.mine.iter().chain(game.iter()).filter(|p| p.role == Role::Clothing).map(|p| p.kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
@@ -482,5 +655,218 @@ mod tests {
         let mut g2 = items(&v2);
         g2.sort_unstable();
         assert_eq!(g2, vec![71, 81, 300, 400, 500]);
+    }
+
+    fn grm(item: u32, kind: u32) -> Piece {
+        Piece { item, pack: 1, kind, role: Role::Grooming }
+    }
+    fn grm_var(item: u32, pack: u32, kind: u32) -> Piece {
+        Piece { item, pack, kind, role: Role::Grooming }
+    }
+
+    #[test]
+    fn salon_haircut_and_mirror_restyle_update_by_default_and_trunk_keeps_grooming() {
+        const BROWS: u32 = 3;
+        const TATTOO: u32 = 4;
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm_var(501, 1, HAIR), grm(502, BROWS), grm(503, TATTOO), clo(100, TOP), clo(200, BOTTOM)],
+            vec![grm_var(8, 1, HAIR), grm(9, BROWS), clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn = s.worn();
+        // Cutscene / routine redress sends stock hair 8, stock brows 9, stock clothes 1+2 -> all Wear items stay!
+        let cutscene = [per(99, BODY), grm_var(8, 1, HAIR), grm(9, BROWS), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got = items(&s.gate_with_worn(&cutscene, &worn, &all_choice));
+        got.sort_unstable();
+        assert_eq!(got, vec![100, 200, 500, 501, 502, 503]);
+
+        // Salon haircut: new hair 601 steps aside while Wear clothes, brows, tattoo and body stay.
+        let salon = [per(99, BODY), grm_var(601, 1, HAIR), grm(9, BROWS), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got_salon = items(&s.gate_with_worn(&salon, &worn, &all_choice));
+        got_salon.sort_unstable();
+        assert_eq!(got_salon, vec![100, 200, 500, 502, 503, 601]);
+
+        // Mirror restyle: same hair item 501 with new pack 2 steps aside cleanly!
+        let mirror = [per(99, BODY), grm_var(501, 2, HAIR), grm(9, BROWS), clo(1, TOP), clo(2, BOTTOM)];
+        let v_mirror = s.gate_with_worn(&mirror, &worn, &all_choice);
+        let Verdict::Replace(pairs) = v_mirror else { panic!("expected Replace") };
+        assert!(pairs.contains(&(501, 2)), "mirror restyle pack 2 must win: {pairs:?}");
+        assert!(!pairs.contains(&(501, 1)));
+
+        // Trunk / wardrobe outfit (>= 2 new clothing kinds) replaces clothes while keeping Wear hair, brows & tattoos!
+        let trunk = [per(99, BODY), grm_var(8, 1, HAIR), grm(9, BROWS), clo(70, TOP), clo(80, BOTTOM)];
+        let mut got_trunk = items(&s.gate_with_worn(&trunk, &worn, &all_choice));
+        got_trunk.sort_unstable();
+        assert_eq!(got_trunk, vec![70, 80, 500, 501, 502, 503]);
+    }
+
+    #[test]
+    fn keep_wear_look_policy_locks_wear_through_salon_stores_and_trunk() {
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm(501, HAIR), clo(100, TOP), clo(200, BOTTOM)],
+            vec![grm(8, HAIR), clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn = s.worn();
+        let locked = GatePolicy { lock_wear: true };
+        // Trunk/store/salon all overridden back to Wear look when lock_wear is enabled.
+        let everything_new = [per(99, BODY), grm(601, HAIR), clo(70, TOP), clo(80, BOTTOM)];
+        let mut got = items(&s.gate_with_policy(&everything_new, &worn, locked, &all_choice));
+        got.sort_unstable();
+        assert_eq!(got, vec![100, 200, 500, 501]);
+    }
+
+    #[test]
+    fn consecutive_wear_and_same_item_variant_preserve_title_baseline_through_cutscenes() {
+        const HAT: u32 = 30;
+        let kind_of = |i: u32| match i {
+            8 | 501 | 502 | 601 => HAIR,
+            1 | 100 | 101 | 70 => TOP,
+            2 | 200 => BOTTOM,
+            300 | 301 => HAT,
+            _ => i,
+        };
+        let is_grm = |k: u32| k == HAIR;
+
+        // 1. Wear #1 (H_stock=8 -> H1=501, T_stock=1 -> T1=100, add Hat1=300 over hatless base),
+        //    then Wear #2 (H1 -> H2=502, T1 -> T2=101, Hat1 -> Hat2=301).
+        let base0 = vec![(8, 1), (1, 1), (2, 1)];
+        let wear1 = vec![(501, 1), (100, 1), (2, 1), (300, 1)];
+        let before2 = vec![(501, 1), (100, 1), (2, 1), (300, 1)];
+        let merged = merge_before_pairs(&wear1, &base0, &before2, &kind_of, &is_grm);
+        assert_eq!(merged, vec![(8, 1), (1, 1), (2, 1)], "title baseline preserved; Wear-added hat stays out of base");
+
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm_var(502, 1, HAIR), clo(101, TOP), clo(2, BOTTOM), clo(301, HAT)],
+            vec![grm_var(8, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn = s.worn();
+        // Cutscene sends stock hair 8 + stock top 1 -> H2=502, T2=101 and Hat2=301 ALL survive!
+        let cutscene = [per(99, BODY), grm_var(8, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got = items(&s.gate_with_worn(&cutscene, &worn, &all_choice));
+        got.sort_unstable();
+        assert_eq!(got, vec![2, 101, 301, 500, 502]);
+        // Salon haircut 601 still updates cleanly.
+        let salon = [per(99, BODY), grm_var(601, 1, HAIR), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got_salon = items(&s.gate_with_worn(&salon, &worn, &all_choice));
+        got_salon.sort_unstable();
+        assert_eq!(got_salon, vec![2, 101, 301, 500, 601]);
+
+        // 2. Store buy (T_store=70) + salon haircut (H_salon=601) between Wear #1 and Wear #2 updates base!
+        let before_after_shop = vec![(601, 1), (70, 1), (2, 1)];
+        let merged_shop = merge_before_pairs(&wear1, &base0, &before_after_shop, &kind_of, &is_grm);
+        assert_eq!(merged_shop, vec![(601, 1), (70, 1), (2, 1)]);
+
+        // 3. Fur mask hid hair in Wear #1 -> Wear #2 unmasked carries stock hair 8 forward in base.
+        let wear_mask = vec![(900, 1), (1, 1), (2, 1)];
+        let merged_unmask = merge_before_pairs(&wear_mask, &base0, &wear_mask, &kind_of, &is_grm);
+        assert!(merged_unmask.contains(&(8, 1)), "stock hair carried forward: {merged_unmask:?}");
+
+        // 4. Same-item Wear variant (H_stock=8, pack 5) over title (H_stock=8, pack 1):
+        //    cutscene passing (8, 1) keeps (8, 5), while mirror passing (8, 9) updates to (8, 9).
+        let merged_var = merge_before_pairs(&[(8, 5), (1, 1)], &[(8, 1), (1, 1)], &[(8, 5), (1, 1)], &kind_of, &is_grm);
+        assert_eq!(merged_var, vec![(8, 1), (1, 1)]);
+        let mut sv = SetState::default();
+        sv.set(
+            vec![per(500, BODY), grm_var(8, 5, HAIR), clo(100, TOP)],
+            vec![grm_var(8, 1, HAIR), clo(1, TOP)],
+        );
+        let wv = sv.worn();
+        let Verdict::Replace(c_pairs) = sv.gate_with_worn(&[per(99, BODY), grm_var(8, 1, HAIR), clo(1, TOP)], &wv, &all_choice) else {
+            panic!("cutscene should keep Wear hair variant 5");
+        };
+        assert!(c_pairs.contains(&(8, 5)) && !c_pairs.contains(&(8, 1)), "{c_pairs:?}");
+        let Verdict::Replace(m_pairs) = sv.gate_with_worn(&[per(99, BODY), grm_var(8, 9, HAIR), clo(1, TOP)], &wv, &all_choice) else {
+            panic!("mirror restyle should update hair variant to 9");
+        };
+        assert!(m_pairs.contains(&(8, 9)) && !m_pairs.contains(&(8, 5)), "{m_pairs:?}");
+    }
+
+    #[test]
+    fn title_changed_hair_colour_detects_only_genuinely_new_kept_dye() {
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm_var(900, 1, HAIR_COLOUR_KIND), clo(100, TOP)],
+            vec![grm_var(800, 1, HAIR_COLOUR_KIND), clo(1, TOP)],
+        );
+        let open = GatePolicy { lock_wear: false };
+        let locked = GatePolicy { lock_wear: true };
+
+        // Stock hair colour already in base -> NOT new (cutscene must not clear custom hair colour).
+        let cutscene = [per(99, BODY), grm_var(800, 1, HAIR_COLOUR_KIND), clo(1, TOP)];
+        assert!(!s.title_changed_hair_colour(&cutscene, None, open));
+        assert!(!s.title_changed_hair_colour(&cutscene, Some(&[(800, 1), (100, 0)]), open));
+
+        // Same hair colour already in mine -> NOT new.
+        let same_mine = [per(99, BODY), grm_var(900, 1, HAIR_COLOUR_KIND), clo(100, TOP)];
+        assert!(!s.title_changed_hair_colour(&same_mine, None, open));
+
+        // Salon picked new dye item 950 -> TRUE when kept in verdict_list (or Leave), FALSE when locked or dropped.
+        let salon_new = [per(99, BODY), grm_var(950, 1, HAIR_COLOUR_KIND), clo(1, TOP)];
+        assert!(s.title_changed_hair_colour(&salon_new, None, open));
+        assert!(s.title_changed_hair_colour(&salon_new, Some(&[(950, 1), (100, 0)]), open));
+        assert!(!s.title_changed_hair_colour(&salon_new, Some(&[(900, 1), (100, 0)]), open));
+        assert!(!s.title_changed_hair_colour(&salon_new, Some(&[(950, 1), (100, 0)]), locked));
+
+        // Salon picked same item 900 with a new pack 2 -> TRUE.
+        let salon_pack = [per(99, BODY), grm_var(900, 2, HAIR_COLOUR_KIND), clo(1, TOP)];
+        assert!(s.title_changed_hair_colour(&salon_pack, Some(&[(900, 2), (100, 0)]), open));
+    }
+
+    #[test]
+    fn salon_cosmetic_removal_drops_cosmetic_while_cutscene_and_trunk_keep_it() {
+        const LIPSTICK: u32 = 0x9F7C_E58F;
+        const BEARD: u32 = 0x44D2_709F;
+        const NAILS: u32 = 0xB7F3_ECA1;
+        const TATTOO: u32 = 0x0d1f_1b4d; // real tattoo slot in parlor_logic::TATTOO_SLOTS ("tattoobackfull")
+
+        // 1. Cosmetic was in base (e.g. beard 700), Wear kept/changed it to 701, salon removes beard -> removed!
+        let mut s = SetState::default();
+        s.set(
+            vec![per(500, BODY), grm(701, BEARD), grm(801, LIPSTICK), clo(100, TOP), clo(200, BOTTOM)],
+            vec![grm(700, BEARD), clo(1, TOP), clo(2, BOTTOM)],
+        );
+        let worn = s.worn();
+        // Cutscene sends stock base clothes + base beard 700, NO lipstick -> lipstick stays (Wear-only), beard stays 701.
+        let cutscene = [per(99, BODY), grm(700, BEARD), clo(1, TOP), clo(2, BOTTOM)];
+        let mut got = items(&s.gate_with_worn(&cutscene, &worn, &all_choice));
+        got.sort_unstable();
+        assert_eq!(got, vec![100, 200, 500, 701, 801]);
+
+        // Salon removes beard (live dress with Wear clothes 100/200 and no beard, no lipstick): both removed!
+        let salon_clean = [per(99, BODY), clo(100, TOP), clo(200, BOTTOM)];
+        let mut got_clean = items(&s.gate_with_worn(&salon_clean, &worn, &all_choice));
+        got_clean.sort_unstable();
+        assert_eq!(got_clean, vec![100, 200, 500], "salon removal must not re-emit removed beard/lipstick");
+
+        // Full outfit wipe (no clothing at all) never strips cosmetics.
+        let wipe = [per(99, BODY)];
+        let mut got_wipe = items(&s.gate_with_worn(&wipe, &worn, &all_choice));
+        got_wipe.sort_unstable();
+        assert_eq!(got_wipe, vec![100, 200, 500, 701, 801]);
+
+        // Whole trunk outfit swap (>= 2 new clothing kinds) keeps cosmetics intact!
+        let trunk = [per(99, BODY), clo(70, TOP), clo(80, BOTTOM)];
+        let mut got_trunk = items(&s.gate_with_worn(&trunk, &worn, &all_choice));
+        got_trunk.sort_unstable();
+        assert_eq!(got_trunk, vec![70, 80, 500, 701, 801]);
+
+        // Keep Wear look policy still locks cosmetics even on salon removal.
+        let mut got_locked = items(&s.gate_with_policy(&salon_clean, &worn, GatePolicy { lock_wear: true }, &all_choice));
+        got_locked.sort_unstable();
+        assert_eq!(got_locked, vec![100, 200, 500, 701, 801]);
+
+        // Nails and tattoos also removable at salon when game carries live Wear clothes.
+        let mut s2 = SetState::default();
+        s2.set(
+            vec![per(500, BODY), grm(901, NAILS), grm(902, TATTOO), clo(100, TOP)],
+            vec![clo(1, TOP)],
+        );
+        let w2 = s2.worn();
+        let salon_no_nails_ink = [per(99, BODY), clo(100, TOP)];
+        let mut got2 = items(&s2.gate_with_worn(&salon_no_nails_ink, &w2, &all_choice));
+        got2.sort_unstable();
+        assert_eq!(got2, vec![100, 500]);
     }
 }

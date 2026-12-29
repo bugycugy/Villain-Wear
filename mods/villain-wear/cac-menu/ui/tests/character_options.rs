@@ -77,6 +77,10 @@ fn keep_it_on_and_match_body_are_on_the_character_tab_by_mouse_and_pad() {
     let _s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((mut app, mut cv)) = rig() else { return };
     assert_eq!(app.tab, Tab::Character);
+    let wear = rect_of(&app, &format!("option{}", ms::KEEP_WEAR_LOOK)).expect("Keep Wear look row");
+    assert!(!ms::snapshot().0.on(ms::KEEP_WEAR_LOOK), "Keep Wear look is off by default (follow game changes)");
+    click_at(&mut app, &mut cv, wear.x + 40.0, wear.y + 10.0);
+    assert!(ms::snapshot().0.on(ms::KEEP_WEAR_LOOK), "a click flips Keep Wear look on");
     let keep = rect_of(&app, &format!("option{}", ms::KEEP_IT_ON)).expect("Keep It On row");
     assert!(rect_of(&app, &format!("option{}", ms::MATCH_BODY)).is_some(), "Match Body row");
     assert!(rect_of(&app, &format!("option{}", ms::STORY_SWAP_PLACES)).is_none(), "story rows only with the swap");
@@ -102,6 +106,10 @@ fn story_rows_follow_the_built_in_protagonist_swap_and_step_their_values() {
     let lucia = rect_of(&app, &format!("option{}", ms::STORY_LUCIA_MOVES)).expect("Lucia's moves row while the swap runs");
     assert!(rect_of(&app, &format!("option{}", ms::STORY_SWAP_PLACES)).is_some());
     assert!(rect_of(&app, &format!("option{}", ms::STORY_JASON_MOVES)).is_some());
+    let clean = rect_of(&app, &format!("option{}", ms::STORY_CLEAN_NPC)).expect("Clean story NPC row while the swap runs");
+    assert!(!ms::snapshot().0.on(ms::STORY_CLEAN_NPC), "Clean story NPC defaults off");
+    click_at(&mut app, &mut cv, clean.x + 40.0, clean.y + 10.0);
+    assert!(ms::snapshot().0.on(ms::STORY_CLEAN_NPC), "clicking Clean story NPC flips it on");
     // the + button of a value row
     let (_, plus) = SettingsPanel::minus_plus(lucia);
     click_at(&mut app, &mut cv, plus.x + 5.0, plus.y + 5.0);
@@ -111,14 +119,15 @@ fn story_rows_follow_the_built_in_protagonist_swap_and_step_their_values() {
     assert_eq!(ms::snapshot().0.get(ms::STORY_JASON_MOVES), 1.0, "Right steps a value");
     press(&mut app, &mut cv, Key::Accept);
     assert_eq!(ms::snapshot().0.get(ms::STORY_JASON_MOVES), 1.0, "A on a value does nothing");
-    // none of the five rows is on the Settings page any more, with the swap running or not
+    // none of the seven Character rows is on the Settings page any more, with the swap running or not
     let page = SettingsPanel::new().rows();
-    for i in [ms::STORY_SWAP_PLACES, ms::STORY_LUCIA_MOVES, ms::STORY_JASON_MOVES, ms::KEEP_IT_ON, ms::MATCH_BODY] {
+    for i in [ms::KEEP_WEAR_LOOK, ms::STORY_SWAP_PLACES, ms::STORY_LUCIA_MOVES, ms::STORY_JASON_MOVES, ms::STORY_CLEAN_NPC, ms::KEEP_IT_ON, ms::MATCH_BODY] {
         assert!(!page.contains(&Row::Opt(i)), "option {i} left the Settings page");
     }
     ms::lock().story = false;
     frames(&mut app, &mut cv, 4);
     assert!(rect_of(&app, &format!("option{}", ms::STORY_LUCIA_MOVES)).is_none(), "hidden again without the swap");
+    assert!(rect_of(&app, &format!("option{}", ms::STORY_CLEAN_NPC)).is_none(), "Clean story NPC hidden without the swap");
     ms::install(Values::default());
 }
 

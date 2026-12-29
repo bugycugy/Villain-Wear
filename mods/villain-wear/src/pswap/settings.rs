@@ -144,7 +144,8 @@ fn recent_text(lead: usize) -> String {
 
 /// Whether the lead is to be built from the character's own model (experimental).
 pub fn body_theirs(lead: usize) -> bool {
-    BODY_SWITCH && BODY[lead].load(Relaxed)
+    let key = character(lead).key;
+    BODY_SWITCH && BODY[lead].load(Relaxed) && key != 0 && !matches!(key, cac_core::LUCIA_KEY | cac_core::JASON_KEY)
 }
 
 /// What the file says of the body switch, kept as it is while the switch is not offered.
@@ -154,9 +155,9 @@ fn body_text(lead: usize) -> &'static str {
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-/// On unless the file says off: Lucia's 2 (`Auto` = `wardrobe = on`, blocks outfits made for Lucia herself so spawn
-/// keeps the swapped character), Jason's 1 (`On`), matching upstream Protagonist Swap.
-static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
+/// On unless the file says off: both leads default to 2 (`Auto` = `wardrobe = on`, blocks outfits made for the lead
+/// themselves so spawn and look picks keep the swapped character while stores, barber, and home wardrobe stay editable).
+static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(2)];
 /// Per lead: a story character was just picked in the model menu (Apply), so the game's own outfits stay off the
 /// look until the owner turns the wardrobe on or picks a look in the menu. This session only: never written to the
 /// file, so `wardrobe = always` in it still applies at the next start.
@@ -168,6 +169,9 @@ static STARTUP_DONE: AtomicBool = AtomicBool::new(false);
 /// game has them, so that no scene shows the same character twice (off unless the file or the
 /// menu says on).
 static PLACES: AtomicBool = AtomicBool::new(true);
+/// "Clean Story NPC": strip stock MetaPed tattoos and non-MetaPed decals/scars on swapped story NPCs
+/// (default off; persisted as `story_clean_npc = on|off`).
+static CLEAN_STORY_NPC: AtomicBool = AtomicBool::new(false);
 /// Whether Lucia has ever played as another character with this settings file. Only then does
 /// the mod give her her own look back when she is herself again (`wears::Lead::worn`, "the way
 /// back"). Before alpha 1.3.1 that ran for everyone, also with nothing chosen yet: a report of
@@ -216,8 +220,8 @@ pub fn look(lead: usize) -> usize {
 }
 
 /// Whether the game's own composed outfits (its wardrobe, barber, shops, a save's) go on a
-/// lead who wears a character. AUTO is Lucia's only; for Jason it counts as ON.
-/// What is in force now: the file's value, OFF while a pick in the model menu holds the look ([`hold_pick`]).
+/// lead who wears a character. Both Lucia and Jason support `Off`, `Auto` (`on`), and `On` (`always`).
+/// What is in force now: the file's value, clamped from `On` to `Auto` while a pick in the model menu holds the look ([`hold_pick`]).
 pub fn wardrobe(lead: usize) -> Wardrobe {
     held_over(lead, wardrobe_saved(lead), PICK_HOLD[lead].load(Relaxed))
 }
@@ -231,11 +235,11 @@ pub fn wardrobe_saved(lead: usize) -> Wardrobe {
     }
 }
 
-/// The wardrobe in force: a pick hold only clamps Lucia's `always` (`Wardrobe::On`) down to `Auto` (`wardrobe = on`)
-/// so Lucia's own story outfits cannot overwrite the swapped character, while in-game stores, barber, and home wardrobe
-/// stay editable by default for both Lucia (`Auto`) and Jason (`On`).
-fn held_over(lead: usize, saved: Wardrobe, hold: bool) -> Wardrobe {
-    if hold && lead == 0 && saved == Wardrobe::On {
+/// The wardrobe in force: a pick hold clamps `Wardrobe::On` (`always`) down to `Auto` for both Lucia and Jason
+/// so the lead's own story outfits cannot overwrite the swapped character right after Apply, while in-game stores,
+/// barber, and home wardrobe stay editable.
+fn held_over(_lead: usize, saved: Wardrobe, hold: bool) -> Wardrobe {
+    if hold && saved == Wardrobe::On {
         Wardrobe::Auto
     } else {
         saved
@@ -243,23 +247,18 @@ fn held_over(lead: usize, saved: Wardrobe, hold: bool) -> Wardrobe {
 }
 
 /// Villain Wear 12-13 (owner): Apply of a story character in the model menu. The look picked must be what the lead
-/// wears, also with `wardrobe = always` (the game re-dressed Lucia in its own outfits seconds after Apply). The game's
-/// wardrobe stays off for this lead, this session only, until the owner switches the wardrobe on in the menu or picks
-/// a look there ([`set_wardrobe`], [`set_look`]).
+/// wears, also with `wardrobe = always` (the game re-dressed the lead in its own outfits seconds after Apply).
 pub fn hold_pick(lead: usize) {
     if let Some(h) = PICK_HOLD.get(lead) {
         h.store(true, Relaxed);
     }
 }
 
-/// Whether the game's own outfits are held off at spawn: Lucia (`lead == 0`) plays a story character (`character_key`
-/// not 0, keeping her own model and wearing the look) and the file's wardrobe lets every game outfit win (`always`,
-/// stored as `Wardrobe::On`). Jason's `jason_wardrobe = on` also parses as `Wardrobe::On` (he has no `Auto`), so he
-/// must not be held off at startup. Without this for Lucia the save's own outfit (made for Lucia herself) went on
-/// seconds after the first dressing at every spawn/load (owner 12-13: `lucia = mandy`, `wardrobe = always`);
-/// [`hold_pick`] covered only an Apply made in the same session.
-pub fn startup_hold(lead: usize, character_key: u64, saved: Wardrobe) -> bool {
-    lead == 0 && character_key != 0 && saved == Wardrobe::On
+/// Whether the game's own outfits are held off at spawn: either lead plays a story character (`character_key` != 0)
+/// and the saved wardrobe mode is `Wardrobe::On` (`always`), clamping it to `Auto` so the lead's own story body cannot
+/// overwrite the swapped character at spawn while still letting wardrobe/shop/barber edits work.
+pub fn startup_hold(_lead: usize, character_key: u64, saved: Wardrobe) -> bool {
+    character_key != 0 && saved == Wardrobe::On
 }
 
 /// The mod off: nobody is dressed in another look, and Lucia gets her own look back.
@@ -277,10 +276,21 @@ pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
 }
 
+/// Whether stock NPC tattoos and decals/scars are stripped on swapped story NPCs.
+pub fn clean_story_npc() -> bool {
+    CLEAN_STORY_NPC.load(Relaxed)
+}
+
+pub fn set_clean_story_npc(on: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    CLEAN_STORY_NPC.store(on, Relaxed);
+    save();
+}
+
 /// The settings file's comment over the built-in Protagonist Swap's lines (`story_` keys). Read again while the
 /// title runs, so a hand edit takes effect.
 const HEAD: &str = "\
-# Protagonist Swap (built in): story_mod on|off; story_lucia / story_jason: the lead, a character's id or a person key 0x...; story_lucia_look / story_jason_look: that character's outfit from 0; story_wardrobe off|on|always and story_jason_wardrobe off|on: the game's outfits on the character; story_swap_places on|off; story_lucia_body / story_jason_body own|theirs (experimental, after a load); story_lucia_moves / story_jason_moves own|other|theirs (with body theirs); story_lend_extra: test offsets; story_*_recent and story_*_was_swapped are kept by Villain Wear";
+# Protagonist Swap (built in): story_mod on|off; story_lucia / story_jason: the lead, a character's id or a person key 0x...; story_lucia_look / story_jason_look: that character's outfit from 0; story_wardrobe off|on|always and story_jason_wardrobe off|on|always: the game's outfits on the character; story_swap_places on|off; story_clean_npc on|off; story_lucia_body / story_jason_body own|theirs (experimental, after a load); story_lucia_moves / story_jason_moves own|other|theirs (with body theirs); story_lend_extra: test offsets; story_*_recent and story_*_was_swapped are kept by Villain Wear";
 
 /// How every wording of [`HEAD`] starts.
 const HEAD_START: &str = "# Protagonist Swap (built in)";
@@ -301,15 +311,16 @@ fn old_file() -> Option<PathBuf> {
 }
 
 fn text_now() -> String {
-    let lines: [(&str, String); 16] = [
+    let lines: [(&str, String); 17] = [
         ("mod", if restore() { "off" } else { "on" }.into()),
         ("lucia", character_text(0)),
         ("lucia_look", look(0).to_string()),
         ("wardrobe", match wardrobe_saved(0) { Wardrobe::Off => "off", Wardrobe::On => "always", Wardrobe::Auto => "on" }.into()),
         ("jason", character_text(1)),
         ("jason_look", look(1).to_string()),
-        ("jason_wardrobe", if wardrobe_saved(1) == Wardrobe::Off { "off" } else { "on" }.into()),
+        ("jason_wardrobe", match wardrobe_saved(1) { Wardrobe::Off => "off", Wardrobe::On => "always", Wardrobe::Auto => "on" }.into()),
         ("swap_places", if swap_places() { "on" } else { "off" }.into()),
+        ("clean_npc", if clean_story_npc() { "on" } else { "off" }.into()),
         ("lucia_was_swapped", if swapped(0) { "yes" } else { "no" }.into()),
         ("jason_was_swapped", if swapped(1) { "yes" } else { "no" }.into()),
         ("lucia_body", body_text(0).into()),
@@ -328,7 +339,7 @@ fn text_now() -> String {
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
+        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, clean npc {}",
         if restore() { "OFF" } else { "ON" },
         character(0).name,
         look(0),
@@ -336,7 +347,8 @@ fn summary() -> String {
         character(1).name,
         look(1),
         wardrobe(1),
-        if swap_places() { "ON" } else { "OFF" }
+        if swap_places() { "ON" } else { "OFF" },
+        if clean_story_npc() { "ON" } else { "OFF" }
     )
 }
 
@@ -401,20 +413,31 @@ pub fn reload() -> Option<String> {
 
 /// The menu's changes: applied at once and written to the file, so the next start keeps them.
 ///
-/// Picks a preset look for `lead` while keeping in-game wardrobe/stores editable (`Auto` for Lucia, `On` for Jason).
-/// If Lucia had `always` (`Wardrobe::On`), `hold_pick` clamps it to `Auto` (`wardrobe = on`) for this session so
-/// Lucia's own story outfits never overwrite the picked character while stores, barber, and home wardrobe stay open.
+/// Picks a preset look for `lead` while keeping in-game wardrobe/stores editable (`Auto` for both Lucia and Jason).
+/// If either lead had `always` (`Wardrobe::On`), `hold_pick` clamps it to `Auto` (`wardrobe = on`) for this session so
+/// the lead's own story outfits never overwrite the picked character while stores, barber, and home wardrobe stay open.
 pub fn set_look(lead: usize, n: usize) {
     if character(lead).key == crate::appearance_logic::VICKI_KEY && !crate::addon_host::is_loaded() && matches!(n, 13 | 14) {
         return;
     }
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     LOOK[lead].store(n.min(63), Relaxed);
-    if lead == 0 && wardrobe_saved(lead) == Wardrobe::On {
+    if wardrobe_saved(lead) == Wardrobe::On {
         PICK_HOLD[lead].store(true, Relaxed);
     } else {
         PICK_HOLD[lead].store(false, Relaxed);
     }
+    save();
+}
+
+/// Updates `LOOK[lead]` when auto-selecting a clothed default look on initial character pick,
+/// preserving `PICK_HOLD[lead]` so the picked character still holds through game redresses.
+pub(crate) fn set_initial_look(lead: usize, n: usize) {
+    if lead >= LEADS {
+        return;
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    LOOK[lead].store(n.min(63), Relaxed);
     save();
 }
 
@@ -496,9 +519,12 @@ fn apply_id(lead: usize, id: &str) -> Result<(), String> {
         return Err(format!("unknown character `{id}`"));
     }
     LOOK[lead].store(0, Relaxed);
+    // Normal character selection or restore-to-self uses the lead's own skeleton unless `set_person_body_theirs` sets it.
+    BODY[lead].store(false, Relaxed);
     let who = character(lead);
     PICK_HOLD[lead].store(who.key != 0, Relaxed);
     if who.key != 0 {
+        RESTORE.store(false, Relaxed);
         SWAPPED[lead].store(true, Relaxed);
         if who.id != "person" {
             if let Ok(mut r) = RECENT.lock() {
@@ -545,6 +571,7 @@ impl Snapshot {
         self.character[lead] = i;
         self.person[lead] = 0;
         self.look[lead] = 0;
+        self.body[lead] = false;
         self.pick_hold[lead] = false;
         Ok(())
     }
@@ -642,8 +669,16 @@ fn parse(text: &str, prefix: Option<&str>) {
                 },
                 Relaxed,
             ),
-            "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
+            "jason_wardrobe" => WARDROBE[1].store(
+                match v.as_str() {
+                    "on" | "1" | "auto" => 2,
+                    "always" | "2" => 1,
+                    _ => 0,
+                },
+                Relaxed,
+            ),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "clean_npc" | "clean_story_npc" => CLEAN_STORY_NPC.store(matches!(v.as_str(), "on" | "1" | "yes" | "true"), Relaxed),
             "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
             "jason_body" => BODY[1].store(v == "theirs", Relaxed),
             "lend_extra" => {
@@ -727,7 +762,7 @@ fn save() -> bool {
 /// Host tests that write a lead's settings (character, wardrobe, pick hold) hold this, so they do not see each other's
 /// picks.
 #[cfg(test)]
-static LEAD0_TEST: Mutex<()> = Mutex::new(());
+pub(crate) static LEAD0_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod hold_tests {
@@ -747,7 +782,7 @@ mod hold_tests {
     }
 
     #[test]
-    fn a_pick_hold_clamps_lucia_always_to_auto_and_keeps_stores_editable() {
+    fn a_pick_hold_clamps_both_leads_always_to_auto_and_keeps_stores_editable() {
         for saved in [Wardrobe::Off, Wardrobe::On, Wardrobe::Auto] {
             assert_eq!(held_over(0, saved, false), saved);
             assert_eq!(held_over(1, saved, false), saved);
@@ -755,7 +790,8 @@ mod hold_tests {
         assert_eq!(held_over(0, Wardrobe::On, true), Wardrobe::Auto);
         assert_eq!(held_over(0, Wardrobe::Auto, true), Wardrobe::Auto);
         assert_eq!(held_over(0, Wardrobe::Off, true), Wardrobe::Off);
-        assert_eq!(held_over(1, Wardrobe::On, true), Wardrobe::On);
+        assert_eq!(held_over(1, Wardrobe::On, true), Wardrobe::Auto);
+        assert_eq!(held_over(1, Wardrobe::Auto, true), Wardrobe::Auto);
         assert_eq!(held_over(1, Wardrobe::Off, true), Wardrobe::Off);
     }
 
@@ -766,15 +802,46 @@ mod hold_tests {
         let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
         WARDROBE[1].store(1, Relaxed);
         hold_pick(1);
-        assert_eq!(wardrobe(1), Wardrobe::On);
+        assert_eq!(wardrobe(1), Wardrobe::Auto, "pick hold clamps Jason's On to Auto so Jason's own body cannot overwrite Cal");
         assert_eq!(wardrobe_saved(1), Wardrobe::On);
         set_wardrobe(1, Wardrobe::On);
         assert_eq!(wardrobe(1), Wardrobe::On);
         hold_pick(1);
+        assert_eq!(wardrobe(1), Wardrobe::Auto);
         set_look(1, 3);
-        assert_eq!(wardrobe(1), Wardrobe::On, "picking a look keeps in-game stores/wardrobe editable");
+        assert_eq!(wardrobe(1), Wardrobe::Auto, "picking a look keeps Jason clamped to Auto when saved is On");
+        assert!(PICK_HOLD[1].load(Relaxed));
+        set_wardrobe(1, Wardrobe::Auto);
+        set_look(1, 2);
+        assert_eq!(wardrobe(1), Wardrobe::Auto);
         assert!(!PICK_HOLD[1].load(Relaxed));
         hold_pick(7);
+    }
+
+    #[test]
+    fn as_themself_resets_body_flag_and_jason_wardrobe_parses_all_modes() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let before = snapshot();
+        set_person_body_theirs(1, 0x937b_49e4_afc2_3440).unwrap();
+        let mut s = snapshot();
+        assert!(s.body[1]);
+        s.as_themself(1).unwrap();
+        assert!(!s.body[1], "as_themself must clear body_theirs");
+        assert_eq!(s.person[1], 0);
+        assert_eq!(s.look[1], 0);
+
+        parse("story_jason_wardrobe = on\n", Some(PREFIX));
+        assert_eq!(wardrobe_saved(1), Wardrobe::Auto);
+        assert!(text_now().contains("story_jason_wardrobe = on\n"));
+        parse("story_jason_wardrobe = auto\n", Some(PREFIX));
+        assert_eq!(wardrobe_saved(1), Wardrobe::Auto);
+        parse("story_jason_wardrobe = always\n", Some(PREFIX));
+        assert_eq!(wardrobe_saved(1), Wardrobe::On);
+        assert!(text_now().contains("story_jason_wardrobe = always\n"));
+        parse("story_jason_wardrobe = off\n", Some(PREFIX));
+        assert_eq!(wardrobe_saved(1), Wardrobe::Off);
+        assert!(text_now().contains("story_jason_wardrobe = off\n"));
+        restore_snapshot(&before);
     }
 
     #[test]
@@ -786,9 +853,9 @@ mod hold_tests {
     }
 
     #[test]
-    fn jason_wardrobe_on_is_not_held_off_at_startup_while_lucia_always_is() {
-        // jason_wardrobe = on parses as Wardrobe::On (1), whereas Lucia uses Auto (2) for on and On (1) for always.
-        assert!(!startup_hold(1, 0x1234, Wardrobe::On), "Jason with jason_wardrobe = on must not be forced Off at startup");
+    fn both_leads_hold_own_story_body_at_startup_when_swapped_under_on() {
+        assert!(startup_hold(1, 0x1234, Wardrobe::On), "Jason swapped with wardrobe = on clamps to Auto so Jason's own body cannot overwrite Cal");
+        assert!(!startup_hold(1, 0, Wardrobe::On));
         assert!(!startup_hold(1, 0x1234, Wardrobe::Auto));
         assert!(!startup_hold(1, 0x1234, Wardrobe::Off));
         assert!(startup_hold(0, 0x1234, Wardrobe::On), "Lucia with wardrobe = always and a swapped character is held off at startup");
@@ -859,8 +926,9 @@ mod file_tests {
             PICK_HOLD[lead].store(false, Relaxed);
         }
         WARDROBE[0].store(2, Relaxed);
-        WARDROBE[1].store(1, Relaxed);
+        WARDROBE[1].store(2, Relaxed);
         PLACES.store(true, Relaxed);
+        CLEAN_STORY_NPC.store(false, Relaxed);
         RESTORE.store(false, Relaxed);
         MIGRATED.store(false, Relaxed);
         (settings, old)
@@ -920,7 +988,7 @@ mod file_tests {
         let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let (settings, _) = fresh();
         reload();
-        assert_eq!((restore(), character(0).key, wardrobe_saved(0), wardrobe_saved(1), swap_places()), (false, 0, Wardrobe::Auto, Wardrobe::On, true));
+        assert_eq!((restore(), character(0).key, wardrobe_saved(0), wardrobe_saved(1), swap_places()), (false, 0, Wardrobe::Auto, Wardrobe::Auto, true));
         assert!(std::fs::read_to_string(&settings).unwrap().contains("story_wardrobe = on\n"));
         let jason = roster_id(1, 0);
         set_by_id(1, jason).unwrap();
@@ -1001,6 +1069,34 @@ mod file_tests {
         assert_eq!(t.matches("story_swap_places =").count(), 1, "{t}");
         assert!(!t.contains("older words") && !t.contains('\u{feff}'), "{t}");
         assert!(t.contains("mask_vignette = on\n"));
+    }
+
+    #[test]
+    fn picking_a_story_character_re_enables_story_mod() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fresh();
+        set_restore(true);
+        assert!(restore());
+        set_by_id(1, "cal").unwrap();
+        assert!(!restore(), "picking Cal while story_mod = off enables Protagonist Swap");
+        assert_eq!(character(1).id, "cal");
+    }
+
+    #[test]
+    fn clean_story_npc_defaults_off_and_persists_as_story_clean_npc() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (settings, _) = fresh();
+        reload();
+        assert!(!clean_story_npc(), "defaults to off");
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("story_clean_npc = off\n"));
+        set_clean_story_npc(true);
+        assert!(clean_story_npc());
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("story_clean_npc = on\n"));
+        fresh_memory_only();
+        reload();
+        assert!(clean_story_npc(), "persisted on reloads cleanly");
+        set_clean_story_npc(false);
+        assert!(!clean_story_npc());
     }
 
 }

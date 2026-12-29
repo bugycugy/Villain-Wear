@@ -485,3 +485,157 @@ fn picking_a_piece_learned_as_undrawn_tries_it_again() {
     r.t.adopt_styled(Some((77, SHIRT)), 0);
     assert!(!undrawn_items().contains(&SHIRT));
 }
+
+#[test]
+fn changing_characters_drops_pinned_pick_and_pending_keep_while_recreating_same_character_keeps_pick() {
+    let _g = lock();
+    const LUCIA: u64 = crate::target_logic::LUCIA_MODEL;
+    const JASON: u64 = crate::target_logic::JASON_MODEL;
+    const PICK: u32 = 0x2005;
+    const PICK_VAR: u32 = 0x7777;
+    const JASON_PICK: u32 = 0x2006;
+
+    let calls = Rc::new(RefCell::new(Calls { wearing: vec![HEAD, TOP, SHOES], ..Calls::default() }));
+    let mut t = Takeover::new(vec![HAT], 60, 5);
+    let (mut link, mut game) = (Link(calls.clone()), G(calls.clone()));
+    let mut fit = |_: u8, _: u32| -> FitAnswer { Ok(Some(true)) };
+    let mut noop = |_: &str, _: &[(&str, String)]| {};
+
+    // Step 1: Lucia's first stand-in.
+    t.set_look_key(LUCIA);
+    let lucia_1 = StandIn { ped: 0x1000, ent: 1, mtype: 1, worn: Some(vec![HEAD, TOP, SHOES]), base: Some(vec![HEAD, TOP, SHOES]) };
+    t.step(0, 0x2000, Some(&lucia_1), &mut fit, &mut game, &mut link, &mut noop);
+
+    // Pick + style + pending keep on Lucia.
+    t.adopt_styled(Some((1, PICK)), (u64::from(PICK) << 32) | u64::from(PICK_VAR));
+    t.command(TakeoverCmd::Keep(PICK), Some(&[HEAD, TOP, SHOES]), &mut noop);
+    assert_eq!(t.pinned, Some(PICK));
+    assert_eq!(t.pending_keep, Some((PICK, false)));
+    assert_eq!(t.pick_style(), Some((PICK, PICK_VAR)));
+
+    // Step 2: Same character recreated (new ped/ent, same look_key, e.g. stand-in respawn or parlor copy): pinned stays.
+    t.step(100, 0x2000, None, &mut fit, &mut game, &mut link, &mut noop);
+    let lucia_2 = StandIn { ped: 0x1000, ent: 2, mtype: 1, worn: Some(vec![HEAD, TOP, SHOES]), base: Some(vec![HEAD, TOP, SHOES]) };
+    t.step(200, 0x2000, Some(&lucia_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, Some(PICK), "recreating the same character keeps its waiting pick");
+    assert_eq!(t.pick_style(), Some((PICK, PICK_VAR)));
+
+    // Step 3: Switch to Jason (different look_key, even across a None tick): pinned, pending_keep, and pick_style drop.
+    t.command(TakeoverCmd::Keep(PICK), Some(&[HEAD, TOP, SHOES]), &mut noop);
+    assert!(t.pending_keep.is_some());
+    t.step(300, 0x2000, None, &mut fit, &mut game, &mut link, &mut noop);
+    t.set_look_key(JASON);
+    let jason = StandIn { ped: 0x3000, ent: 3, mtype: 0, worn: Some(vec![HEAD, TOP]), base: Some(vec![HEAD, TOP]) };
+    t.step(400, 0x2000, Some(&jason), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, None, "switching characters must drop the previous character's pinned pick");
+    assert_eq!(t.pending_keep, None);
+    assert_eq!(t.pick_style(), None);
+    assert!(!calls.borrow().equips.contains(&PICK), "Lucia's clicked piece must never equip on Jason");
+
+    // Step 4: bind_session before adopt_styled clears the old pick while keeping a fresh pick for the new character.
+    t.adopt_styled(Some((2, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    t.set_look_key(LUCIA);
+    t.bind_session(Some(&lucia_2));
+    assert_eq!(t.pinned, None, "bind_session drops Jason's pick on switch back to Lucia");
+    t.adopt_styled(Some((3, JASON_PICK)), 0);
+    t.step(500, 0x2000, Some(&lucia_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, Some(JASON_PICK), "fresh pick adopted after bind_session survives step");
+
+    // Step 5: Switching between two unkeyed NPC stand-ins (look_key = 0) drops pinned.
+    t.set_look_key(0);
+    let npc_1 = StandIn { ped: 0x4000, ent: 10, mtype: 0, worn: Some(vec![HEAD]), base: Some(vec![HEAD]) };
+    t.step(600, 0x2000, Some(&npc_1), &mut fit, &mut game, &mut link, &mut noop);
+    t.adopt_styled(Some((4, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    let npc_2 = StandIn { ped: 0x4000, ent: 11, mtype: 0, worn: Some(vec![HEAD]), base: Some(vec![HEAD]) };
+    t.step(700, 0x2000, Some(&npc_2), &mut fit, &mut game, &mut link, &mut noop);
+    assert_eq!(t.pinned, None, "switching to another unkeyed NPC drops pinned");
+
+    // Step 6: Rebase drops a non-outfit pinned pick too.
+    t.adopt_styled(Some((5, PICK)), 0);
+    assert_eq!(t.pinned, Some(PICK));
+    t.command(TakeoverCmd::Rebase, None, &mut noop);
+    assert_eq!(t.pinned, None, "Rebase drops any waiting pick");
+}
+
+#[test]
+fn crossfit_items_are_rescued_from_misfit_and_exempted_from_direct_equip() {
+    use crate::add_items_logic::{self as al, CrossfitRig, FurKind, LiveCrossfit, PlannedCrossfit};
+    let _g = lock();
+    const MALE_JACKET: u32 = 0x7700_0001;
+    const PENDING_TOP: u32 = 0x7700_0002;
+    const UNCOVERED: u32 = 0x7700_0003;
+    const CF_CHILD: u32 = al::CROSSFIT_FIRST + 77;
+
+    let prev_body = EDITED_BODY.swap(2, std::sync::atomic::Ordering::Relaxed); // Female
+    let prev_planned = al::PLANNED_CROSSFIT.read().unwrap().clone();
+    let prev_live = al::LIVE_CROSSFIT.read().unwrap().clone();
+
+    al::set_planned_crossfit(vec![
+        PlannedCrossfit { item: MALE_JACKET, rig: CrossfitRig::Female, kind: FurKind::Owns },
+        PlannedCrossfit { item: PENDING_TOP, rig: CrossfitRig::Female, kind: FurKind::Owns },
+    ]);
+    al::LIVE_CROSSFIT.write().unwrap().push(LiveCrossfit { item: MALE_JACKET, rig: CrossfitRig::Female, id: CF_CHILD });
+
+    let calls = Rc::new(RefCell::new(Calls {
+        wearing: vec![HEAD, TOP, SHOES],
+        kids: vec![(MALE_JACKET, CF_CHILD)],
+        ..Calls::default()
+    }));
+    let mut t = Takeover::new(vec![HAT], 60, 5);
+    let (mut link, mut game) = (Link(calls.clone()), G(calls.clone()));
+    let mut lines: Vec<String> = Vec::new();
+    let mut fit = |_: u8, it: u32| -> FitAnswer {
+        if matches!(it, MALE_JACKET | PENDING_TOP | UNCOVERED) {
+            Ok(Some(false))
+        } else {
+            Ok(Some(true))
+        }
+    };
+    let mut step_once = |t: &mut Takeover, lines: &mut Vec<String>, ms: u64| {
+        let s = StandIn { ped: 0x1000, ent: 1, mtype: 1, worn: Some(calls.borrow().wearing.clone()), base: Some(vec![HEAD, TOP, SHOES]) };
+        let mut log = |ev: &str, kv: &[(&str, String)]| {
+            let tail: Vec<String> = kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            lines.push(format!("{ev} {}", tail.join(" ")));
+        };
+        t.step(ms, 0x2000, Some(&s), &mut fit, &mut game, &mut link, &mut log);
+    };
+
+    // Initial base dress (whole collection).
+    step_once(&mut t, &mut lines, 0);
+    step_once(&mut t, &mut lines, 100);
+    let posts_after_base = calls.borrow().posts.len();
+    assert!(posts_after_base >= 1);
+
+    // 1) Materialized crossfit item: fit() says false -> rescued, and dress_mode blocks DirectEquipItem (uses collection).
+    t.adopt_styled(Some((1, MALE_JACKET)), 0);
+    step_once(&mut t, &mut lines, 200);
+    step_once(&mut t, &mut lines, 300);
+    assert!(calls.borrow().equips.is_empty(), "crossfit twin must never use DirectEquipItem: {lines:#?}");
+    assert!(calls.borrow().posts.len() > posts_after_base, "crossfit twin must dress via whole collection: {lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_crossfit_rescue ") && l.contains("item=77000001")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_dress_mode ") && l.contains("dress_mode=collection") && l.contains("reason=crossfit_item")), "{lines:#?}");
+
+    // 2) Pending (unmaterialized) planned crossfit item: also rescued and exempted from DirectEquipItem.
+    let posts_before_pending = calls.borrow().posts.len();
+    t.adopt_styled(Some((2, PENDING_TOP)), 0);
+    step_once(&mut t, &mut lines, 400);
+    step_once(&mut t, &mut lines, 500);
+    assert!(calls.borrow().equips.is_empty(), "pending crossfit item must never trip DirectEquipItem: {lines:#?}");
+    assert!(calls.borrow().posts.len() > posts_before_pending, "pending crossfit item must dress via collection: {lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_crossfit_rescue ") && l.contains("item=77000002")), "{lines:#?}");
+
+    // 3) Uncovered opposite-rig item: fit() says false -> NOT rescued, logged as takeover_misfit.
+    let posts_before_bad = calls.borrow().posts.len();
+    t.adopt_styled(Some((3, UNCOVERED)), 0);
+    step_once(&mut t, &mut lines, 600);
+    step_once(&mut t, &mut lines, 700);
+    assert_eq!(calls.borrow().posts.len(), posts_before_bad, "uncovered misfit must not be dressed");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_misfit ") && l.contains("item=77000003")), "{lines:#?}");
+
+    // Restore global state
+    al::set_planned_crossfit(prev_planned);
+    *al::LIVE_CROSSFIT.write().unwrap() = prev_live;
+    EDITED_BODY.store(prev_body, std::sync::atomic::Ordering::Relaxed);
+}

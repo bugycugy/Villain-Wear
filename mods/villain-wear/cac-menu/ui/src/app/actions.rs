@@ -1,25 +1,33 @@
 use super::*;
 
 impl App {
-    /// Tabs whose cards can be dyed: clothing and headwear (owner 12-17).
+    /// Tabs whose cards can be dyed: clothing, headwear, and accessories (masks, gloves, bags, glasses, watches).
     pub(super) fn dye_tab(t: Tab) -> bool {
-        matches!(t, Tab::Clothing | Tab::Headwear)
+        matches!(t, Tab::Clothing | Tab::Headwear | Tab::Accessories)
     }
 
-    /// The wardrobe item the Garment Studio bases a garment on: the piece last chosen on Clothing or Headwear.
+    /// The wardrobe item the Garment Studio bases a garment on: the piece last chosen on Clothing, Headwear, or Accessories.
     pub(crate) fn garment_base(&self) -> Option<cac_core::garment_studio::Base> {
         let id = self.last_clothing_item?;
         let it = self.backend.catalog().get(id)?;
         Some(cac_core::garment_studio::Base { item: id, name: it.name.clone(), category: it.category.clone(), gender: it.gender })
     }
 
-    /// Locks Garment Dye to the card the user is on: its worn item, or else the piece last put on from
-    /// this tab. Nothing else is ever dyed from the panel (owner 12-17).
+    /// Locks Garment Dye to the card the user is on: its worn item, or else a worn dyeable item from
+    /// this tab, or the piece last put on. Nothing else is ever dyed from the panel (owner 12-17).
     pub(super) fn select_garment_dye_for_context(&mut self) {
+        if self.grillz_color.is_open() {
+            self.grillz_color.close();
+        }
         let worn = self.equipped_items();
-        let focused = self.results.get(self.focus).and_then(|&m| self.models.get(m)).and_then(|m| m.items.iter().copied().find(|i| worn.contains(i)));
-        let target = focused.or(self.last_clothing_item.filter(|i| worn.contains(i)));
-        {
+        let focused = self
+            .results
+            .get(self.focus)
+            .and_then(|&m| self.models.get(m))
+            .and_then(|m| m.items.iter().copied().find(|i| worn.contains(i)));
+        let in_tab = |id: u32| self.results.iter().filter_map(|&m| self.models.get(m)).any(|m| m.items.contains(&id));
+        let tab_last = self.last_clothing_item.filter(|&i| worn.contains(&i) && in_tab(i));
+        let tab_worn_dyeable = {
             let mut g = cac_body_pure::garment_rgb::lock();
             for p in &mut g.pieces {
                 if p.label.starts_with("Piece #") {
@@ -28,7 +36,16 @@ impl App {
                     }
                 }
             }
-        }
+            self.results
+                .iter()
+                .filter_map(|&m| self.models.get(m))
+                .flat_map(|m| m.items.iter().copied())
+                .find(|i| worn.contains(i) && g.pieces.iter().any(|p| p.item == *i))
+        };
+        let target = focused
+            .or(tab_last)
+            .or(tab_worn_dyeable)
+            .or(self.last_clothing_item.filter(|i| worn.contains(i)));
         self.garment_dye.set_target(target);
     }
 
@@ -299,16 +316,22 @@ impl App {
             // what is worn now is where Reset goes back to (owner 12-17)
             self.start = self.view.committed.clone();
             // the kept hair colour goes on the lead's own ped (a colour tried and not kept yet is kept first)
-            let lead = cac_body_pure::haircol::lock().edit_lead;
-            if let Some(l) = lead {
-                cac_body_pure::haircol::ui_keep();
-                cac_body_pure::haircol::commit_wear(l);
-            }
+            let l = cac_body_pure::haircol::lock().edit_lead.unwrap_or(if self.body == Gender::Female {
+                cac_body_pure::haircol::LUCIA
+            } else {
+                cac_body_pure::haircol::JASON
+            });
+            let _ = cac_body_pure::haircol::ui_keep_for(l);
+            cac_body_pure::haircol::commit_wear(l);
             cac_body_pure::garment_rgb::lock().trials = Some(true);
             self.worn_mark = true;
             self.note("Wearing this look on your character...", Tone::Active);
         } else {
-            cac_body_pure::haircol::ui_drop_trial();
+            if closing {
+                let _ = cac_body_pure::haircol::revert_unworn_all();
+            } else {
+                cac_body_pure::haircol::ui_drop_trial();
+            }
             cac_body_pure::garment_rgb::lock().trials = Some(false);
             // the menu closes without it: a Full reset not worn is not the next Wear's
             self.full_reset &= !closing;
@@ -357,6 +380,8 @@ impl App {
         if self.wear_on_close {
             self.wear_on_close = false;
             self.wear_confirm = None;
+            self.full_reset = false;
+            cac_body_pure::garment_rgb::lock().trials = Some(false);
             return true;
         }
         if self.mb_confirm.is_some() {
@@ -382,6 +407,22 @@ impl App {
     /// Reset: a Random character not worn is dropped here; the host puts back the character of the last Wear.
     pub fn drop_model_trial(&mut self) -> bool {
         std::mem::take(&mut self.model_tried) | std::mem::take(&mut self.model_revert)
+    }
+
+    /// True once when the queued `BrowserAction::Apply` came from `random_character()`.
+    pub fn take_apply_was_random(&mut self) -> bool {
+        std::mem::take(&mut self.apply_from_random)
+    }
+
+    /// Host entered a reversible model trial (`Kind::Stand`): closing without Wear asks and reverts.
+    pub fn mark_model_tried(&mut self) {
+        self.model_tried = true;
+    }
+
+    /// Host committed a model change immediately (Protagonist Swap): clear trial/revert state.
+    pub fn clear_model_tried(&mut self) {
+        self.model_tried = false;
+        self.model_revert = false;
     }
 
     /// True once after the close card was answered and any Wear it asked for was taken by the host.
@@ -470,23 +511,41 @@ impl App {
             }
         }
         {
-            let hc = cac_body_pure::haircol::lock();
-            if hc.enabled {
-                if let Some(spec) = hc.shown() {
-                    for line in cac_body_pure::haircol::to_lines(&spec).lines() {
-                        if let Some(rest) = line.strip_prefix("haircol ") {
-                            look.hair_col.push(rest.to_string());
-                        }
+            let enabled = cac_body_pure::haircol::lock().enabled;
+            if enabled {
+                let hc_lead = if self.body == Gender::Male {
+                    cac_body_pure::haircol::JASON
+                } else {
+                    cac_body_pure::haircol::LUCIA
+                };
+                let spec = cac_body_pure::haircol::shown_for(hc_lead);
+                for line in cac_body_pure::haircol::to_lines(&spec).lines() {
+                    if let Some(rest) = line.strip_prefix("haircol ") {
+                        look.hair_col.push(rest.to_string());
                     }
                 }
             }
         }
+        let worn_all: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
         if let Some(lead) = self.colourway_lead.or_else(|| cac_core::colourway::Lead::of_body(self.body)) {
-            let worn: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
             look.colourways =
-                self.colourways.of_lead(lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn, *i)).collect();
+                self.colourways.of_lead(lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i)).collect();
         }
-        look.mat_overrides = self.mat_overrides.entries().collect();
+        look.mat_overrides = self
+            .mat_overrides
+            .entries()
+            .filter(|(i, _, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i))
+            .collect();
+        let dye_model = self
+            .addon_model
+            .filter(|&m| m != 0)
+            .unwrap_or_else(|| if self.body == Gender::Male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY });
+        look.garment_dyes = cac_body_pure::garment_rgb::snapshot_for_look(dye_model)
+            .into_iter()
+            .filter(|(item, _)| worn_all.contains(item))
+            .take(cac_core::appearance::MAX_GARMENT_DYES)
+            .map(|(item, rgb24)| (item, cac_body_pure::garment_rgb::u32_to_rgb(rgb24)))
+            .collect();
         Some(look)
     }
 
@@ -586,13 +645,15 @@ impl App {
         // the copy goes back to the outfit it started with whatever happened (owner 2026-12-10)
         self.look_actions.push(Btn::Reset);
         self.wear_state_reset();
-        // the hair colour and garment dyes tried since (Random's) go too (owner 12-17: the hair stayed after Reset)
-        cac_body_pure::haircol::ui_drop_trial();
+        self.full_reset = false;
+        self.confirm_delete = None;
+        // the hair colour and garment dyes tried since (Random's or kept-not-worn) go too
+        let _ = cac_body_pure::haircol::revert_unworn_all();
         cac_body_pure::garment_rgb::lock().trials = Some(false);
         if self.view.committed != start {
             self.set_look(start, true);
         }
-        self.note("Back to how you started", Tone::Neutral);
+        self.note("Reverted unsaved changes", Tone::Neutral);
     }
 
     pub(super) fn do_clean(&mut self) {

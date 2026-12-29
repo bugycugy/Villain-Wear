@@ -148,6 +148,30 @@ impl GrillzColorPanel {
         self.drag = None;
     }
 
+    pub fn wheel_focused(&self) -> bool {
+        self.is_open()
+    }
+
+    pub fn stick(&mut self, left: (f32, f32), right: (f32, f32), dt_s: f32) -> bool {
+        if !self.is_open() || (left == (0.0, 0.0) && right == (0.0, 0.0)) {
+            return false;
+        }
+        let (h0, s0, v0) = (self.hue, self.sat, self.val);
+        if left != (0.0, 0.0) {
+            self.hue = (self.hue + left.0 * 140.0 * dt_s).rem_euclid(360.0);
+        }
+        if right != (0.0, 0.0) {
+            self.sat = (self.sat + right.0 * 0.7 * dt_s).clamp(0.0, 1.0);
+            self.val = (self.val + right.1 * 0.7 * dt_s).clamp(0.0, 1.0);
+        }
+        if (self.hue - h0).abs() > 1e-4 || (self.sat - s0).abs() > 1e-4 || (self.val - v0).abs() > 1e-4 {
+            let rgb = sw::hsv_to_rgb(self.hue, self.sat, self.val);
+            gc::ui_set_rgb(rgb);
+            return true;
+        }
+        false
+    }
+
     fn apply_hsv(&self) {
         gc::ui_set_rgb(sw::hsv_to_rgb(self.hue, self.sat, self.val));
     }

@@ -91,7 +91,7 @@ fn call_target(site: usize) -> Option<usize> {
 /// Whether the mapped image has this game build's frame code (`ident::verify_image`): the frame body and its call
 /// site. This is also what `find_game` uses to tell the mapped image from a copy of the file.
 pub fn code_ready(base: usize) -> bool {
-    crate::ident::verify_image(&mut |rva, b| mem::bytes(base + rva, b)).is_ok()
+    crate::ident::verify_image(&mut |rva, b| crate::hook::original_bytes(base + rva, b)).is_ok()
 }
 
 /// The frame hook's installation state (see `install_state`).
@@ -107,7 +107,7 @@ pub fn install(base: usize) -> Result<bool, String> {
             return Outcome::FailedBefore("frame hook is unloading".into());
         }
         // The executable is identified by its code before any fixed address is touched.
-        if let Err(e) = crate::ident::verify_image(&mut |rva, b| mem::bytes(base + rva, b)) {
+        if let Err(e) = crate::ident::verify_image(&mut |rva, b| crate::hook::original_bytes(base + rva, b)) {
             return Outcome::FailedBefore(format!("this is not the game build the hook was made for: {e}"));
         }
         BASE.store(base, Relaxed);
@@ -165,8 +165,11 @@ pub fn unload() {
 
 /// The value of the thread's TEB slot at `offset` (gs:[offset]).
 pub(crate) fn teb(offset: usize) -> u64 {
+    if !crate::platform::on_game_thread() {
+        return 0;
+    }
     let v: u64;
-    // SAFETY: reads the thread environment block through gs, always mapped on Windows x64.
+    // SAFETY: reads the thread environment block through gs, mapped on game threads.
     unsafe {
         match offset {
             0x30 => std::arch::asm!("mov {}, gs:[0x30]", out(reg) v, options(nostack, readonly, preserves_flags)),

@@ -93,45 +93,129 @@ impl App {
         }
     }
 
+    /// Active body gender (the played model's when swapping to another character, else the edited lead's).
+    pub(crate) fn active_body(&self) -> Gender {
+        self.played_body.unwrap_or(self.body)
+    }
+
+    /// Cross-fit item set for the active body (`cross_fit[0]` = Male, `cross_fit[1]` = Female).
+    pub(crate) fn active_cross_fit(&self) -> &HashSet<u32> {
+        &self.cross_fit[usize::from(self.active_body() == Gender::Female)]
+    }
+
+    /// True when card `m` fits the active body only via `cross_fit` (opposite-gender remesh/twin):
+    /// its native gender does not fit the active body, it does not fit via fur/hair-pack/addon-preset rules,
+    /// and at least one of its variations is in `cross_fit` for the active body.
+    pub(crate) fn is_cross_fit_card(&self, m: &models::Model) -> bool {
+        let body = self.active_body();
+        let cf = self.active_cross_fit();
+        if m.gender.fits(body) || cf.is_empty() || m.items.is_empty() {
+            return false;
+        }
+        if m.items.iter().any(|i| self.fur.contains(i))
+            || (self.cross_body_hair && matches!(m.category.as_str(), "Hairstyles" | "Facial Hair"))
+            || m.items.iter().all(|i| cac_core::addon::is_preset(*i))
+        {
+            return false;
+        }
+        m.items.iter().any(|i| cf.contains(i))
+    }
+
+    /// True when `item` is an uncovered variation on a cross-fit-only card `m` (not in the active body's `cross_fit`).
+    pub(super) fn cross_fit_uncovered(&self, m: &models::Model, item: u32) -> bool {
+        self.is_cross_fit_card(m) && !self.active_cross_fit().contains(&item)
+    }
+
+    /// Opposite lead capture key for a cross-fit card on an active lead:
+    /// - Female-native cross-fit card while viewing Jason (`JASON_KEY`) -> `Some(LUCIA_KEY)`
+    /// - Male-native cross-fit card while viewing Lucia (`LUCIA_KEY`) -> `Some(JASON_KEY)`
+    /// - Same-gender/unisex cards, non-cross-fit cards, or NPC/swapped models -> `None`
+    pub(crate) fn cross_fit_capture_fallback(&self, m: &models::Model) -> Option<u64> {
+        if !self.is_cross_fit_card(m) {
+            return None;
+        }
+        let cur = crate::capture_cache::body();
+        match (cur, m.gender) {
+            (cac_core::models::JASON_KEY, Gender::Female) | (cac_core::models::LUCIA_KEY, Gender::Male) => {
+                crate::capture_cache::opposite_lead(cur)
+            }
+            _ => None,
+        }
+    }
+
+    /// Original unpruned item list for card `m`, when `prune_hidden_variations` removed hidden/uncovered variations.
+    pub(crate) fn pruned_items(&self, m: usize) -> Option<&[u32]> {
+        self.pruned.get(&m).map(|orig| orig.items.as_slice())
+    }
+
     /// Piece shows nudity without anything under it and NSFWear is not loaded.
     pub(super) fn bare_hidden(&self, item: u32) -> bool {
         !cac_core::addon::is_loaded() && cac_core::bare::shows_nudity(item)
     }
 
-    /// Whether a single variation should stay hidden from card chips, strip, default selection, and keyboard stepping.
-    pub(super) fn variant_hidden(&self, item: u32) -> bool {
+    /// Whether a single variation of card `m` should stay hidden from card chips, strip, default selection, and keyboard stepping.
+    pub(super) fn variant_hidden(&self, m: &models::Model, item: u32) -> bool {
         self.bare_hidden(item)
             || (!self.show_unnamed && self.hidden.contains(&item))
             || (!self.show_unavailable && self.unavailable.contains(&item))
+            || self.cross_fit_uncovered(m, item)
     }
 
     /// Variations the strip lays out, solids then patterns: a variation the title does not draw on this body,
-    /// does not load, or shows nudity without NSFWear is left out unless it is worn or its toggle shows it.
+    /// does not load, is uncovered on a cross-fit card, or shows nudity without NSFWear is left out unless it is
+    /// worn or its toggle shows it.
     pub(super) fn strip_variants(&self, m: usize) -> (Vec<usize>, Vec<usize>) {
         let model = &self.models[m];
         let worn = self.equipped_variant(m);
         let shown = |v: &usize| {
             let item = model.items[*v];
-            Some(*v) == worn || !self.variant_hidden(item)
+            Some(*v) == worn || !self.variant_hidden(model, item)
         };
         let solids = model.solid_count();
         ((0..solids).filter(shown).collect(), (solids..model.items.len()).filter(shown).collect())
     }
 
-    pub(super) fn is_hidden(&self, m: &models::Model) -> bool {
+    pub(super) fn is_hidden(&self, m: usize) -> bool {
+        let model = &self.models[m];
+        let cross_fit = self.is_cross_fit_card(model);
+        let cf = self.active_cross_fit();
         // NSFWear gate: pieces showing nudity stay hidden without NSFWear even without cards.pack or with Show unnamed.
-        if !m.items.is_empty() && m.items.iter().all(|&x| self.bare_hidden(x)) {
+        // On a cross-fit card, uncovered variations are not wearable on this body, so a card whose covered variations
+        // are all bare stays hidden too.
+        if !model.items.is_empty()
+            && model.items.iter().all(|&x| self.bare_hidden(x) || (cross_fit && !cf.contains(&x)))
+        {
             return true;
         }
         if self.show_unnamed {
             return false;
         }
         // owner 12-13: clothing without a game capture (the blank white mesh renders) mostly does not draw on the
-        // character; hidden until retested. "Show unnamed" shows them again.
-        if self.tab == Tab::Clothing && !models::is_reset_card(m) && !models::is_outfit_category(&m.category) && crate::capture_cache::has_capture(&m.items) == Some(false) {
-            return true;
+        // character; hidden until retested. "Show unnamed" shows them again. Custom Garment Studio kits
+        // (0xFFFB_5000..=0xFFFB_53FF) never appear in shipped cards.pack and stay visible.
+        // Cross-fit clothing cards have captures under their native (opposite) lead in shipped cards.pack, so check
+        // the opposite lead's capture key (and any unpruned sibling items whose lead capture represents the card).
+        let is_garment_kit = model.items.iter().any(|&x| (0xFFFB_5000..=0xFFFB_53FF).contains(&x));
+        if self.tab == Tab::Clothing
+            && !is_garment_kit
+            && !models::is_reset_card(model)
+            && !models::is_outfit_category(&model.category)
+        {
+            let fallback = self.cross_fit_capture_fallback(model);
+            let items = if fallback.is_some() {
+                self.pruned.get(&m).map_or(model.items.as_slice(), |orig| orig.items.as_slice())
+            } else {
+                model.items.as_slice()
+            };
+            if crate::capture_cache::has_capture_with_fallback(items, fallback) == Some(false) {
+                return true;
+            }
         }
-        !m.items.is_empty() && !self.hidden.is_empty() && m.items.iter().all(|&x| self.bare_hidden(x) || self.hidden.contains(&x))
+        !model.items.is_empty()
+            && (!self.hidden.is_empty() || cross_fit)
+            && model.items.iter().all(|&x| {
+                self.bare_hidden(x) || self.hidden.contains(&x) || (cross_fit && !cf.contains(&x))
+            })
     }
 
     /// Host-driven changes (refused, hidden, unavailable, pack state, cross fit, fur): rebuild the grid where it stands.
@@ -192,6 +276,7 @@ impl App {
             cards: take_cleared(&mut spare.cards),
             card_chips: take_cleared(&mut spare.card_chips),
             ctl: take_cleared(&mut spare.ctl),
+            face_cards: take_cleared(&mut spare.face_cards),
             swatches: take_cleared(&mut spare.swatches),
             ..Geo::default()
         };
@@ -251,30 +336,40 @@ impl App {
                     }
                 }
             }
+        } else if self.tab == Tab::Character && self.char_sub_tab == CharacterSubTab::FaceSwap {
+            self.geo_face_swap(tx, &mut g);
         } else if self.tab == Tab::Character {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
             let l = self.char_layout(g.panel);
-            // the target block sits right under Models: first in the list, so the first pad press lands under Models
-            // and Up reaches it
+            // Visual top-to-bottom order: Who You Edit -> Models/Studio -> Mod -> Look -> Wardrobe -> Options -> Walk.
+            // Keep `Ctl::Target` at index 0 so initial pad focus lands on Who You Edit; sub-tabs sit right above it
+            // and remain reachable via Up/Down/Left/Right spatial nav.
             for ((c, _), r) in ts::CHOICES.iter().zip(l.target.iter()) {
                 g.ctl.push((Ctl::Target(*c), *r));
+            }
+            for (sub, r) in CharacterSubTab::ALL.into_iter().zip(l.subtabs) {
+                g.ctl.push((Ctl::CharSubTab(sub), r));
             }
             for (a, r) in ts::actions(self.target_asked, &self.target_view).iter().zip(l.target_actions.iter()) {
                 if let Some(a) = a {
                     g.ctl.push((Ctl::TargetAction(*a), *r));
                 }
             }
-            g.ctl.push((Ctl::ModToggle, l.mod_row));
-            for (i, r) in l.looks.iter().enumerate() {
-                g.ctl.push((Ctl::LookPick(i), *r));
-            }
-            for (m, r) in [WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()) {
-                g.ctl.push((Ctl::Wardrobe(m), *r));
-            }
             g.ctl.push((Ctl::Models, l.models));
             if let Some(r) = l.studio {
                 g.ctl.push((Ctl::Studio, r));
+            }
+            g.ctl.push((Ctl::ModToggle, l.mod_row));
+            if let Some(r) = l.look_stepper {
+                g.ctl.push((Ctl::LookStepper, r));
+            } else {
+                for (i, r) in l.looks.iter().enumerate() {
+                    g.ctl.push((Ctl::LookPick(i), *r));
+                }
+            }
+            for (m, r) in [WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()) {
+                g.ctl.push((Ctl::Wardrobe(m), *r));
             }
             for (i, r) in &l.options {
                 g.ctl.push((Ctl::Option(*i), *r));
@@ -290,11 +385,16 @@ impl App {
             g.ctl.push((Ctl::SaveOutfit, b[0]));
             g.ctl.push((Ctl::PutOn, b[1]));
             g.ctl.push((Ctl::ClearOutfit, b[2]));
-            let (looks, btns, _) = self.looks_layout(sp);
+            let (looks, scope, btns, _) = self.looks_layout(sp);
             g.looks = looks;
             if self.saved.is_empty() {
                 g.look_btns.push((LookAct::New, btns[0]));
             } else {
+                if let Some((_, pills)) = scope {
+                    for (s, r) in LookScope::ALL.into_iter().zip(pills) {
+                        g.look_btns.push((LookAct::Scope(s), r));
+                    }
+                }
                 g.look_btns.push((LookAct::Apply, btns[0]));
                 g.look_btns.push((LookAct::Overwrite, btns[1]));
                 g.look_btns.push((LookAct::Delete, btns[2]));
@@ -319,28 +419,32 @@ impl App {
                     g.look_btns.push((a, Rect::new(ex_x + i as f32 * (ex_w + gap), y, ex_w, 56.0)));
                 }
             }
-            // Full reset on its own row above To wardrobe
+            // Full reset (+ Dress target when looks exist) above To wardrobe (+ Rename when looks exist):
+            // 2 balanced columns per row keep labels readable at every resolution and UI scale.
             let reset_y = btns[4].y + if self.saved.is_empty() { 68.0 } else { 136.0 };
-            let ward_w = (iw * 0.46).clamp(180.0, 300.0);
+            let half_w = (iw - gap) / 2.0;
+            let ward_w = if self.saved.is_empty() { (iw * 0.46).clamp(180.0, 300.0) } else { half_w };
             g.look_btns.push((LookAct::FullReset, Rect::new(sp.x + PAD, reset_y, ward_w, 56.0)));
             let ward_y = reset_y + 68.0;
             g.look_btns.push((LookAct::Wardrobe, Rect::new(sp.x + PAD, ward_y, ward_w, 56.0)));
             if !self.saved.is_empty() {
-                // Rename and Dress target beside To wardrobe
-                let bx = sp.x + PAD + ward_w + gap;
-                let bw = ((iw - ward_w - 2.0 * gap) / 2.0).max(90.0);
-                g.look_btns.push((LookAct::Rename, Rect::new(bx, ward_y, bw, 56.0)));
-                g.look_btns.push((LookAct::DressTarget, Rect::new(bx + bw + gap, ward_y, bw, 56.0)));
+                let rx = sp.x + PAD + half_w + gap;
+                g.look_btns.push((LookAct::DressTarget, Rect::new(rx, reset_y, half_w, 56.0)));
+                g.look_btns.push((LookAct::Rename, Rect::new(rx, ward_y, half_w, 56.0)));
             }
+            // Balanced 2-column Share Code row below To wardrobe / Rename.
+            let code_y = ward_y + 68.0;
+            g.look_btns.push((LookAct::CopyCode, Rect::new(sp.x + PAD, code_y, half_w, 56.0)));
+            g.look_btns.push((LookAct::PasteCode, Rect::new(sp.x + PAD + half_w + gap, code_y, half_w, 56.0)));
             if self.ward_open {
-                for (i, r) in self.ward_slot_rects(sp, ward_y - 68.0).into_iter().enumerate() {
+                for (i, r) in self.ward_slot_rects(sp, ward_y).into_iter().enumerate() {
                     g.look_btns.push((LookAct::WardSlot(i), r));
                 }
             }
             for &(a, r) in &g.look_btns {
                 g.ctl.push((Ctl::LookBtn(a), r));
             }
-        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Garment || self.tab == Tab::Settings {
+        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Garment || self.tab == Tab::Voice || self.tab == Tab::Settings {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
         }
@@ -395,23 +499,28 @@ impl App {
         g.chips_clip = Rect::new(x0, y, iw, cy + CHIP_H - y);
         g.chips_total_w = iw;
         y = cy + CHIP_H + 10.0;
-        // toggles and count
+        // toggles and count (wrap toggles onto a second row when the panel is too narrow)
         let mut tx0 = x0;
+        let mut ty = y;
         if Self::dye_tab(self.tab) && crate::garment_dye_panel::enabled() {
             let label = if self.garment_dye_shown() { "< Back" } else { "Garment Dye" };
             let bw = (tx.measure(label, Weight::Semibold, T_CAPTION + 2.0) + if self.garment_dye_shown() { 36.0 } else { 54.0 }).max(116.0);
-            g.garment_dye_btn = Some(Rect::new(tx0, y, bw, 38.0));
+            g.garment_dye_btn = Some(Rect::new(tx0, ty, bw, 38.0));
             tx0 += bw + 8.0;
         }
         // the fourth, "Show unavailable", only on a tab that holds a card the game does not load (owner 12-11)
         let n_toggles = if self.area().is_some_and(|a| self.area_has_unavailable(a)) { 4 } else { 3 };
         for label in &TOGGLE_LABELS[..n_toggles] {
             let tw = tx.measure(label, Weight::Regular, T_CAPTION + 2.0) + 64.0;
-            g.toggles.push(Rect::new(tx0, y, tw, 38.0));
+            if tx0 > x0 && tx0 + tw > x0 + iw {
+                tx0 = x0;
+                ty += 46.0;
+            }
+            g.toggles.push(Rect::new(tx0, ty, tw, 38.0));
             tx0 += tw + 8.0;
         }
-        g.count = Rect::new(tx0, y, x0 + iw - tx0, 38.0);
-        y += 38.0 + 10.0;
+        g.count = Rect::new(tx0, ty, (x0 + iw - tx0).max(0.0), 38.0);
+        y = ty + 38.0 + 10.0;
         // wearing now
         let area = self.area().unwrap();
         // the edited character's own pieces: the host's record when it has one (owner 12-12: after Edit Jason the
@@ -507,16 +616,19 @@ impl App {
             }
             if shown < worn.len() || self.wear_all {
                 // not everything fits: the rest is one tap away through the "In this look" filter
-                let last = y + (row.min(rows - 1)) as f32 * 58.0;
-                let r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
-                // only when something is cut off: a fully shown list keeps every chip (the button then reads "Show less")
+                let mut last = y + (row.min(rows - 1)) as f32 * 58.0;
+                let mut r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
                 if shown < worn.len() {
                     g.wear.retain(|(_, rr)| !(rr.y > last - 8.0 && rr.right() > r.x - 10.0));
+                } else if g.wear.iter().any(|(_, rr)| rr.y > last - 8.0 && rr.right() > r.x - 10.0) {
+                    // All chips shown and the last row reaches "Show less": place "Show less" on its own line below.
+                    row = (row + 1).min(rows);
+                    last = y + row as f32 * 58.0;
+                    r = Rect::new(x0 + iw - 150.0, last, 150.0, 48.0);
                 }
                 g.wear_more = Some((worn.len() - g.wear.len(), r));
-                row = row.min(rows - 1);
             }
-            y += 58.0 * (row.min(rows - 1) + 1) as f32 + 6.0;
+            y += 58.0 * (row.min(rows) + 1) as f32 + 6.0;
         }
         // grid and the variation strip; with garment renders the note about them sits under the grid, in its own band
         let swatch_mode = self.category.as_deref().is_some_and(models::is_swatch_category);
@@ -676,14 +788,42 @@ impl App {
     }
 
     /// The Character screen's controls and their places (design units).
+    /// Order: Sub-tabs -> Who You Edit -> Models/Studio -> Character Swap -> Look -> Game Wardrobe -> Options -> (optional) Commit.
     pub(crate) fn char_layout(&self, panel: Rect) -> CharLayout {
         let (x0, iw) = (panel.x + PAD, panel.w - 2.0 * PAD);
-        // the page scrolls: everything below the header is laid out `scroll` higher than its resting place
         let mut y = panel.y + PAD + 90.0 - self.scroll;
-        // the entry to the model browser sits first, under the header, so it is always on screen and nothing below
-        // it (the look controls, whose keyboard order is unchanged) moves relative to each other. With the studio
-        // entry it shares one row (two buttons side by side) so the look controls lose 88 units, not 176; a panel
-        // too narrow for two readable buttons stacks them instead.
+        // 0. Segmented sub-tab pills: [ Character | Face Swap ]
+        let sg = 10.0;
+        let sw = (iw - sg) / 2.0;
+        let subtabs = [Rect::new(x0, y, sw, CHAR_SUBTAB_H), Rect::new(x0 + sw + sg, y, sw, CHAR_SUBTAB_H)];
+        y += CHAR_SUBTAB_H + CHAR_SUBTAB_GAP;
+        // 1. Who You Edit (Me / Nearest NPC / Create NPC + lead switch / actions + status) sits first.
+        let target_label = y + 2.0;
+        y += 34.0;
+        let tg = 12.0;
+        let tw = (iw - 2.0 * tg) / 3.0;
+        let target: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (tw + tg), y, tw, 58.0)).collect();
+        y += 58.0 + tg;
+        let aw = (iw - tg) / 2.0;
+        let acts = ts::actions(self.target_asked, &self.target_view);
+        let row = |a: &[Option<ts::Action>], y: f32| match a {
+            [Some(_), None] => [Rect::new(x0, y, iw, 54.0), Rect::new(x0 + aw + tg, y, aw, 54.0)],
+            [None, Some(_)] => [Rect::new(x0, y, aw, 54.0), Rect::new(x0, y, iw, 54.0)],
+            _ => [Rect::new(x0, y, aw, 54.0), Rect::new(x0 + aw + tg, y, aw, 54.0)],
+        };
+        let mut target_actions = [Rect::new(x0, y, aw, 0.0); ts::ACTION_SLOTS];
+        for (i, pair) in acts.chunks(2).enumerate() {
+            if i > 0 && pair.iter().all(Option::is_none) {
+                continue;
+            }
+            let r = row(pair, y);
+            target_actions[2 * i] = r[0];
+            target_actions[2 * i + 1] = r[1];
+            y += 54.0 + 8.0;
+        }
+        let target_note = Rect::new(x0, y, iw, 48.0);
+        y += 48.0 + 14.0;
+        // 2. Models (+ optional Wardrobe Studio) directly under Who You Edit.
         let gap = 16.0;
         let side_by_side = self.studio_entry && (iw - gap) / 2.0 >= ENTRY_MIN_W;
         let (models, studio) = if side_by_side {
@@ -696,65 +836,44 @@ impl App {
         if !side_by_side && studio.is_some() {
             y += 72.0 + gap;
         }
-        // who the menu edits (owner 12-11): Me / Nearest NPC / Create NPC, the action buttons, one status line
-        let target_label = y + 6.0;
-        y += 40.0;
-        let tg = 12.0;
-        let tw = (iw - 2.0 * tg) / 3.0;
-        let target: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (tw + tg), y, tw, 60.0)).collect();
-        y += 60.0 + tg;
-        let aw = (iw - tg) / 2.0;
-        // one action (the lead swap, Back): the whole row, so Up / Down from it reach the controls above and below
-        let acts = ts::actions(self.target_asked, &self.target_view);
-        let row = |a: &[Option<ts::Action>], y: f32| match a {
-            [Some(_), None] => [Rect::new(x0, y, iw, 56.0), Rect::new(x0 + aw + tg, y, aw, 56.0)],
-            [None, Some(_)] => [Rect::new(x0, y, aw, 56.0), Rect::new(x0, y, iw, 56.0)],
-            _ => [Rect::new(x0, y, aw, 56.0), Rect::new(x0 + aw + tg, y, aw, 56.0)],
-        };
-        // rows of two; the first always, a later row only when it has a button (an empty one is zero height)
-        let mut target_actions = [Rect::new(x0, y, aw, 0.0); ts::ACTION_SLOTS];
-        for (i, pair) in acts.chunks(2).enumerate() {
-            if i > 0 && pair.iter().all(Option::is_none) {
-                continue;
-            }
-            let r = row(pair, y);
-            target_actions[2 * i] = r[0];
-            target_actions[2 * i + 1] = r[1];
-            y += 56.0 + 8.0;
-        }
-        let target_note = Rect::new(x0, y, iw, 56.0);
-        y += 56.0 + 16.0;
         let banner = (!matches!(self.controls.hooks, HookState::Placed) || self.controls.frame_work == crate::backend::FrameWork::Faulted).then(|| {
             let r = Rect::new(x0, y, iw, 108.0);
             y += 124.0;
             r
         });
-        let mod_row = Rect::new(x0, y, iw, 88.0);
-        y += 88.0 + 30.0;
+        // 3. Swapped character master toggle, Look picker, and Game Wardrobe policy.
+        let mod_row = Rect::new(x0, y, iw, 82.0);
+        y += 82.0 + 18.0;
+        // Compact grid for <= 15 outfits (up to 3 rows of 5), single stepper row for > 15 (avoids 26-row 0..127 wall).
         let look_label = y;
-        y += 34.0;
         let gap = 12.0;
-        let cw = (iw - 4.0 * gap) / 5.0;
         let n_looks = self.controls.look_count;
-        let looks: Vec<Rect> = (0..n_looks).map(|i| Rect::new(x0 + (i % 5) as f32 * (cw + gap), y + (i / 5) as f32 * 68.0, cw, 56.0)).collect();
-        let look_rows = n_looks.div_ceil(5).max(1) as f32;
-        y += look_rows * 68.0 + 12.0;
+        let (looks, look_stepper) = if n_looks > 15 {
+            let r = Rect::new(x0, y, iw, crate::settings_panel::OPTION_H);
+            y += crate::settings_panel::OPTION_H + 16.0;
+            (Vec::new(), Some(r))
+        } else {
+            y += 32.0;
+            let cw = (iw - 4.0 * gap) / 5.0;
+            let grid: Vec<Rect> = (0..n_looks).map(|i| Rect::new(x0 + (i % 5) as f32 * (cw + gap), y + (i / 5) as f32 * 64.0, cw, 54.0)).collect();
+            let look_rows = n_looks.div_ceil(5).max(1) as f32;
+            y += look_rows * 64.0 + 12.0;
+            (grid, None)
+        };
         let ward_label = y;
-        y += 34.0;
+        y += 32.0;
         let bw = (iw - 2.0 * gap) / 3.0;
-        let ward: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (bw + gap), y, bw, 60.0)).collect();
-        y += 60.0 + 12.0;
-        let ward_desc = Rect::new(x0, y, iw, 64.0);
-        y += 64.0 + 16.0;
-        let commit = Rect::new(x0, y, iw, 96.0);
-        y += 96.0 + 16.0;
-        // the options that were on the Settings page (Swap places, fighting moves, Keep It On, Match Body)
+        let ward: Vec<Rect> = (0..3).map(|i| Rect::new(x0 + i as f32 * (bw + gap), y, bw, 56.0)).collect();
+        y += 56.0 + 10.0;
+        let ward_desc = Rect::new(x0, y, iw, 58.0);
+        y += 58.0 + 16.0;
+        // 5. Options (Swap places, fighting moves, Keep Wear look, Keep It On, Match Body, Walking style).
         let options_label = y;
         let mut options = Vec::new();
         let shown = crate::settings_panel::character_options();
         let walk_on = cac_body_pure::walk::lock().enabled;
         if !shown.is_empty() || walk_on {
-            y += 34.0;
+            y += 32.0;
         }
         for i in shown {
             options.push((i, Rect::new(x0, y, iw, crate::settings_panel::OPTION_H)));
@@ -765,8 +884,94 @@ impl App {
             y += crate::settings_panel::OPTION_H + 10.0;
             r
         });
-        let content_h = walk.or(options.last().map(|(_, r)| *r)).map_or(commit.bottom(), |r| r.bottom()) + self.scroll + PAD - Self::page_top(panel);
-        CharLayout { banner, mod_row, look_label, looks, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
+        // 6. Diagnostic last-commit card only when populated by the backend.
+        let commit = self.controls.commit.as_ref().map(|_| {
+            let r = Rect::new(x0, y + 6.0, iw, 92.0);
+            y += 98.0 + 12.0;
+            r
+        });
+        let last_bottom = commit
+            .or(walk)
+            .or_else(|| options.last().map(|(_, r)| *r))
+            .map_or(ward_desc.bottom(), |r| r.bottom());
+        let content_h = last_bottom + self.scroll + PAD - Self::page_top(panel);
+        CharLayout { subtabs, banner, mod_row, look_label, looks, look_stepper, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
+    }
+
+    /// Fixed header controls + scrollable responsive face card grid for `Character -> Face Swap`.
+    pub(super) fn geo_face_swap(&self, tx: &Text, g: &mut Geo) {
+        let x0 = g.panel.x + PAD;
+        let iw = g.panel.w - 2.0 * PAD;
+        let mut y = g.panel.y + PAD + 90.0;
+        let gap = 10.0;
+
+        // 1. Segmented sub-tab pills: [ Character | Face Swap ]
+        let sub_w = (iw - gap) / 2.0;
+        g.ctl.push((Ctl::CharSubTab(CharacterSubTab::Overview), Rect::new(x0, y, sub_w, CHAR_SUBTAB_H)));
+        g.ctl.push((Ctl::CharSubTab(CharacterSubTab::FaceSwap), Rect::new(x0 + sub_w + gap, y, sub_w, CHAR_SUBTAB_H)));
+        y += CHAR_SUBTAB_H + 12.0;
+
+        // 2. Active face readout line + Auto-match skin toggle / Copy Nearest NPC action row
+        g.face_status = Some(Rect::new(x0, y, iw, 30.0));
+        y += 30.0 + 6.0;
+        let act_w = (iw - gap) / 2.0;
+        g.ctl.push((Ctl::FaceAutoSkin, Rect::new(x0, y, act_w, 42.0)));
+        g.ctl.push((Ctl::FaceCopyNpc, Rect::new(x0 + act_w + gap, y, act_w, 42.0)));
+        y += 42.0 + 10.0;
+
+        // 3. Optional blocked-reason info banner
+        if self.face_swap_state.blocked_reason.is_some() {
+            g.face_blocked = Some(Rect::new(x0, y, iw, 74.0));
+            y += 74.0 + 10.0;
+        } else {
+            g.face_blocked = None;
+        }
+
+        // 4. Search bar
+        let search_r = Rect::new(x0, y, iw, SEARCH_H);
+        g.ctl.push((Ctl::FaceSearch, search_r));
+        g.face_search_x = (!self.face_search.is_empty()).then(|| Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 46.0, search_r.h));
+        y += SEARCH_H + 10.0;
+
+        // 5. Filter pills (All | Story | Ambient) + live match count
+        let filters = [(FaceFilter::All, "All"), (FaceFilter::Story, "Story"), (FaceFilter::Ambient, "Ambient")];
+        let mut fx = x0;
+        for (f, label) in filters {
+            let fw = (tx.measure(label, Weight::Semibold, T_BODY - 2.0) + 2.0 * CHIP_PAD_X).max(66.0);
+            g.ctl.push((Ctl::FaceFilter(f), Rect::new(fx, y, fw, 38.0)));
+            fx += fw + 8.0;
+        }
+        g.face_count = Some(Rect::new(fx, y, (x0 + iw - fx).max(0.0), 38.0));
+        y += 38.0 + 10.0;
+
+        // 6. Scrollable responsive 2- or 3-column card grid (Card 0 = Stock Face, 1.. = filtered faces)
+        let bottom = g.panel.bottom() - PAD;
+        g.grid = Rect::new(x0, y, iw, (bottom - y).max(0.0));
+        let cols = if iw >= 760.0 { 3 } else { 2 };
+        let cgap = 12.0;
+        let card_w = (iw - cgap * (cols as f32 - 1.0)) / cols as f32;
+        let card_h = FACE_CARD_H;
+        g.cols = cols;
+        g.card_h = card_h;
+        let total = 1 + self.face_filtered.len();
+        let rows = total.div_ceil(cols);
+        g.content_h = (rows as f32 * (card_h + cgap) - cgap).max(0.0);
+        for row in 0..rows {
+            let top = g.grid.y + row as f32 * (card_h + cgap) - self.scroll;
+            if top + card_h < g.grid.y - card_h {
+                continue;
+            }
+            if top > g.grid.bottom() + card_h {
+                break;
+            }
+            for col in 0..cols {
+                let idx = row * cols + col;
+                if idx >= total {
+                    break;
+                }
+                g.face_cards.push((idx, Rect::new(x0 + col as f32 * (card_w + cgap), top, card_w, card_h)));
+            }
+        }
     }
 
     /// Where the scrolling part of a page screen starts: just above the first block, under the fixed header.
@@ -785,10 +990,15 @@ impl App {
         Rect::new(self.geo.panel.x, self.geo.panel.y - self.scroll, self.geo.panel.w, self.geo.panel.h)
     }
 
-    /// The Looks screen's rows below the outfit card, against the scrolled panel `sp`: the saved looks, the
-    /// Apply / Overwrite / Delete / Save new row (or Save new when empty), the PhotoSpot anchor, and the unscrolled
-    /// bottom of the content (relative to the panel top).
-    pub(crate) fn looks_layout(&self, sp: Rect) -> (Vec<Rect>, [Rect; 5], f32) {
+    /// The Looks screen's rows below the outfit card, against the scrolled panel `sp`: the saved looks, the optional
+    /// 4-pill Apply Scope selector `(label, pills)` above the action buttons, the Apply / Overwrite / Delete / Save new
+    /// row (or Save new when empty) plus PhotoSpot anchor, and the unscrolled bottom of the first 3 action rows
+    /// (relative to the panel top).
+    pub(crate) fn looks_layout(&self, sp: Rect) -> (Vec<Rect>, Option<(Rect, [Rect; 4])>, [Rect; 5], f32) {
+        const SCOPE_LABEL_H: f32 = 24.0;
+        const SCOPE_PILL_Y: f32 = 28.0;
+        const SCOPE_PILL_H: f32 = 40.0;
+        const SCOPE_BLOCK_H: f32 = 78.0;
         let x0 = sp.x + PAD;
         let iw = sp.w - 2.0 * PAD;
         let n = self.saved.len().min(LOOKS_SHOWN);
@@ -802,10 +1012,18 @@ impl App {
             let photo_r = Rect::new(x0, photo_y, photo_w, 56.0);
             let bottom = 392.0 + 160.0 + 16.0 + 68.0 + 56.0;
             let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
-            return (looks, [new_r, empty, empty, empty, photo_r], bottom);
+            return (looks, None, [new_r, empty, empty, empty, photo_r], bottom);
         }
-        // the buttons sit at the bottom of the panel when there is room, and follow the last look when there is not
-        let rel = (sp.h - PAD - 56.0 - 68.0 - 68.0).max(392.0 + n as f32 * 92.0);
+        // the scope selector and all 6 action rows sit at the bottom of the panel when there is room, and follow the
+        // last look when there is not
+        let block_h = SCOPE_BLOCK_H + 56.0 + 68.0 * 5.0;
+        let scope_rel = (sp.h - PAD - block_h).max(392.0 + n as f32 * 92.0);
+        let scope_top = sp.y + scope_rel;
+        let scope_label = Rect::new(x0, scope_top, iw, SCOPE_LABEL_H);
+        let sw = (iw - 3.0 * gap) / 4.0;
+        let sp_pill = |i: usize| Rect::new(x0 + i as f32 * (sw + gap), scope_top + SCOPE_PILL_Y, sw, SCOPE_PILL_H);
+        let scope_pills = [sp_pill(0), sp_pill(1), sp_pill(2), sp_pill(3)];
+        let rel = scope_rel + SCOPE_BLOCK_H;
         let by = sp.y + rel;
         let bw = (iw - 3.0 * gap) / 4.0;
         let b = |i: usize| Rect::new(x0 + i as f32 * (bw + gap), by, bw, 56.0);
@@ -813,7 +1031,7 @@ impl App {
         let btns = [b(0), b(1), b(2), b(3), Rect::new(x0, photo_y, photo_w, 56.0)];
         // the third row (Move up, Move down, Spawn) sits under the Export row
         let bottom = rel + 68.0 + 56.0 + 68.0;
-        (looks, btns, bottom)
+        (looks, Some((scope_label, scope_pills)), btns, bottom)
     }
 
     /// The ten wardrobe slot buttons (two rows of five) under the To wardrobe button, below the Looks buttons' last row at `row_y`.
@@ -845,7 +1063,7 @@ impl App {
         let top = Self::page_top(panel);
         match self.tab {
             Tab::Character => self.char_layout(panel).content_h,
-            Tab::Looks => self.looks_layout(self.page_panel()).2 + panel.y + PAD - top + 68.0 * 2.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
+            Tab::Looks => self.looks_layout(self.page_panel()).3 + panel.y + PAD - top + 68.0 * 3.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
             // the Body sliders scroll inside their own widget
             Tab::Body if crate::body_panel::enabled() => 0.0,
             Tab::Body => self.locked_layout(self.page_panel()).2 + panel.y + PAD - top,
@@ -890,9 +1108,13 @@ impl App {
             if let Some(a) = camera_ui::layout(self.camera_area()).hit(&self.camera_widget(), x, y) {
                 return Hit::Cam(a);
             }
+        } else if !self.camera_widget_shown && !self.dock_open() {
+            if let Some(a) = crate::viewport::studio_bar_hit(g.centre, self.dock_open(), x, y) {
+                return Hit::StudioBar(a);
+            }
         }
         if self.area().is_some() {
-            let tall = |r: &Rect| Rect::new(r.x, r.y - (56.0 - r.h).max(0.0) / 2.0, r.w, r.h.max(56.0));
+            let tall = |r: &Rect| Rect::new(r.x, r.y - ((48.0 - r.h).max(0.0) / 2.0).min(5.0), r.w, (r.h + 10.0).min(48.0).max(r.h));
             if g.garment_dye_btn.is_some_and(|r| r.contains(x, y)) {
                 return Hit::GarmentDyeBtn;
             }
@@ -920,14 +1142,14 @@ impl App {
                     return Hit::Toggle(i);
                 }
             }
+            if g.wear_more.is_some_and(|(_, r)| r.contains(x, y)) {
+                return Hit::WearMore;
+            }
             for (p, r) in &g.wear {
                 // owner 12-13: the whole chip: hovering it previews the look without the piece, a click takes it off
                 if r.contains(x, y) {
                     return Hit::Wear(*p);
                 }
-            }
-            if g.wear_more.is_some_and(|(_, r)| r.contains(x, y)) {
-                return Hit::WearMore;
             }
             for r in &g.empty_btns {
                 if r.contains(x, y) {
@@ -974,6 +1196,23 @@ impl App {
                     }
                 }
             }
+        } else if self.is_face_swap() {
+            if g.face_search_x.is_some_and(|r| r.contains(x, y)) {
+                return Hit::FaceSearchX;
+            }
+            for (c, r) in &g.ctl {
+                if r.contains(x, y) {
+                    return Hit::Ctl(*c);
+                }
+            }
+            if g.grid.contains(x, y) {
+                for (idx, r) in &g.face_cards {
+                    if r.contains(x, y) {
+                        return Hit::FaceCard(*idx);
+                    }
+                }
+            }
+            return if g.panel.contains(x, y) { Hit::Panel } else { Hit::None };
         } else if self.tab == Tab::Character || self.tab == Tab::Looks {
             // only the part of a control inside the scrolling view can be hit
             let seen = |r: &Rect| r.intersect(&g.grid).contains(x, y);

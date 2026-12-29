@@ -407,12 +407,20 @@ fn entry_thunk(before: Before, replaced: &[u8], resume: usize, refuse: bool) -> 
     code
 }
 
-fn chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str, refuse: bool) -> Result<(Patch, bool), String> {
-    let mut found = vec![0u8; prologue.len()];
+fn read_chainable_head(entry: usize, prologue_len: usize, what: &'static str) -> Result<Vec<u8>, String> {
+    let mut found = vec![0u8; prologue_len.max(14)];
     if !crate::mem::bytes(entry, &mut found) {
-        return Err(format!("{what}: unreadable at {entry:#x}"));
+        found.truncate(prologue_len);
+        if !crate::mem::bytes(entry, &mut found) {
+            return Err(format!("{what}: unreadable at {entry:#x}"));
+        }
     }
-    if found == prologue {
+    Ok(found)
+}
+
+fn chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str, refuse: bool) -> Result<(Patch, bool), String> {
+    let found = read_chainable_head(entry, prologue.len(), what)?;
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
         let thunk = place(entry, &entry_thunk(before, prologue, entry + prologue.len(), refuse))?;
         let mut jump = vec![0xE9];
         jump.extend(rel32(entry + 5, thunk)?);
@@ -431,17 +439,14 @@ pub fn hook_entry_rbx_chainable(entry: usize, prologue: &[u8], before: BeforeRbx
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
     }
-    let mut found = vec![0u8; prologue.len()];
-    if !crate::mem::bytes(entry, &mut found) {
-        return Err(format!("{what}: unreadable at {entry:#x}"));
-    }
-    if found == prologue {
+    let found = read_chainable_head(entry, prologue.len(), what)?;
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
         let code = with_rbx_arg(before_thunk(before as usize, prologue, entry + prologue.len()))?;
         let thunk = place(entry, &code)?;
         let mut new = vec![0xE9];
         new.extend(rel32(entry + 5, thunk)?);
         new.resize(prologue.len(), 0x90);
-        return Ok((Patch { at: entry, expected: found, new, what }, false));
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new, what }, false));
     }
     if let Some(det) = decode_foreign_detour(entry, &found, what)? {
         let code = with_rbx_arg(before_thunk(before as usize, &[], det.target))?;
@@ -453,11 +458,8 @@ pub fn hook_entry_rbx_chainable(entry: usize, prologue: &[u8], before: BeforeRbx
 
 /// Like [`hook_entry_skippable`], also chaining in front of any supported foreign detour at `entry`.
 pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Before, what: &'static str) -> Result<(Patch, bool), String> {
-    let mut found = vec![0u8; prologue.len()];
-    if !crate::mem::bytes(entry, &mut found) {
-        return Err(format!("{what}: unreadable at {entry:#x}"));
-    }
-    if found == prologue {
+    let found = read_chainable_head(entry, prologue.len(), what)?;
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
         let mut code = before_thunk(before as usize, prologue, entry + prologue.len());
         let at = code.len() - 14 - prologue.len();
         code.splice(at..at, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
@@ -593,10 +595,7 @@ pub fn hook_entry_after_chainable(entry: usize, prologue: &[u8], after: After, w
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue shorter than a jump"));
     }
-    let mut found = vec![0u8; prologue.len()];
-    if !crate::mem::bytes(entry, &mut found) {
-        return Err(format!("{what}: unreadable at {entry:#x}"));
-    }
+    let found = read_chainable_head(entry, prologue.len(), what)?;
     let place_after = |replaced: &[u8], resume: usize| -> Result<usize, String> {
         let code = after_stub(0, after as usize, replaced, resume);
         let page = place(entry, &code)?;
@@ -608,7 +607,7 @@ pub fn hook_entry_after_chainable(entry: usize, prologue: &[u8], after: After, w
         }
         Ok(page)
     };
-    if found == prologue {
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
         let page = place_after(prologue, entry + prologue.len())?;
         let mut jump = vec![0xE9];
         jump.extend(rel32(entry + 5, page)?);
@@ -647,6 +646,14 @@ pub fn hook_tail(base: usize, tail: &crate::tail_hook_logic::Tail, after: After,
 }
 
 /// No loader on Windows offers a shared detour chain: the caller hooks the entry itself.
+pub fn host_has_detours() -> bool {
+    false
+}
+
+pub fn original_bytes(at: usize, out: &mut [u8]) -> bool {
+    crate::mem::bytes(at, out)
+}
+
 pub fn join_chain(_entry: usize, _prologue: &[u8], _detour: usize, _original: &std::sync::atomic::AtomicUsize) -> Result<u64, String> {
     Err("no detour chain on Windows".to_owned())
 }
@@ -655,7 +662,26 @@ pub fn join_chain_before(_entry: usize, _prologue: &[u8], _before: Before, _orig
     Err("no detour chain on Windows".to_owned())
 }
 
+pub fn join_chain_skippable(_entry: usize, _prologue: &[u8], _before: Before, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
+pub fn join_chain_rbx(_entry: usize, _prologue: &[u8], _before: BeforeRbx, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
 pub fn join_chain_refusing(_entry: usize, _prologue: &[u8], _before: Before, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
+pub fn join_chain_around(
+    _entry: usize,
+    _prologue: &[u8],
+    _swap: Swap,
+    _restore: Restore,
+    _tag: u64,
+    _original: &'static std::sync::atomic::AtomicUsize,
+) -> Result<u64, String> {
     Err("no detour chain on Windows".to_owned())
 }
 

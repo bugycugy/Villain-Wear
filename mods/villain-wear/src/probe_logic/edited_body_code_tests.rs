@@ -442,12 +442,25 @@ fn takeover_apply_look_preserves_current_model_anatomy_and_applies_look_outfit_h
     assert!(!t.baseline().contains(&CUR_EYES));
     assert_eq!(t.base_vars(), &[(LOOK_SHIRT, 0x2222)]);
 
-    // Applying a look with NO eye piece preserves the current character's eyes.
-    t.baseline = vec![CUR_HEAD, CUR_BODY, CUR_EYES, CUR_SHIRT];
+    // Applying a look with NO eye, hair, or beard pieces preserves the current character's eyes, hair, and beard.
+    const CUR_HAIR: u32 = 0xC020;
+    const CUR_BEARD: u32 = 0xC021;
+    t.set_catalog(Box::new(|i| match i {
+        CUR_SHIRT | LOOK_SHIRT => Some("Shirts".into()),
+        LOOK_TATTOO => Some("Tattoos".into()),
+        LOOK_HAIR | CUR_HAIR => Some("Hairstyles".into()),
+        CUR_BEARD => Some("Facial Hair".into()),
+        _ => None,
+    }));
+    t.baseline = vec![CUR_HEAD, CUR_BODY, CUR_EYES, CUR_HAIR, CUR_BEARD, CUR_SHIRT];
     push_apply_look(vec![OTHER_HEAD, LOOK_SHIRT], Vec::new(), Vec::new());
     let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
     t.command(TakeoverCmd::ApplyLook, None, &mut noop);
     assert!(t.baseline().contains(&CUR_HEAD));
+    assert!(t.baseline().contains(&CUR_HAIR), "clothing-only saved look preserves current hairstyle");
+    assert!(t.baseline().contains(&CUR_BEARD), "clothing-only saved look preserves current beard");
+    assert!(t.baseline().contains(&LOOK_SHIRT));
+    assert!(!t.baseline().contains(&CUR_SHIRT));
     assert!(t.baseline().contains(&CUR_BODY));
     assert!(t.baseline().contains(&CUR_EYES));
     assert!(t.baseline().contains(&LOOK_SHIRT));

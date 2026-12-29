@@ -25,8 +25,28 @@ pub const MANDY_BIKINI: [u32; 2] = [0x191c_995c, 0x662d_9bf7];
 pub const MANDY_PARLOR_HAIR: u32 = 0x07f3_877b;
 pub const MANDY_PARLOR_SHOES: u32 = 0xe4e0_ac2d;
 
+/// Stock MetaPed tattoo items for story NPCs (Cal: 0x7591a980 `tattooheadfull` + 0xefd56aed `0xb7e33546`;
+/// Vicki: 0x56c8472f `tattoobodyupr` + 0x9349b1d7 `0x312fa0f1`). Sorted.
+pub const STORY_NPC_OWN_TATTOOS: [u32; 4] = [0x56c8_472f, 0x7591_a980, 0x9349_b1d7, 0xefd5_6aed];
+
+/// Vicki's skin detail colour layer (chest/lip surface detail): NEVER strip as a tattoo (`pswap/wears.rs`).
+pub const SKIN_DETAIL_KEEP: u32 = 0x4ddc_4266;
+
 pub fn is_mandy_tattoo(item: u32) -> bool {
     MANDY_OWN_TATTOOS.binary_search(&item).is_ok()
+}
+
+/// True when `(item, cat)` is a stock story NPC tattoo piece.
+/// Checks `TATTOO_SLOTS` (including Cal's `0xb7e33546` and Vicki's `0x312fa0f1`), `cac_core::tattoo_places::is_place`,
+/// `MANDY_OWN_TATTOOS`, and `STORY_NPC_OWN_TATTOOS`, while NEVER matching `SKIN_DETAIL_KEEP` (`0x4ddc4266`).
+pub fn is_story_npc_tattoo(item: u32, cat: Option<u32>) -> bool {
+    if item == 0 || item == SKIN_DETAIL_KEEP {
+        return false;
+    }
+    if is_mandy_tattoo(item) || STORY_NPC_OWN_TATTOOS.binary_search(&item).is_ok() {
+        return true;
+    }
+    cat.is_some_and(|c| c != 0 && (is_tattoo_slot(c) || cac_core::tattoo_places::is_place(c)))
 }
 
 /// Who shows tattoos (`parlor_model = mandy|lucia`, default mandy).
@@ -58,21 +78,21 @@ pub fn parse_model(text: &str) -> (ParlorModel, Option<String>) {
 /// place word, e.g. 0x0d1f1b4d = "tattoobackfull") together with catalog-tattoo-zones.tsv `grp=` (109, all among them).
 /// A worn slot's def +0x54 equals Menyoo's cat_hash for every wardrobe item seen in our worn logs (16 of 16, 12-11);
 /// for tattoos that is INFERRED (no tattoo was in those logs). Sorted.
-pub const TATTOO_SLOTS: [u32; 137] = [
+pub const TATTOO_SLOTS: [u32; 139] = [
     0x006f_abe3, 0x012a_53de, 0x04d1_72f6, 0x082c_ae2b, 0x089b_9d09, 0x0c40_1bc2, 0x0d1f_1b4d, 0x0d9b_4bc4, 0x0fe6_2d1b, 0x1292_6679,
     0x1309_0c0c, 0x1509_eaff, 0x1527_e13c, 0x16af_092e, 0x17c0_9418, 0x17ca_fac2, 0x18c9_3acd, 0x1f1e_163b, 0x1f58_90a9, 0x2423_5ca1,
-    0x256a_3a62, 0x25c3_fbe2, 0x2828_6d14, 0x2b32_474f, 0x2e3f_f261, 0x2eed_ce35, 0x2efc_9cdc, 0x302a_6ad5, 0x375c_d11a, 0x37ad_e687,
-    0x399a_9c28, 0x399f_b475, 0x3a34_4dd0, 0x3e31_b83c, 0x4052_0ccd, 0x413d_a039, 0x4214_a25d, 0x4226_6c96, 0x44eb_5200, 0x47a5_d9db,
-    0x4a15_1301, 0x4ac1_b72a, 0x4c32_8051, 0x4f5c_ffdc, 0x5093_45d4, 0x50c9_6f0a, 0x51e0_0d73, 0x533a_38d4, 0x5798_9f8a, 0x5939_ffe0,
-    0x5969_339c, 0x5a52_cdb7, 0x5c4a_dac3, 0x5cfb_929b, 0x60b5_31c3, 0x63e6_86b7, 0x6594_d21d, 0x65cd_c12b, 0x66df_db06, 0x67c2_24c3,
-    0x68a2_bd50, 0x6905_7228, 0x69da_bb8b, 0x6b39_70a2, 0x7054_a1bb, 0x70c9_9fc5, 0x75eb_5122, 0x764d_8a26, 0x766e_f65a, 0x7892_5e45,
-    0x7bb4_3cd5, 0x7fea_21f5, 0x8111_acbd, 0x822a_4d8c, 0x86cc_072b, 0x8cf6_10fc, 0x8ec4_f0aa, 0x9410_e79c,
-    0x97d5_8b97, 0x980c_20e1, 0x99ad_9136, 0x9ab1_c4de, 0x9f28_e232, 0xa34e_73fa, 0xa478_2c36, 0xa87a_2e0f, 0xaa69_96b4,
-    0xab86_a011, 0xabb2_213b, 0xad66_6f11, 0xaef4_908b, 0xb0ea_2a38, 0xb249_c93b, 0xb28d_1f1a, 0xb302_4c9f, 0xb3a9_19f8, 0xb933_9a05,
-    0xb9aa_0034, 0xba50_9595, 0xbba3_35b4, 0xbef4_a1e0, 0xc671_acaf, 0xc795_0f0f, 0xcdd2_0c03, 0xd069_da5a, 0xd249_82fd, 0xd37f_7931,
-    0xd53a_cc89, 0xd5b7_625f, 0xd5cf_893b, 0xd75a_045f, 0xd775_abe6, 0xdb28_20cb, 0xdbd8_d6c2, 0xe0bb_7418, 0xe125_1173, 0xe232_c2d2,
-    0xe3a1_7fe7, 0xe534_fd0f, 0xe85f_0996, 0xe8e4_417b, 0xe9e4_a2eb, 0xeb40_99ee, 0xeb63_6bb7, 0xebd5_70e3, 0xec45_046e, 0xed13_b364,
-    0xf13c_c158, 0xf1ba_7686, 0xf3a5_6b84, 0xf4a6_aca1, 0xf969_c61b, 0xfc7d_53d9, 0xfcc0_c531, 0xfd51_ee81, 0xfd86_6d63, 0xfde1_c3b3,
+    0x256a_3a62, 0x25c3_fbe2, 0x2828_6d14, 0x2b32_474f, 0x2e3f_f261, 0x2eed_ce35, 0x2efc_9cdc, 0x302a_6ad5, 0x312f_a0f1, 0x375c_d11a,
+    0x37ad_e687, 0x399a_9c28, 0x399f_b475, 0x3a34_4dd0, 0x3e31_b83c, 0x4052_0ccd, 0x413d_a039, 0x4214_a25d, 0x4226_6c96, 0x44eb_5200,
+    0x47a5_d9db, 0x4a15_1301, 0x4ac1_b72a, 0x4c32_8051, 0x4f5c_ffdc, 0x5093_45d4, 0x50c9_6f0a, 0x51e0_0d73, 0x533a_38d4, 0x5798_9f8a,
+    0x5939_ffe0, 0x5969_339c, 0x5a52_cdb7, 0x5c4a_dac3, 0x5cfb_929b, 0x60b5_31c3, 0x63e6_86b7, 0x6594_d21d, 0x65cd_c12b, 0x66df_db06,
+    0x67c2_24c3, 0x68a2_bd50, 0x6905_7228, 0x69da_bb8b, 0x6b39_70a2, 0x7054_a1bb, 0x70c9_9fc5, 0x75eb_5122, 0x764d_8a26, 0x766e_f65a,
+    0x7892_5e45, 0x7bb4_3cd5, 0x7fea_21f5, 0x8111_acbd, 0x822a_4d8c, 0x86cc_072b, 0x8cf6_10fc, 0x8ec4_f0aa, 0x9410_e79c, 0x97d5_8b97,
+    0x980c_20e1, 0x99ad_9136, 0x9ab1_c4de, 0x9f28_e232, 0xa34e_73fa, 0xa478_2c36, 0xa87a_2e0f, 0xaa69_96b4, 0xab86_a011, 0xabb2_213b,
+    0xad66_6f11, 0xaef4_908b, 0xb0ea_2a38, 0xb249_c93b, 0xb28d_1f1a, 0xb302_4c9f, 0xb3a9_19f8, 0xb7e3_3546, 0xb933_9a05, 0xb9aa_0034,
+    0xba50_9595, 0xbba3_35b4, 0xbef4_a1e0, 0xc671_acaf, 0xc795_0f0f, 0xcdd2_0c03, 0xd069_da5a, 0xd249_82fd, 0xd37f_7931, 0xd53a_cc89,
+    0xd5b7_625f, 0xd5cf_893b, 0xd75a_045f, 0xd775_abe6, 0xdb28_20cb, 0xdbd8_d6c2, 0xe0bb_7418, 0xe125_1173, 0xe232_c2d2, 0xe3a1_7fe7,
+    0xe534_fd0f, 0xe85f_0996, 0xe8e4_417b, 0xe9e4_a2eb, 0xeb40_99ee, 0xeb63_6bb7, 0xebd5_70e3, 0xec45_046e, 0xed13_b364, 0xf13c_c158,
+    0xf1ba_7686, 0xf3a5_6b84, 0xf4a6_aca1, 0xf969_c61b, 0xfc7d_53d9, 0xfcc0_c531, 0xfd51_ee81, 0xfd86_6d63, 0xfde1_c3b3,
 ];
 
 /// Worn slots of clothing, hair and underwear (Menyoo names.json `wardrobe_items[].cat_hash`): every wardrobe slot but
@@ -764,5 +784,24 @@ mod slot_tests {
         assert!(back_upr.look.contains(&MANDY_PARLOR_HAIR) && !back_upr.look.contains(&0x3333));
         let arm = mandy_look(&out, Some(0x5555), true, &stand, Some("tattooarmuprltout"), &mut cat);
         assert!(arm.look.contains(&0x3333) && !arm.look.contains(&MANDY_PARLOR_HAIR));
+    }
+
+    #[test]
+    fn story_npc_tattoos_cover_cal_vicki_mandy_and_never_strip_skin_detail() {
+        assert!(TATTOO_SLOTS.windows(2).all(|w| w[0] < w[1]), "TATTOO_SLOTS sorted unique");
+        assert!(STORY_NPC_OWN_TATTOOS.windows(2).all(|w| w[0] < w[1]), "STORY_NPC_OWN_TATTOOS sorted unique");
+        assert!(is_tattoo_slot(0xb7e3_3546), "Cal's torso/body tattoo slot");
+        assert!(is_tattoo_slot(0x312f_a0f1), "Vicki's second tattoo slot");
+        assert!(is_tattoo_slot(0xeb40_99ee), "Cal's head tattoo slot");
+        assert!(is_tattoo_slot(0x766e_f65a), "Vicki's upper body tattoo slot");
+
+        for &item in &[0x7591_a980, 0xefd5_6aed, 0x56c8_472f, 0x9349_b1d7, 0xa28d_f068, 0xbdee_046e] {
+            assert!(is_story_npc_tattoo(item, None), "item {item:08x} recognized even without slot");
+        }
+        assert!(is_story_npc_tattoo(0x1111_2222, Some(0xb7e3_3546)));
+        assert!(is_story_npc_tattoo(0x1111_2222, Some(0x312f_a0f1)));
+        assert!(!is_story_npc_tattoo(0x1111_2222, Some(0x3817_131d)), "upper body mesh is not a tattoo");
+        assert!(!is_story_npc_tattoo(SKIN_DETAIL_KEEP, None));
+        assert!(!is_story_npc_tattoo(SKIN_DETAIL_KEEP, Some(0xb7e3_3546)), "0x4ddc4266 must NEVER be stripped");
     }
 }

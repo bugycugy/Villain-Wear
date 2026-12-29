@@ -33,7 +33,7 @@ pub(super) fn compose_look_with(base: &[u32], preview: Option<u32>, strip: bool,
             let group = slot_group(&pc).map(str::to_string);
             let cover = if strip { tattoo_strip(&pc) } else { &[] };
             let hidden = if strip { hidden_cover(&pc) } else { Vec::new() };
-            let own_face = own_face_of(&pc);
+            let own_face = own_face_of_item(p, &pc);
             let tattoo = is_tattoo_category(&pc);
             look.retain(|b| {
                 if *b == p {

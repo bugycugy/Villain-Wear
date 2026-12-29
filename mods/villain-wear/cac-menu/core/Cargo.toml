@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+miniz_oxide = "=0.8.9"
 
 [lints]
 workspace = true

@@ -9,8 +9,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use cac_body_pure::garment_rgb::{
-    self as pure, DyeAction, Parameter, PresetCopy, Route, SavedDye, WornPieceInfo, FORCED_SLOTS,
-    MAX_PARAMS, PRESET_SIZE, TABLE_SIZE,
+    self as pure, DyeAction, Parameter, PieceZoneState, PresetCopy, Route, SavedDye, WornPieceInfo,
+    FORCED_SLOTS, MAX_PARAMS, PRESET_SIZE, TABLE_SIZE,
 };
 
 use crate::guard::guarded;
@@ -28,10 +28,10 @@ const RVA_LOOP_STORE: usize = 0x004d_3920;
 const RVA_PLAYER_PED: usize = 0x0ab5_6e38;
 
 const SHADER_VAR_KEEP_BLOCK: u32 = 0x9917_7ad3 & 0x3fff_ffff;
-/// Routes (1 = Forced, 4 = Bare, 8 = Donor borrow). Only Forced: a piece dyed through its own preset. A piece without
-/// one (Bare) got a zeroed preset or another piece's borrowed with its textures: one print on many garments, or black
-/// (owner 12-16, Random look dyes every new garment).
-const ROUTES_ALL: u32 = 1;
+/// Routes (1 = Forced, 4 = Bare, 8 = Donor borrow).
+/// Forced + safe Bare (zeroed private preset + 32 `TILE_KEY` entries for preset-less items with
+/// `keeps_block(piece) == Some(false)`); donor-borrow (bit 8) stays OFF so textures never leak between garments.
+const ROUTES_ALL: u32 = 1 | 4;
 
 static FAULT: AtomicBool = AtomicBool::new(false);
 static ABI_OK: AtomicU32 = AtomicU32::new(0); // 0=unchecked, 1=ok, 2=bad
@@ -132,6 +132,26 @@ struct OwnBlock {
     wrinkle: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DyeSpec {
+    whole: Option<[u8; 3]>,
+    zones: Vec<(u8, [u8; 3])>,
+}
+
+impl DyeSpec {
+    fn is_empty(&self) -> bool {
+        self.whole.is_none() && self.zones.is_empty()
+    }
+
+    fn single(rgb: [u8; 3]) -> Self {
+        Self { whole: Some(rgb), zones: Vec::new() }
+    }
+
+    fn fallback_rgb(&self) -> Option<[u8; 3]> {
+        self.whole.or_else(|| self.zones.first().map(|&(_, c)| c))
+    }
+}
+
 #[derive(Default)]
 struct DyeState {
     loaded_book: bool,
@@ -141,14 +161,12 @@ struct DyeState {
     last_copy_ped: usize,
     last_refresh: Option<Instant>,
     last_world_sync: Option<Instant>,
-    /// Tracks `(actor, slot, item, offset)` already dyed on the live player so we don't spam `+0x4d36f0`.
-    world_applied: Vec<(usize, u32, u32, [u8; 3])>,
-    /// The player model `world_applied` was recorded for: another model (or a save load) can reuse the ped's address.
-    world_model: u64,
-    /// `(item, rgb)` saved dyes that took on the current menu copy; the rest are tried again on every scan (a piece
+    /// Tracks `(actor, model, item, spec)` already dyed on live world peds (player + partner) so we don't spam `+0x4d36f0`.
+    world_applied: Vec<(usize, u64, u32, DyeSpec)>,
+    /// `(item, spec)` saved dyes that took on the current menu copy; the rest are tried again on every scan (a piece
     /// seen before it is drawn, or before the copy's model is known, refused the first try: owner 12-17). No slot in
     /// the key: a piece's slot moves while it stays worn, and dyeing it again shifted its colour (owner 12-17).
-    copy_applied: Vec<(u32, [u8; 3])>,
+    copy_applied: Vec<(u32, DyeSpec)>,
     /// `coll_dress::COPY_DRESSED` when `copy_applied` was last cleared, and when to clear it once more: the pieces of
     /// a new whole look are drawn a moment after the dress, and a dye that landed before that is lost with them.
     copy_dressed: u64,
@@ -157,9 +175,13 @@ struct DyeState {
     copy_redye_items: Vec<u32>,
     /// Dyes tried on the copy and not saved yet (`DyeAction::Try`): saved by Wear, dropped otherwise.
     trials: Vec<SavedDye>,
+    /// Debounce timestamp for persisting `saved` to disk (flushed 400 ms after last drag change or immediately on menu close/Wear).
+    book_dirty_at: Option<Instant>,
     /// The preset copies handed to the dye request, per `(render, slot)`.
     presets: Vec<(usize, u32, Box<PresetCopy>)>,
 }
+
+const BOOK_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 static STATE: LazyLock<Mutex<DyeState>> = LazyLock::new(|| Mutex::new(DyeState::default()));
 
@@ -262,6 +284,16 @@ fn sample_bound(ped: usize) -> u32 {
     if count > 64 { 0 } else { count }
 }
 
+/// True when `item` (or its fur card / added-item parent) is owned by `cac_core::mat_override::SPECS`
+/// (`0xc698_79c5` Fox, `0xf253_ef95` Cat), so `garment_rgb` and `mat_override` never fight over `(handler, slot)`.
+fn is_mat_override_item(item: u32) -> bool {
+    let card = crate::add_items_logic::fur_card_of(item);
+    let parent = crate::add_items_logic::parent_of_added_child(item);
+    cac_core::mat_override::SPECS
+        .iter()
+        .any(|s| item == s.item || card == s.item || parent == Some(s.item))
+}
+
 fn sample_any(st: &DyeState, ped: usize, i: u32, routes: u32) -> Option<Snapshot> {
     let any_forced = (routes & 1) != 0;
     if !valid_ptr(ped) || i >= 64 {
@@ -290,7 +322,7 @@ fn sample_any(st: &DyeState, ped: usize, i: u32, routes: u32) -> Option<Snapshot
     let item = mem::u32(rec + 0x10)?;
     let place = mem::u32(rec + 0x1c)?;
     let offset = mem::u32(render + (i as usize) * 128 + 0x74)?;
-    if item == 0 || item == u32::MAX {
+    if item == 0 || item == u32::MAX || is_mat_override_item(item) {
         return None;
     }
     let gate = mem::u32(handler + 0x318 + (i as usize) * 4)?;
@@ -417,22 +449,23 @@ fn call_store_zero(base: usize, rva: usize, first: usize, slot: u32) -> bool {
     }
 }
 
-fn invoke_dye(base: usize, st: &mut DyeState, snap: &Snapshot, rgb: Option<[u8; 3]>) -> bool {
+fn invoke_dye(base: usize, st: &mut DyeState, snap: &Snapshot, spec: Option<&DyeSpec>) -> bool {
     if FAULT.load(Acquire) || !available() {
         return false;
     }
     let g = &snap.g;
-    match rgb {
-        Some(rgb) => {
+    match spec.filter(|s| !s.is_empty()) {
+        Some(spec) => {
             let mut copy = Box::new(PresetCopy::default());
-            let rgb24 = pure::rgb_to_u32(rgb);
+            let whole24 = spec.whole.map(pure::rgb_to_u32);
+            let zone24: Vec<(u8, u32)> = spec.zones.iter().map(|&(z, c)| (z, pure::rgb_to_u32(c))).collect();
             let ok = match snap.route {
                 Route::Layered | Route::Forced => {
                     let mut pbuf = [0u8; PRESET_SIZE];
                     let mut tbuf = [0u8; TABLE_SIZE];
                     mem::bytes(g.preset, &mut pbuf)
                         && mem::bytes(g.table, &mut tbuf)
-                        && copy.prepare_preset(
+                        && copy.prepare_preset_zones(
                             snap.route,
                             &pbuf,
                             &tbuf,
@@ -440,13 +473,16 @@ fn invoke_dye(base: usize, st: &mut DyeState, snap: &Snapshot, rgb: Option<[u8; 
                             g.colours as u64,
                             g.flags,
                             &snap.params,
-                            rgb24,
+                            whole24,
+                            &zone24,
                         )
                 }
                 Route::Bare => {
                     if !check_bare_abi(base) {
                         return false;
                     }
+                    let Some(rgb) = spec.fallback_rgb() else { return false };
+                    let rgb24 = pure::rgb_to_u32(rgb);
                     let donor_data = if snap.donor != 0 {
                         let mut dp = [0u8; PRESET_SIZE];
                         let mut dt = [0u8; TABLE_SIZE];
@@ -483,7 +519,7 @@ fn invoke_dye(base: usize, st: &mut DyeState, snap: &Snapshot, rgb: Option<[u8; 
             // slot is dyed again or the state is dropped; a Box's heap address does not move with the Box
             let preset = copy.preset_ptr();
             st.presets.retain(|(r, sl, _)| !(*r == g.render && *sl == g.slot));
-            if st.presets.len() >= 64 {
+            if st.presets.len() >= 128 {
                 st.presets.remove(0);
             }
             st.presets.push((g.render, g.slot, copy));
@@ -540,6 +576,7 @@ fn ensure_loaded(st: &mut DyeState) {
     if let Some(Ok(text)) = crate::read_beside(DYE_FILE, 1 << 20) {
         st.saved = pure::parse_saved(&text);
         if !st.saved.is_empty() {
+            pure::lock().saved_entries = st.saved.clone();
             crate::log(&format!("garment_rgb: loaded {} saved garment dyes", st.saved.len()));
         }
     }
@@ -548,6 +585,18 @@ fn ensure_loaded(st: &mut DyeState) {
 fn save_book(st: &DyeState) {
     let text = pure::format_saved(&st.saved);
     let _ = crate::write_beside_atomic(DYE_FILE, &text);
+}
+
+fn mark_book_dirty(st: &mut DyeState) {
+    st.book_dirty_at = Some(Instant::now());
+}
+
+fn flush_book(st: &mut DyeState, force: bool) {
+    let Some(at) = st.book_dirty_at else { return };
+    if force || at.elapsed() >= BOOK_SAVE_DEBOUNCE {
+        st.book_dirty_at = None;
+        save_book(st);
+    }
 }
 
 fn item_label(item: u32, slot: u32) -> String {
@@ -559,28 +608,106 @@ fn item_label(item: u32, slot: u32) -> String {
     format!("Piece #{slot} ({item:08x})")
 }
 
-fn saved_for(st: &DyeState, model: u64, snap: &Snapshot) -> Option<[u8; 3]> {
-    st.saved
-        .iter()
-        .find(|e| {
-            e.model == model
-                && e.item == snap.g.item
-                && e.place == snap.g.place
-                && e.flags == snap.g.flags
-                && e.route == snap.route
-        })
-        .map(|e| e.rgb)
+fn entry_matches_snap(e: &SavedDye, model: u64, snap: &Snapshot) -> bool {
+    e.model == model
+        && e.item == snap.g.item
+        && e.place == snap.g.place
+        && e.flags == snap.g.flags
+        && e.route == snap.route
+}
+
+fn saved_spec_for(st: &DyeState, model: u64, snap: &Snapshot, include_trials: bool) -> DyeSpec {
+    let mut spec = DyeSpec::default();
+    let mut matched_exact = false;
+    for e in &st.saved {
+        if entry_matches_snap(e, model, snap) {
+            matched_exact = true;
+            match e.zone {
+                None => spec.whole = Some(e.rgb),
+                Some(z) => {
+                    if let Some(slot) = spec.zones.iter_mut().find(|(zi, _)| *zi == z) {
+                        slot.1 = e.rgb;
+                    } else {
+                        spec.zones.push((z, e.rgb));
+                    }
+                }
+            }
+        }
+    }
+    // Look-restored entries saved before a piece was scanned carry place=0, flags=0, zone=None.
+    if !matched_exact {
+        if let Some(e) = st
+            .saved
+            .iter()
+            .rev()
+            .find(|e| e.model == model && e.item == snap.g.item && e.place == 0 && e.flags == 0 && e.zone.is_none())
+        {
+            spec.whole = Some(e.rgb);
+        }
+    }
+    if include_trials {
+        for t in &st.trials {
+            if t.model == model && t.item == snap.g.item {
+                match t.zone {
+                    None => {
+                        spec.whole = Some(t.rgb);
+                        spec.zones.clear();
+                    }
+                    Some(z) => {
+                        if let Some(slot) = spec.zones.iter_mut().find(|(zi, _)| *zi == z) {
+                            slot.1 = t.rgb;
+                        } else {
+                            spec.zones.push((z, t.rgb));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    spec.zones.sort_unstable_by_key(|&(z, _)| z);
+    spec
 }
 
 fn publish_ui(st: &DyeState, model: u64) {
     let mut ui = pure::lock();
     ui.enabled = available();
+    ui.model = model;
+    if ui.saved_entries != st.saved {
+        ui.saved_entries = st.saved.clone();
+    }
+    let mut new_zone_state: Vec<PieceZoneState> = Vec::with_capacity(st.worn_copy.len());
     let new_pieces: Vec<WornPieceInfo> = st
         .worn_copy
         .iter()
         .map(|s| {
-            let base_rgb = pure::u32_to_rgb(pure::base_colour(&s.params, s.route).unwrap_or(0x808080));
-            let dyed_rgb = saved_for(st, model, s);
+            let zones = pure::zone_count(&s.params);
+            let prev_sel = ui
+                .pieces
+                .iter()
+                .find(|p| p.item == s.g.item)
+                .and_then(|p| p.selected_zone)
+                .filter(|&z| zones > 1 && z < zones);
+            let spec = saved_spec_for(st, model, s, true);
+            let base_rgbs: Vec<[u8; 3]> = (0..zones)
+                .map(|z| pure::u32_to_rgb(pure::base_colour_for_zone(&s.params, s.route, Some(z)).unwrap_or(0x808080)))
+                .collect();
+            let zone_dyed: Vec<Option<[u8; 3]>> = (0..zones)
+                .map(|z| spec.zones.iter().find(|&&(zi, _)| zi == z).map(|&(_, c)| c))
+                .collect();
+            let base_rgb = match prev_sel {
+                Some(z) => base_rgbs.get(z as usize).copied().unwrap_or(base_rgbs[0]),
+                None => base_rgbs.first().copied().unwrap_or([0x80, 0x80, 0x80]),
+            };
+            let dyed_rgb = match prev_sel {
+                Some(z) => zone_dyed.get(z as usize).copied().flatten().or(spec.whole),
+                None => spec.whole.or_else(|| zone_dyed.iter().flatten().next().copied()),
+            };
+            new_zone_state.push(PieceZoneState {
+                item: s.g.item,
+                base_rgbs,
+                whole_dyed: spec.whole,
+                zone_dyed,
+            });
             WornPieceInfo {
                 slot: s.g.slot,
                 item: s.g.item,
@@ -589,15 +716,60 @@ fn publish_ui(st: &DyeState, model: u64) {
                 route: s.route,
                 base_rgb,
                 dyed_rgb,
+                zones,
+                selected_zone: prev_sel,
             }
         })
         .collect();
+    if ui.zone_state != new_zone_state {
+        ui.zone_state = new_zone_state;
+    }
     if ui.pieces != new_pieces {
         ui.pieces = new_pieces;
         if ui.selected >= ui.pieces.len() {
             ui.selected = 0;
         }
     }
+}
+
+fn ped_model_key(ped: usize) -> u64 {
+    if !valid_ptr(ped) {
+        return 0;
+    }
+    ptr_at(ped + 0x20).and_then(|a| mem::u64(a + 0x60)).unwrap_or(0)
+}
+
+/// Resolves the live partner ped pointer and model key (`preview_copy::partner_handle()` + ped pool fallback).
+fn resolve_partner_ped(base: usize, player_ped: usize, player_model: u64) -> Option<(usize, u64)> {
+    let other_lead = match player_model {
+        m if m == crate::target_logic::LUCIA_MODEL => Some(crate::target_logic::JASON_MODEL),
+        m if m == crate::target_logic::JASON_MODEL => Some(crate::target_logic::LUCIA_MODEL),
+        _ => None,
+    };
+    if let Some(h) = crate::preview_copy::partner_handle().filter(|&h| crate::preview_copy::exists(h)) {
+        let p = crate::preview_copy::ped_ptr(base, h, 0);
+        if valid_ptr(p) && p != player_ped {
+            let m = ped_model_key(p);
+            if m != 0 {
+                return Some((p, m));
+            }
+        }
+        if let Some(other) = other_lead {
+            let p = crate::preview_copy::ped_ptr(base, h, other);
+            if valid_ptr(p) && p != player_ped {
+                return Some((p, other));
+            }
+        }
+    }
+    if let Some(want_m) = other_lead {
+        if let Some((p, m)) = crate::preview_copy::live_peds_with_models(base)
+            .into_iter()
+            .find(|&(p, m)| valid_ptr(p) && p != player_ped && m == want_m)
+        {
+            return Some((p, m));
+        }
+    }
+    None
 }
 
 // ----------------------------------------------------------------------------------------------- tick / unload
@@ -612,6 +784,41 @@ pub fn tick() {
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_loaded(&mut st);
+
+    // Apply any queued Saved Looks garment dye snapshot (works both in menu and headless).
+    if let Some((look_model, look_dyes)) = pure::lock().pending_look_dyes.take() {
+        if look_model != 0 {
+            st.saved.retain(|e| e.model != look_model);
+            st.trials.retain(|t| t.model != look_model);
+            for (item, rgb24) in look_dyes {
+                if item == 0 || item == u32::MAX || rgb24 > 0x00ff_ffff {
+                    continue;
+                }
+                let rgb = pure::u32_to_rgb(rgb24);
+                let matched = st
+                    .worn_copy
+                    .iter()
+                    .find(|s| s.g.item == item)
+                    .map(|s| (s.g.place, s.g.flags, s.route));
+                let (place, flags, route) = matched.unwrap_or((0, 0, Route::Layered));
+                st.saved.push(SavedDye {
+                    model: look_model,
+                    item,
+                    place,
+                    flags,
+                    route,
+                    zone: None,
+                    rgb,
+                });
+            }
+            st.copy_applied.clear();
+            st.world_applied.retain(|a| a.1 != look_model);
+            st.last_refresh = None;
+            st.last_world_sync = None;
+            mark_book_dirty(&mut st);
+            flush_book(&mut st, true);
+        }
+    }
 
     let copy_ped = crate::preview_copy::COPY_PED.load(Acquire);
     let menu_open = crate::preview_copy::WANT.load(Relaxed);
@@ -656,18 +863,19 @@ pub fn tick() {
             }
             // Saved dyes go onto copy pieces once each: a shirt change rebuilds every piece's render state, and dyeing
             // the unchanged pants again recoloured them each time (owner 12-17)
-            let to_apply: Vec<(Snapshot, [u8; 3])> = st
+            let to_apply: Vec<(Snapshot, DyeSpec)> = st
                 .worn_copy
                 .iter()
                 .filter_map(|s| {
-                    let tried = st.trials.iter().find(|t| t.model == model && t.item == s.g.item).map(|t| t.rgb);
-                    tried.or_else(|| saved_for(&st, model, s)).map(|rgb| (s.clone(), rgb))
+                    let spec = saved_spec_for(&st, model, s, true);
+                    (!spec.is_empty()).then(|| (s.clone(), spec))
                 })
-                .filter(|(s, rgb)| !st.copy_applied.contains(&(s.g.item, *rgb)))
+                .filter(|(s, spec)| !st.copy_applied.contains(&(s.g.item, spec.clone())))
                 .collect();
-            for (snap, rgb) in to_apply {
-                if invoke_dye(base, &mut st, &snap, Some(rgb)) {
-                    st.copy_applied.push((snap.g.item, rgb));
+            for (snap, spec) in to_apply {
+                if invoke_dye(base, &mut st, &snap, Some(&spec)) {
+                    st.copy_applied.retain(|a| a.0 != snap.g.item);
+                    st.copy_applied.push((snap.g.item, spec));
                     crate::log(&format!("garment_rgb: saved dye on the menu copy slot={} item={:08x}", snap.g.slot, snap.g.item));
                 }
             }
@@ -682,19 +890,20 @@ pub fn tick() {
             for t in tried {
                 let Some(snap) = worn.iter().find(|s| s.g.item == t.item) else { continue };
                 if keep {
-                    st.saved.retain(|e| !(e.model == t.model && e.item == t.item && e.place == t.place && e.flags == t.flags && e.route == t.route));
+                    st.saved.retain(|e| !(entry_matches_snap(e, t.model, snap) && e.zone == t.zone));
                     st.saved.push(t);
                 } else {
-                    let back = saved_for(&st, model, snap);
-                    let _ = invoke_dye(base, &mut st, snap, back);
+                    let back = saved_spec_for(&st, model, snap, false);
+                    let _ = invoke_dye(base, &mut st, snap, (!back.is_empty()).then_some(&back));
                     st.copy_applied.retain(|a| a.0 != t.item);
-                    if let Some(rgb) = back {
-                        st.copy_applied.push((t.item, rgb));
+                    if !back.is_empty() {
+                        st.copy_applied.push((t.item, back));
                     }
                 }
             }
             if keep {
-                save_book(&st);
+                mark_book_dirty(&mut st);
+                flush_book(&mut st, true);
                 st.world_applied.clear();
             }
             publish_ui(&st, model);
@@ -706,114 +915,187 @@ pub fn tick() {
             match act {
                 DyeAction::Try { slot, item, rgb } => {
                     if let Some(snap) = st.worn_copy.iter().find(|s| s.g.slot == slot && s.g.item == item).cloned() {
-                        if invoke_dye(base, &mut st, &snap, Some(rgb)) && model != 0 {
+                        let spec = DyeSpec::single(rgb);
+                        if invoke_dye(base, &mut st, &snap, Some(&spec)) && model != 0 {
                             st.copy_applied.retain(|a| a.0 != snap.g.item);
-                            st.copy_applied.push((snap.g.item, rgb));
+                            st.copy_applied.push((snap.g.item, spec));
                             st.trials.retain(|t| t.item != snap.g.item);
-                            st.trials.push(SavedDye { model, item: snap.g.item, place: snap.g.place, flags: snap.g.flags, route: snap.route, rgb });
+                            st.trials.push(SavedDye {
+                                model,
+                                item: snap.g.item,
+                                place: snap.g.place,
+                                flags: snap.g.flags,
+                                route: snap.route,
+                                zone: None,
+                                rgb,
+                            });
                         }
                     }
                 }
-                DyeAction::Set { slot, item, rgb } => {
+                DyeAction::Set { slot, item, rgb, zone } => {
                     st.trials.retain(|t| t.item != item);
                     if let Some(snap) = st.worn_copy.iter().find(|s| s.g.slot == slot && s.g.item == item).cloned() {
-                        if invoke_dye(base, &mut st, &snap, Some(rgb)) && model != 0 {
-                            st.copy_applied.retain(|a| a.0 != snap.g.item);
-                            st.copy_applied.push((snap.g.item, rgb));
-                            st.saved.retain(|e| {
-                                !(e.model == model
-                                    && e.item == snap.g.item
-                                    && e.place == snap.g.place
-                                    && e.flags == snap.g.flags
-                                    && e.route == snap.route)
-                            });
+                        if model != 0 {
+                            if zone.is_none() {
+                                st.saved.retain(|e| {
+                                    !(entry_matches_snap(e, model, &snap)
+                                        || (e.model == model && e.item == snap.g.item && e.place == 0 && e.flags == 0 && e.zone.is_none()))
+                                });
+                            } else {
+                                st.saved.retain(|e| !(entry_matches_snap(e, model, &snap) && e.zone == zone));
+                            }
                             st.saved.push(SavedDye {
                                 model,
                                 item: snap.g.item,
                                 place: snap.g.place,
                                 flags: snap.g.flags,
                                 route: snap.route,
+                                zone,
                                 rgb,
                             });
-                            save_book(&st);
+                        }
+                        let spec = if model != 0 {
+                            saved_spec_for(&st, model, &snap, false)
+                        } else {
+                            match zone {
+                                None => DyeSpec::single(rgb),
+                                Some(z) => DyeSpec { whole: None, zones: vec![(z, rgb)] },
+                            }
+                        };
+                        if invoke_dye(base, &mut st, &snap, Some(&spec)) && model != 0 {
+                            st.copy_applied.retain(|a| a.0 != snap.g.item);
+                            st.copy_applied.push((snap.g.item, spec));
+                            mark_book_dirty(&mut st);
                             st.world_applied.clear();
                             crate::log(&format!(
-                                "garment_rgb: dyed slot={} item={:08x} route={:?} #{:02x}{:02x}{:02x}",
-                                slot, item, snap.route, rgb[0], rgb[1], rgb[2]
+                                "garment_rgb: dyed slot={} item={:08x} route={:?} zone={:?} #{:02x}{:02x}{:02x}",
+                                slot, item, snap.route, zone, rgb[0], rgb[1], rgb[2]
                             ));
                         }
                     }
                 }
-                DyeAction::Restore { slot, item } => {
+                DyeAction::Restore { slot, item, zone } => {
                     st.trials.retain(|t| t.item != item);
+                    st.copy_applied.retain(|a| a.0 != item);
                     if let Some(snap) = st.worn_copy.iter().find(|s| s.g.slot == slot && s.g.item == item).cloned() {
-                        let _ = invoke_dye(base, &mut st, &snap, None);
-                        st.saved.retain(|e| {
-                            !(e.model == model
-                                && e.item == snap.g.item
-                                && e.place == snap.g.place
-                                && e.flags == snap.g.flags
-                                && e.route == snap.route)
-                        });
-                        save_book(&st);
+                        match zone {
+                            None => {
+                                st.saved.retain(|e| {
+                                    !(entry_matches_snap(e, model, &snap)
+                                        || (e.model == model && e.item == snap.g.item && e.place == 0 && e.flags == 0 && e.zone.is_none()))
+                                });
+                            }
+                            Some(z) => {
+                                st.saved.retain(|e| !(entry_matches_snap(e, model, &snap) && e.zone == Some(z)));
+                            }
+                        }
+                        let remaining = saved_spec_for(&st, model, &snap, false);
+                        let _ = invoke_dye(base, &mut st, &snap, (!remaining.is_empty()).then_some(&remaining));
+                        if !remaining.is_empty() {
+                            st.copy_applied.push((snap.g.item, remaining));
+                        }
+                        mark_book_dirty(&mut st);
+                        flush_book(&mut st, true);
                         st.world_applied.clear();
                     }
                 }
                 DyeAction::RestoreAll => {
                     st.trials.clear();
+                    st.copy_applied.clear();
                     let all = st.worn_copy.clone();
                     for snap in &all {
                         let _ = invoke_dye(base, &mut st, snap, None);
                     }
                     st.saved.retain(|e| e.model != model);
-                    save_book(&st);
+                    mark_book_dirty(&mut st);
+                    flush_book(&mut st, true);
                     st.world_applied.clear();
                 }
             }
             publish_ui(&st, model);
         }
+        flush_book(&mut st, false);
         return;
     }
 
-    // Menu closed: sync saved dyes onto live player ped
+    // Menu closed: drain any pending Wear/discard trials decision BEFORE clearing st.trials, and flush debounced writes.
+    if let Some(keep) = pure::lock().trials.take() {
+        let tried = std::mem::take(&mut st.trials);
+        if keep && !tried.is_empty() {
+            for t in tried {
+                if st.worn_copy.is_empty() || st.worn_copy.iter().any(|s| s.g.item == t.item) {
+                    st.saved.retain(|e| {
+                        !(e.model == t.model
+                            && e.item == t.item
+                            && e.place == t.place
+                            && e.flags == t.flags
+                            && e.route == t.route
+                            && e.zone == t.zone)
+                    });
+                    st.saved.push(t);
+                }
+            }
+            mark_book_dirty(&mut st);
+            st.world_applied.clear();
+        }
+    }
+    flush_book(&mut st, true);
     if st.last_copy_ped != 0 {
         st.last_copy_ped = 0;
         st.worn_copy.clear();
         st.copy_applied.clear();
         st.trials.clear();
-        pure::lock().pieces.clear();
+        let mut ui = pure::lock();
+        ui.pieces.clear();
+        ui.zone_state.clear();
+        if ui.saved_entries != st.saved {
+            ui.saved_entries = st.saved.clone();
+        }
     }
     if st.saved.is_empty() || st.last_world_sync.is_some_and(|t| t.elapsed() < Duration::from_millis(750)) {
         return;
     }
     st.last_world_sync = Some(Instant::now());
     let player_ped = ptr_at(base + RVA_PLAYER_PED).unwrap_or(0);
-    let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
-    if player_ped == 0 || model == 0 {
+    let player_model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
+    if player_ped == 0 || player_model == 0 {
         return;
     }
-    if st.world_model != model {
-        st.world_model = model;
-        st.world_applied.clear();
+
+    let mut targets: Vec<(usize, u64)> = Vec::with_capacity(2);
+    targets.push((player_ped, player_model));
+    if let Some(partner) = resolve_partner_ped(base, player_ped, player_model) {
+        targets.push(partner);
     }
-    let snaps: Vec<Snapshot> = (0..sample_bound(player_ped))
-        .filter_map(|i| sample_any(&st, player_ped, i, ROUTES_ALL))
-        .collect();
-    // a piece taken off forgets its dye, so wearing it again dyes it again (matching copy_applied)
-    st.world_applied.retain(|a| a.0 == player_ped && snaps.iter().any(|s| s.g.item == a.2));
-    for snap in snaps {
-        let Some(rgb) = saved_for(&st, model, &snap) else { continue };
-        // no render offset and no slot in the key: both move whenever another piece changes while this one stays
-        // worn, and dyeing it again shifted its colour (owner 12-17: shorts recoloured in the world)
-        let key = (player_ped, 0, snap.g.item, rgb);
-        if st.world_applied.contains(&key) {
+    // Drop entries for peds/models that despawned, switched lead, or left.
+    st.world_applied.retain(|a| targets.iter().any(|&(p, m)| a.0 == p && a.1 == m));
+
+    for (ped, ped_model) in targets {
+        if !st.saved.iter().any(|e| e.model == ped_model) {
             continue;
         }
-        if invoke_dye(base, &mut st, &snap, Some(rgb)) {
-            if st.world_applied.len() >= 128 {
-                st.world_applied.remove(0);
+        let snaps: Vec<Snapshot> = (0..sample_bound(ped))
+            .filter_map(|i| sample_any(&st, ped, i, ROUTES_ALL))
+            .collect();
+        // a piece taken off forgets its dye, so wearing it again dyes it again (matching copy_applied)
+        st.world_applied.retain(|a| a.0 != ped || snaps.iter().any(|s| s.g.item == a.2));
+        for snap in snaps {
+            let spec = saved_spec_for(&st, ped_model, &snap, false);
+            if spec.is_empty() {
+                continue;
             }
-            st.world_applied.push(key);
+            // no render offset and no slot in the key: both move whenever another piece changes while this one stays
+            // worn, and dyeing it again shifted its colour (owner 12-17: shorts recoloured in the world)
+            if st.world_applied.iter().any(|a| a.0 == ped && a.1 == ped_model && a.2 == snap.g.item && a.3 == spec) {
+                continue;
+            }
+            if invoke_dye(base, &mut st, &snap, Some(&spec)) {
+                st.world_applied.retain(|a| !(a.0 == ped && a.2 == snap.g.item));
+                if st.world_applied.len() >= 256 {
+                    st.world_applied.remove(0);
+                }
+                st.world_applied.push((ped, ped_model, snap.g.item, spec));
+            }
         }
     }
 }
@@ -821,13 +1103,78 @@ pub fn tick() {
 /// A save load frees the peds: dyes already applied to their addresses say nothing about the next ones.
 pub fn on_save_load() {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    flush_book(&mut st, true);
     st.world_applied.clear();
     st.owned.clear();
     st.presets.clear();
     st.last_copy_ped = 0;
     st.worn_copy.clear();
+    st.copy_applied.clear();
+    st.trials.clear();
 }
 
 pub fn unload() {
+    if let Ok(mut st) = STATE.try_lock() {
+        flush_book(&mut st, true);
+    }
     FAULT.store(true, Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_mat_override_specs_and_keeps_donor_borrow_off() {
+        assert!(is_mat_override_item(0xc698_79c5), "Fox mask owned by mat_override");
+        assert!(is_mat_override_item(0xf253_ef95), "Cat mask owned by mat_override");
+        assert!(!is_mat_override_item(0x1234_5678), "normal garment not skipped");
+        assert_eq!(ROUTES_ALL, 1 | 4, "Forced + safe Bare only; donor-borrow bit 8 OFF");
+        assert_eq!(ROUTES_ALL & 8, 0);
+    }
+
+    #[test]
+    fn saved_spec_combines_whole_and_per_zone_and_look_wildcard() {
+        let mut st = DyeState::default();
+        let snap = Snapshot {
+            g: Garment { item: 0x1111, place: 0x22, flags: 0x33, ..Garment::default() },
+            route: Route::Layered,
+            ..Snapshot::default()
+        };
+        // Wildcard look-restored dye matches when no exact entry exists
+        st.saved.push(SavedDye {
+            model: 7,
+            item: 0x1111,
+            place: 0,
+            flags: 0,
+            route: Route::Layered,
+            zone: None,
+            rgb: [10, 20, 30],
+        });
+        assert_eq!(saved_spec_for(&st, 7, &snap, false), DyeSpec::single([10, 20, 30]));
+
+        // Exact whole + per-zone override takes precedence
+        st.saved.push(SavedDye {
+            model: 7,
+            item: 0x1111,
+            place: 0x22,
+            flags: 0x33,
+            route: Route::Layered,
+            zone: None,
+            rgb: [40, 50, 60],
+        });
+        st.saved.push(SavedDye {
+            model: 7,
+            item: 0x1111,
+            place: 0x22,
+            flags: 0x33,
+            route: Route::Layered,
+            zone: Some(2),
+            rgb: [200, 100, 50],
+        });
+        assert_eq!(
+            saved_spec_for(&st, 7, &snap, false),
+            DyeSpec { whole: Some([40, 50, 60]), zones: vec![(2, [200, 100, 50])] }
+        );
+    }
 }

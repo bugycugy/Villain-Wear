@@ -38,6 +38,41 @@ pub trait Backend {
     /// The look controls (mod on/off, look 0 to 14, wardrobe mode, saved outfit, hook state).
     fn controls(&self) -> Controls;
     fn controls_mut(&mut self) -> &mut dyn ControlsApi;
+
+    /// Catalog of swappable adult faces (`None` when unavailable).
+    fn face_catalog(&self) -> Option<Arc<cac_core::faces::FaceCatalog>> {
+        None
+    }
+    /// Current Face Swap state (active head, loading flag, auto-skin toggle, blocked reason).
+    fn face_swap_state(&self) -> FaceSwapState {
+        FaceSwapState { auto_skin_match: true, ..Default::default() }
+    }
+    /// Debounced hover preview for base-resident faces or click preview; `None` reverts to committed.
+    fn preview_face(&mut self, _head_hash: Option<u32>) {}
+    /// Explicit click/accept on a face card -> stages on preview copy and marks `unworn`.
+    fn select_face(&mut self, _head_hash: u32) {}
+    /// Restores the stock lead face.
+    fn restore_stock_face(&mut self) {}
+    /// Copies the nearest NPC's face onto the current target, returning a user-facing status or error.
+    fn copy_nearest_npc_face(&mut self) -> Result<String, String> {
+        Err("not available".into())
+    }
+    /// Enables or disables automatic body skin-tone matching for swapped faces.
+    fn set_face_auto_skin(&mut self, _on: bool) {}
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaceSwapState {
+    /// Active face head hash (preview or committed); `None` = stock lead face.
+    pub active_head: Option<u32>,
+    /// Display name of active face (`None` = "Stock Lucia" / "Stock Jason").
+    pub active_name: Option<String>,
+    /// True while streaming a pack-only donor face.
+    pub loading: bool,
+    /// Auto-match body skin color to swapped face (default true).
+    pub auto_skin_match: bool,
+    /// Non-empty when Face Swap is unavailable for current target (e.g. editing an NPC or full model swap active).
+    pub blocked_reason: Option<String>,
 }
 
 // ---- the player's look controls (the Vicky mod's settings, now part of the studio)

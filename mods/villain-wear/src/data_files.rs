@@ -123,6 +123,7 @@ mod swap_tests {
             "catalog-owner-names.tsv",
             "catalog-people.tsv",
             "catalog-people-models.tsv",
+            "catalog-faces.tsv",
             "villain-wear-story-cast.tsv",
             "villain-wear-furry.tsv",
             "villain-wear-fur-palette.tsv",
@@ -138,6 +139,77 @@ mod swap_tests {
             assert_eq!(embedded, disk, "builtin-tsv.zlib out of sync with data/{name}");
         }
         assert!(super::builtin_data("villain-wear-bare.tsv").is_some());
+    }
+
+    #[test]
+    fn face_catalog_loads_hundreds_per_gender_with_no_child_or_stock_heads() {
+        use cac_core::faces::{
+            FaceResidency, FaceSource, JASON_FACE, JASON_HEAD, JASON_TEETH, LUCIA_FACE, LUCIA_HEAD, LUCIA_TEETH,
+            is_safe_face_pieces,
+        };
+        use cac_core::minor_facts::{CHILD_ITEMS, CHILD_MODELS};
+        use cac_core::Gender;
+
+        let cat = super::load_face_catalog();
+        let female = cat.for_gender(Gender::Female);
+        let male = cat.for_gender(Gender::Male);
+        assert!(female.len() >= 500, "expected >= 500 female faces, got {}", female.len());
+        assert!(male.len() >= 800, "expected >= 800 male faces, got {}", male.len());
+        assert_eq!(female.len() + male.len(), cat.len());
+
+        for (gender, list) in [(Gender::Female, &female), (Gender::Male, &male)] {
+            let story_n = list.iter().filter(|e| e.source == FaceSource::Story).count();
+            let amb_base_n = list
+                .iter()
+                .filter(|e| e.source == FaceSource::Ambient && e.residency == FaceResidency::Base)
+                .count();
+            let amb_pack_n = list
+                .iter()
+                .filter(|e| e.source == FaceSource::Ambient && e.residency == FaceResidency::Pack)
+                .count();
+            assert!(story_n >= 50, "expected >= 50 story faces for {gender:?}, got {story_n}");
+            assert!(amb_base_n >= 200, "expected >= 200 base ambient faces for {gender:?}, got {amb_base_n}");
+            assert!(amb_pack_n >= 50, "expected >= 50 pack ambient faces for {gender:?}, got {amb_pack_n}");
+
+            // Curated ordering: Story first, then Ambient Base, then Ambient Pack.
+            let mut max_tier = 0u8;
+            for e in list {
+                let tier = match (e.source, e.residency) {
+                    (FaceSource::Story, _) => 0,
+                    (FaceSource::Ambient, FaceResidency::Base) => 1,
+                    (FaceSource::Ambient, FaceResidency::Pack) => 2,
+                };
+                assert!(tier >= max_tier, "ordering regressed at {} ({:08x})", e.name, e.head_hash);
+                max_tier = tier;
+            }
+        }
+
+        for e in cat.entries() {
+            assert!(
+                is_safe_face_pieces(e.owner_model_key, e.head_hash, e.face_part.map(|p| p.0), e.teeth.map(|p| p.0)),
+                "unsafe face entry {:08x} ({})",
+                e.head_hash,
+                e.name
+            );
+            assert_ne!(e.head_hash, LUCIA_HEAD);
+            assert_ne!(e.head_hash, JASON_HEAD);
+            assert!(CHILD_ITEMS.binary_search(&e.head_hash).is_err(), "child head {:08x}", e.head_hash);
+            if e.owner_model_key != 0 {
+                assert!(
+                    CHILD_MODELS.binary_search(&e.owner_model_key).is_err(),
+                    "child owner {:016x}",
+                    e.owner_model_key
+                );
+            }
+            assert!(e.rgb.is_some(), "missing rgb swatch on {:08x}", e.head_hash);
+            if e.gender == Gender::Female {
+                assert_ne!(e.face_part.map(|p| p.0), Some(JASON_FACE));
+                assert_ne!(e.teeth.map(|p| p.0), Some(JASON_TEETH));
+            } else {
+                assert_ne!(e.face_part.map(|p| p.0), Some(LUCIA_FACE));
+                assert_ne!(e.teeth.map(|p| p.0), Some(LUCIA_TEETH));
+            }
+        }
     }
 
     #[test]
@@ -205,7 +277,13 @@ pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String
         _ => return Err("the played lead is not known yet".into()),
     };
     let index = usize::from(lead == "jason");
+    crate::dress_gate::clear_lead(index);
+    crate::pswap::wears::invalidate_face_caches();
+    crate::preview_copy::invalidate_parked();
     crate::pswap::settings::set_by_id(index, id.unwrap_or(lead))?;
+    if id.is_some() {
+        crate::pswap::wears::redress(index);
+    }
     crate::player_wear::forget_swapped_hair(index);
     Ok(lead)
 }
@@ -218,7 +296,7 @@ fn builtin_tsvs() -> &'static [(String, String)] {
         let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate_up_to(PACK, RAW_MAX) else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(16);
+        let mut out = Vec::with_capacity(17);
         let mut pos = 0usize;
         while pos + 2 <= raw.len() {
             let nlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
@@ -565,6 +643,14 @@ pub(crate) fn load_catalog() -> Catalog {
     }
     log(&format!("catalog: {} items in {} categories", all.len(), all.categories().len()));
     all
+}
+
+/// Loads the swappable adult Face-Swap catalog (`catalog-faces.tsv`) from disk beside the mod,
+/// falling back to the embedded copy in `data/builtin-tsv.zlib`.
+pub fn load_face_catalog() -> cac_core::faces::FaceCatalog {
+    read_data_or_builtin(cac_core::faces::FILE, MAX_CATALOG_BYTES)
+        .map(|text| cac_core::faces::FaceCatalog::parse(&text))
+        .unwrap_or_else(cac_core::faces::FaceCatalog::empty)
 }
 
 #[cfg(test)]

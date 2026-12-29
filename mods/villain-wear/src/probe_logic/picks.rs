@@ -94,7 +94,9 @@ pub(super) static CROSSFIT_ITEMS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex:
 
 /// A fur item or one a crossfit apply put on: marked when not shown, never auto-dropped.
 pub(super) fn is_fur_or_crossfit(item: u32) -> bool {
-    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok()) || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
+    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok())
+        || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
+        || edited_body().is_some_and(|g| crate::add_items::has_crossfit_for(item, g == cac_core::Gender::Female))
 }
 
 pub(super) fn note_crossfit(item: u32) {
@@ -176,6 +178,23 @@ pub(super) fn fur_misfit(item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> F
             note_crossfit(item);
             Some(item)
         }
+    }
+}
+
+/// Rescues an opposite-rig catalog pick rejected by `fit(mtype, item)` when a bidirectional crossfit remesh covers it
+/// for the edited body (`add_items::has_crossfit_for`). Same pattern as `fur_misfit`.
+pub(super) fn crossfit_misfit(item: u32, mtype: u8, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<u32> {
+    let female = match edited_body() {
+        Some(cac_core::Gender::Female) => true,
+        Some(cac_core::Gender::Male) => false,
+        _ => body_of_mtype(mtype) == 2,
+    };
+    if crate::add_items::has_crossfit_for(item, female) {
+        log("takeover_crossfit_rescue", &[("item", format!("{item:08x}")), ("body", if female { "female" } else { "male" }.into())]);
+        note_crossfit(item);
+        Some(item)
+    } else {
+        None
     }
 }
 
@@ -355,6 +374,15 @@ pub fn clear_takeover_pick() {
     TAKEOVER_PICK.store(cleared_pick(TAKEOVER_PICK.load(Relaxed)), SeqCst);
 }
 
+/// Clears the pick and drops any queued Keep / Combine commands so a click right before a character switch or restore
+/// cannot apply to the next character.
+pub fn cancel_takeover_keeps() {
+    clear_takeover_pick();
+    if let Ok(mut q) = TAKEOVER_CMDS.lock() {
+        q.retain(|c| !matches!(c, TakeoverCmd::Keep(_) | TakeoverCmd::Combine(_)));
+    }
+}
+
 /// Re-triggers the current preview or base look (e.g. after a colourway book change or `add_items` colourway creation).
 pub fn bump_takeover_pick() {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
@@ -385,8 +413,9 @@ pub const RESTORE_PER_TICK: usize = 16;
 /// A new copy is dressed as the player before the first preview, for at most this many ticks (owner 12-10 r17p:
 /// "default jason gets loaded still": the base went on 6 a tick and only between previews, so it never caught up).
 pub const DRESS_TICKS: u16 = 24;
-/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway.
-pub const REBASE_TIMEOUT_MS: u64 = 1500;
+/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway
+/// (matches `pswap::wears::DRESS_RETRY_TICKS = 300` at 60 fps so preview never snapshots pre-swap World Jason).
+pub const REBASE_TIMEOUT_MS: u64 = 5000;
 /// Refusals of one base piece before it is given up (about 15 s at the takeover's 500 ms tick).
 pub const RESTORE_REFUSALS: u8 = 30;
 /// Ticks a base piece may take to load before it is given up (about 15 s at the takeover's 500 ms tick).

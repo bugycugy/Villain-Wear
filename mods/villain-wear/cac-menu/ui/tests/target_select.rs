@@ -252,7 +252,7 @@ fn the_status_line_says_what_happens_to_the_target() {
         let s = ts::status_line(&v(c), "Beach Guy");
         assert!(!s.contains('\u{2014}') && !s.contains('\u{2013}'), "no dashes: {s}");
     }
-    for c in [Confirm::Create { key: 1, name: "A".into() }, Confirm::PlayAs { name: "A".into() }] {
+    for c in [Confirm::Create { key: 1, name: "A".into() }, Confirm::PlayAs { name: "A".into() }, Confirm::FullReset] {
         assert!(!c.body().contains('\u{2014}') && !c.title().contains('\u{2014}'));
     }
 }
@@ -300,19 +300,60 @@ fn take_off_everything_and_stay_undressed_are_the_played_leads() {
 }
 
 #[test]
-fn fix_illegal_combination_and_remove_kit_are_the_played_leads() {
+fn fix_illegal_combination_and_remove_kit_are_hidden_and_full_reset_is_shown() {
     let mut r = rig();
     r.goto(Tab::Character);
-    assert!(r.app.ctl_pos(Ctl::TargetAction(Action::FixCombination)).is_none(), "the host offers nothing: no buttons");
     let v = TargetView { undress: Some(false), ..lead_view(false, false) };
-    assert_eq!(ts::action_text(Action::FixCombination, false, &v), "Fix Illegal Combination");
-    assert_eq!(ts::action_text(Action::RemoveKit, false, &v), "Remove Kit");
-    r.app.set_target_view(v);
-    r.idle(2);
-    r.click_ctl(Ctl::TargetAction(Action::FixCombination));
-    assert_eq!(r.app.take_target_asks(), vec![TargetAsk::FixCombination]);
-    r.click_ctl(Ctl::TargetAction(Action::RemoveKit));
-    assert_eq!(r.app.take_target_asks(), vec![TargetAsk::RemoveKit]);
+    assert!(!ts::actions(Choice::Me, &v).iter().flatten().any(|a| matches!(a, Action::FixCombination | Action::RemoveKit)));
+    assert!(ts::actions(Choice::Me, &v).iter().flatten().any(|a| matches!(a, Action::FullReset)));
+    let partner = lead_view(true, true);
+    assert!(!ts::actions(Choice::Me, &partner).iter().flatten().any(|a| matches!(a, Action::FixCombination | Action::RemoveKit)));
+    assert!(ts::actions(Choice::Me, &partner).iter().flatten().any(|a| matches!(a, Action::FullReset)));
+    let swapped = TargetView { look: Some((true, "Vicki".into())), ..lead_view(false, false) };
+    assert!(ts::actions(Choice::Me, &swapped).iter().flatten().any(|a| matches!(a, Action::RestoreLook)));
+    assert!(ts::actions(Choice::Me, &swapped).iter().flatten().any(|a| matches!(a, Action::FullReset)));
     let npc = TargetView { current: Some(Current::Nearest), undress: Some(false), ..lead_view(false, false) };
-    assert!(!ts::actions(Choice::Nearest, &npc).iter().flatten().any(|a| matches!(a, Action::FixCombination | Action::RemoveKit)));
+    assert!(!ts::actions(Choice::Nearest, &npc).iter().flatten().any(|a| matches!(a, Action::FixCombination | Action::RemoveKit | Action::FullReset)));
+}
+
+#[test]
+fn full_reset_opens_confirm_on_character_and_looks_tabs_without_save_look() {
+    let mut r = rig();
+    r.goto(Tab::Character);
+    // No save_look set: Action::FullReset still opens Confirm::FullReset with Cancel (Keep) focused.
+    r.click_ctl(Ctl::TargetAction(Action::FullReset));
+    let c = r.app.target_confirm_open().cloned().expect("FullReset confirm shown on Character tab");
+    assert_eq!(c, Confirm::FullReset);
+    assert_eq!(c.title(), "Full Reset?");
+    assert_eq!(c.yes(), "Full Reset");
+    assert_eq!(c.ask(), TargetAsk::FullReset);
+    assert!(c.body().contains("Your state files are backed up first."));
+    assert_eq!(r.app.target_confirm_focus(), Some(ConfirmButton::Keep));
+
+    // A on Cancel dismisses without queueing anything.
+    r.key(Key::Accept);
+    assert!(r.app.target_confirm_open().is_none());
+    assert!(r.app.take_target_asks().is_empty());
+
+    // Open again, confirm via keyboard -> queues TargetAsk::FullReset immediately.
+    r.click_ctl(Ctl::TargetAction(Action::FullReset));
+    r.key(Key::Right);
+    assert_eq!(r.app.target_confirm_focus(), Some(ConfirmButton::Apply));
+    r.key(Key::Accept);
+    assert!(r.app.target_confirm_open().is_none());
+    assert_eq!(r.app.take_target_asks(), vec![TargetAsk::FullReset]);
+    assert_eq!(r.app.note_text(), Some("Full reset requested: restoring character to stock..."));
+
+    // Looks tab (empty saved list, still no save_look): LookAct::FullReset opens Confirm::FullReset and renders/handles input there too.
+    r.goto(Tab::Looks);
+    let pos = r.app.look_btn_pos(cac_ui::app::LookAct::FullReset).expect("FullReset button laid out on Looks tab");
+    r.click_at(pos);
+    assert_eq!(r.app.target_confirm_open(), Some(&Confirm::FullReset));
+    assert_eq!(r.app.target_confirm_focus(), Some(ConfirmButton::Keep));
+
+    // Confirm click on Looks tab queues TargetAsk::FullReset directly without needing Wear.
+    let yes = r.app.target_confirm_pos(ConfirmButton::Apply).expect("confirm button laid out on Looks tab");
+    r.click_at(yes);
+    assert!(r.app.target_confirm_open().is_none());
+    assert_eq!(r.app.take_target_asks(), vec![TargetAsk::FullReset]);
 }

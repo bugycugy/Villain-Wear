@@ -25,13 +25,20 @@ fn wardrobe_of(m: WardrobeMode) -> PsWardrobe {
 }
 
 fn active_lead() -> usize {
+    if let Some(g) = crate::overlay::edited_lead() {
+        return usize::from(g == cac_core::Gender::Male);
+    }
     if let Some(s) = crate::outfits_logic::swap() {
         return s.lead;
     }
-    if crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed) == crate::probe_logic::JASON_KEY {
-        1
-    } else {
-        0
+    usize::from(crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed) == crate::probe_logic::JASON_KEY)
+}
+
+fn lead_model_key(lead: cac_core::Gender) -> u64 {
+    match lead {
+        cac_core::Gender::Male => crate::probe_logic::JASON_KEY,
+        cac_core::Gender::Female => crate::probe_logic::LUCIA_KEY,
+        cac_core::Gender::Any => crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -89,10 +96,13 @@ impl ControlsApi for DllControls {
                 return false;
             }
             let same = crate::pswap::settings::look(s.lead) == idx;
+            crate::pswap::wears::invalidate_face_caches();
+            crate::preview_copy::invalidate_parked();
             crate::pswap::settings::set_look(s.lead, idx);
             if same {
                 crate::pswap::wears::redress(s.lead);
             }
+            crate::coll_dress::mark_player_pairs_stale();
             crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
             return false;
         }
@@ -111,9 +121,16 @@ impl ControlsApi for DllControls {
     }
 
     fn save_outfit(&mut self) -> Result<usize, String> {
-        let Some(pieces) = crate::player_wear::published_pairs().filter(|p| !p.is_empty()) else {
+        let Some(raw_pieces) = crate::player_wear::published_pairs().filter(|p| !p.is_empty()) else {
             return Err("character look is not ready yet".into());
         };
+        let mut pieces = Vec::with_capacity(raw_pieces.len());
+        for p in raw_pieces {
+            let Some(item) = crate::saved_looks::normalize_saved_id(p.item) else { continue };
+            if !pieces.iter().any(|e: &cac_core::Piece| e.item == item) {
+                pieces.push(cac_core::Piece { item, pack: p.pack });
+            }
+        }
         let lead = active_lead_gender();
         let cw = crate::saved_looks::current_colourways();
         let mat = crate::saved_looks::current_mat_overrides();
@@ -130,7 +147,7 @@ impl ControlsApi for DllControls {
         let Some(look) = crate::saved_looks::load_quick_outfit(lead) else {
             return Err("no outfit is saved yet".into());
         };
-        let own = crate::saved_looks::own_for(crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed), &look);
+        let own = crate::saved_looks::own_for(lead_model_key(lead), &look);
         let (items, vars) = crate::saved_looks::split_look_pieces(&look, &own);
         if items.is_empty() {
             return Err("saved outfit has no pieces".into());

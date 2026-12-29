@@ -2,6 +2,7 @@
 //! The prototype draws a stand-in mannequin that wears whatever the backend's `actual` list says, so the
 //! try-on (a piece appearing, the old one staying until the new one is ready) is visible without a game.
 
+use cac_core::camera::{FramingPreset, StudioLighting};
 use cac_core::{Piece, TryOnStatus};
 
 use crate::app::App;
@@ -12,6 +13,213 @@ use crate::icons::{category_icon, Icon};
 use crate::models::colour_of;
 use crate::text::Weight;
 use crate::theme::*;
+
+/// Height of the compact 1-row floating Studio Bar (design units; 38 px at 1440p).
+pub const STUDIO_BAR_H: f32 = 38.0;
+/// Minimum stage width (`geo.centre.w`) required to show the Studio Bar without clipping.
+pub const STUDIO_BAR_MIN_W: f32 = 480.0;
+/// Minimum stage height (`geo.centre.h`) required to keep the Studio Bar clear of the top name pill.
+pub const STUDIO_BAR_MIN_H: f32 = 180.0;
+
+const STUDIO_BAR_MARGIN_BOTTOM: f32 = 12.0;
+const STUDIO_BAR_PAD_X: f32 = 6.0;
+const STUDIO_BAR_PAD_Y: f32 = 4.0;
+const STUDIO_BAR_PILL_GAP: f32 = 4.0;
+const STUDIO_BAR_DIVIDER_W: f32 = 13.0;
+const STUDIO_BAR_STEPPER_W: f32 = 24.0;
+const STUDIO_BAR_LIGHT_LABEL_W: f32 = 178.0;
+const STUDIO_BAR_FONT: f32 = 14.5;
+
+const STUDIO_BAR_CAMERAS: [(StudioBarAction, &'static str, f32); 4] = [
+    (StudioBarAction::Camera(FramingPreset::FullBody, false), "Full", 46.0),
+    (StudioBarAction::Camera(FramingPreset::Face, false), "Face", 50.0),
+    (StudioBarAction::Camera(FramingPreset::FullBody, true), "Back", 50.0),
+    (StudioBarAction::Camera(FramingPreset::Lower, false), "Lower", 58.0),
+];
+
+/// Action returned by the compact floating Studio Bar at the bottom-center of `geo.centre`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StudioBarAction {
+    /// Camera preset pill (`Full`, `Face`, `Back` with `back = true`, `Lower`).
+    Camera(FramingPreset, bool /* back */),
+    /// Cycle to the next [`StudioLighting`] preset (`>` or label click).
+    LightingNext,
+    /// Cycle to the previous [`StudioLighting`] preset (`<`).
+    LightingPrev,
+}
+
+/// Active camera & lighting state rendered by the Studio Bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StudioBarState {
+    pub framing: FramingPreset,
+    pub back: bool,
+    pub lighting: StudioLighting,
+}
+
+impl Default for StudioBarState {
+    fn default() -> Self {
+        StudioBarState { framing: FramingPreset::FullBody, back: false, lighting: StudioLighting::default() }
+    }
+}
+
+/// Computed design-unit geometry of the 1-row floating Studio Bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudioBarLayout {
+    pub bar: Rect,
+    pub camera_pills: [(StudioBarAction, &'static str, Rect); 4],
+    pub divider_x: f32,
+    pub light_pill: Rect,
+    pub light_prev: Rect,
+    pub light_label: Rect,
+    pub light_next: Rect,
+}
+
+impl StudioBarLayout {
+    /// Hit-tests a design-unit point against the Studio Bar pills and lighting steppers.
+    pub fn hit(&self, x: f32, y: f32) -> Option<StudioBarAction> {
+        if !self.bar.contains(x, y) {
+            return None;
+        }
+        for (action, _, rect) in &self.camera_pills {
+            if rect.contains(x, y) {
+                return Some(*action);
+            }
+        }
+        if self.light_prev.contains(x, y) {
+            return Some(StudioBarAction::LightingPrev);
+        }
+        if self.light_next.contains(x, y) || self.light_label.contains(x, y) {
+            return Some(StudioBarAction::LightingNext);
+        }
+        None
+    }
+}
+
+/// Computes the bottom-center floating Studio Bar layout inside `centre`.
+/// Returns `None` (auto-hidden) when `dock_open` is true or `centre` is too narrow/short to fit cleanly.
+pub fn studio_bar_layout(centre: Rect, dock_open: bool) -> Option<StudioBarLayout> {
+    if dock_open
+        || !centre.x.is_finite()
+        || !centre.y.is_finite()
+        || !centre.w.is_finite()
+        || !centre.h.is_finite()
+        || centre.w < STUDIO_BAR_MIN_W
+        || centre.h < STUDIO_BAR_MIN_H
+    {
+        return None;
+    }
+    let cam_w: f32 = STUDIO_BAR_CAMERAS.iter().map(|(_, _, w)| *w).sum::<f32>()
+        + STUDIO_BAR_PILL_GAP * (STUDIO_BAR_CAMERAS.len() as f32 - 1.0);
+    let light_w = STUDIO_BAR_STEPPER_W + STUDIO_BAR_LIGHT_LABEL_W + STUDIO_BAR_STEPPER_W;
+    let bar_w = STUDIO_BAR_PAD_X * 2.0 + cam_w + STUDIO_BAR_DIVIDER_W + light_w;
+    if bar_w > centre.w {
+        return None;
+    }
+    let bar_x = centre.x + (centre.w - bar_w) * 0.5;
+    let bar_y = (centre.bottom() - STUDIO_BAR_H - STUDIO_BAR_MARGIN_BOTTOM).max(centre.y);
+    let bar = Rect::new(bar_x, bar_y, bar_w, STUDIO_BAR_H);
+
+    let pill_y = bar.y + STUDIO_BAR_PAD_Y;
+    let pill_h = STUDIO_BAR_H - STUDIO_BAR_PAD_Y * 2.0;
+    let mut x = bar.x + STUDIO_BAR_PAD_X;
+    let mut pills = [
+        (StudioBarAction::Camera(FramingPreset::FullBody, false), "", Rect::default()),
+        (StudioBarAction::Camera(FramingPreset::Face, false), "", Rect::default()),
+        (StudioBarAction::Camera(FramingPreset::FullBody, true), "", Rect::default()),
+        (StudioBarAction::Camera(FramingPreset::Lower, false), "", Rect::default()),
+    ];
+    for (i, (action, label, w)) in STUDIO_BAR_CAMERAS.iter().enumerate() {
+        pills[i] = (*action, *label, Rect::new(x, pill_y, *w, pill_h));
+        x += *w;
+        if i + 1 < STUDIO_BAR_CAMERAS.len() {
+            x += STUDIO_BAR_PILL_GAP;
+        }
+    }
+    let divider_x = x + STUDIO_BAR_DIVIDER_W * 0.5;
+    x += STUDIO_BAR_DIVIDER_W;
+
+    let light_pill = Rect::new(x, pill_y, light_w, pill_h);
+    let light_prev = Rect::new(x, pill_y, STUDIO_BAR_STEPPER_W, pill_h);
+    let light_label = Rect::new(light_prev.right(), pill_y, STUDIO_BAR_LIGHT_LABEL_W, pill_h);
+    let light_next = Rect::new(light_label.right(), pill_y, STUDIO_BAR_STEPPER_W, pill_h);
+
+    Some(StudioBarLayout { bar, camera_pills: pills, divider_x, light_pill, light_prev, light_label, light_next })
+}
+
+/// Convenience one-shot hit test for the Studio Bar in design units.
+pub fn studio_bar_hit(centre: Rect, dock_open: bool, x: f32, y: f32) -> Option<StudioBarAction> {
+    studio_bar_layout(centre, dock_open)?.hit(x, y)
+}
+
+/// Renders the compact 1-row `38 px` floating Studio Bar (`SLATE.with_alpha(205)`).
+pub fn draw_studio_bar(g: &mut Gfx, layout: &StudioBarLayout, state: StudioBarState, hover: Option<StudioBarAction>) {
+    let outer_rad = layout.bar.h * 0.5;
+    let pill_rad = layout.light_pill.h * 0.5;
+    g.rrect(layout.bar, outer_rad, SLATE.with_alpha(205));
+    g.stroke(layout.bar, outer_rad, 1.0, STEEL_HI.with_alpha(150));
+
+    let active_cam = StudioBarAction::Camera(state.framing, state.back);
+    for (action, label, rect) in &layout.camera_pills {
+        let active = *action == active_cam;
+        let hov = hover == Some(*action);
+        let (fill, fg) = if active {
+            (Some(CHAMPAGNE.faded(0.24)), CHAMPAGNE_HI)
+        } else if hov {
+            (Some(STEEL_HI.with_alpha(220)), IVORY)
+        } else {
+            (None, MIST)
+        };
+        if let Some(bg) = fill {
+            g.rrect(*rect, pill_rad, bg);
+        }
+        if active {
+            g.stroke(*rect, pill_rad, 1.2, CHAMPAGNE);
+        } else if hov {
+            g.stroke(*rect, pill_rad, 1.0, CHAMPAGNE.faded(0.45));
+        }
+        g.text_in(label, *rect, STUDIO_BAR_FONT, Weight::Semibold, fg, Align::Center);
+    }
+
+    g.line(layout.divider_x, layout.bar.y + 8.0, layout.divider_x, layout.bar.bottom() - 8.0, 1.2, STEEL_HI.with_alpha(165));
+
+    let light_hov = matches!(hover, Some(StudioBarAction::LightingPrev | StudioBarAction::LightingNext));
+    g.rrect(layout.light_pill, pill_rad, GRAPHITE.with_alpha(135));
+    g.stroke(
+        layout.light_pill,
+        pill_rad,
+        1.0,
+        if light_hov { CHAMPAGNE.faded(0.55) } else { STEEL.with_alpha(190) },
+    );
+
+    let prev_hov = hover == Some(StudioBarAction::LightingPrev);
+    if prev_hov {
+        g.rrect(layout.light_prev, pill_rad, STEEL_HI.with_alpha(210));
+    }
+    g.text_in("<", layout.light_prev, STUDIO_BAR_FONT, Weight::Semibold, if prev_hov { CHAMPAGNE_HI } else { MIST }, Align::Center);
+
+    let light_text = format!("Light: {}", state.lighting.label());
+    let label_fg = if state.lighting == StudioLighting::World { MIST } else { IVORY };
+    g.text_in(&light_text, layout.light_label, STUDIO_BAR_FONT, Weight::Semibold, label_fg, Align::Center);
+
+    let next_hov = hover == Some(StudioBarAction::LightingNext);
+    if next_hov {
+        g.rrect(layout.light_next, pill_rad, STEEL_HI.with_alpha(210));
+    }
+    g.text_in(">", layout.light_next, STUDIO_BAR_FONT, Weight::Semibold, if next_hov { CHAMPAGNE_HI } else { MIST }, Align::Center);
+}
+
+/// Computes and draws the Studio Bar in one step if visible for `(centre, dock_open)`.
+pub fn draw_studio_bar_in(
+    g: &mut Gfx,
+    centre: Rect,
+    dock_open: bool,
+    state: StudioBarState,
+    hover: Option<StudioBarAction>,
+) -> Option<StudioBarLayout> {
+    let layout = studio_bar_layout(centre, dock_open)?;
+    draw_studio_bar(g, &layout, state, hover);
+    Some(layout)
+}
 
 /// A shape of the mannequin, in units of its height; x is measured from the centre line.
 #[derive(Clone, Copy)]
@@ -134,11 +342,107 @@ impl App {
         (v, hair_tint)
     }
 
+    /// Layout of the compact 1-row floating Studio Bar at the bottom-center of `geo.centre`,
+    /// auto-hidden when the stage is narrow, the studio panel dock is open, or the legacy camera widget is active.
+    pub fn studio_bar_layout(&self) -> Option<StudioBarLayout> {
+        if self.camera_widget_shown {
+            return None;
+        }
+        studio_bar_layout(self.geo.centre, self.dock_open())
+    }
+
     pub(crate) fn draw_viewport(&self, g: &mut Gfx) {
         if !self.overlay {
             self.draw_stage(g);
         }
+        self.draw_face_sculpt_dots(g);
         self.draw_stage_labels(g);
+    }
+
+    /// Projected Sims 4 direct-sculpt reticle/badge (Zones mode) or vertex handle dots (Freeform mode) over the 3D face.
+    fn draw_face_sculpt_dots(&self, g: &mut Gfx) {
+        if self.face_sculpt_rect_px().is_none() {
+            return;
+        }
+        let (guide, dots) = {
+            let s = cac_body_pure::face::lock();
+            if !s.sculpt_on {
+                return;
+            }
+            (s.sculpt_guide, s.sculpt_dots.clone())
+        };
+        let inv_s = 1.0 / g.s.max(0.01);
+        let (w, h) = (g.cv.w as f32 * inv_s, g.cv.h as f32 * inv_s);
+
+        if let Some(guide) = guide {
+            let (x, y) = (guide.sx * w, guide.sy * h);
+            let ring_col = if guide.dragging { CHAMPAGNE_HI } else { IVORY.faded(0.92) };
+            let r = if guide.dragging { 12.0 } else { 10.0 };
+            if guide.dragging {
+                g.circle(x, y, r, CHAMPAGNE.faded(0.32));
+            } else {
+                g.circle(x, y, r, Color::rgba(0x000000, 60));
+            }
+            g.ring(x, y, r, 2.2, ring_col);
+            // Directional Sims 4 drag arrows around the reticle.
+            let arm = r + 5.0;
+            let tip = arm + 8.0;
+            let head = 4.0;
+            if guide.dirs & 1 != 0 {
+                // Left arrow
+                g.line(x - arm, y, x - tip, y, 2.0, ring_col);
+                g.line(x - tip, y, x - tip + head, y - head, 2.0, ring_col);
+                g.line(x - tip, y, x - tip + head, y + head, 2.0, ring_col);
+                // Right arrow
+                g.line(x + arm, y, x + tip, y, 2.0, ring_col);
+                g.line(x + tip, y, x + tip - head, y - head, 2.0, ring_col);
+                g.line(x + tip, y, x + tip - head, y + head, 2.0, ring_col);
+            }
+            if guide.dirs & 2 != 0 {
+                // Up arrow
+                g.line(x, y - arm, x, y - tip, 2.0, ring_col);
+                g.line(x, y - tip, x - head, y - tip + head, 2.0, ring_col);
+                g.line(x, y - tip, x + head, y - tip + head, 2.0, ring_col);
+                // Down arrow
+                g.line(x, y + arm, x, y + tip, 2.0, ring_col);
+                g.line(x, y + tip, x - head, y + tip - head, 2.0, ring_col);
+                g.line(x, y + tip, x + head, y + tip - head, 2.0, ring_col);
+            }
+            // Floating zone badge above the reticle.
+            let sub = guide.readout_str();
+            let view_tag = if guide.profile { " (Profile)" } else { "" };
+            let label = if guide.dragging && !sub.is_empty() {
+                format!("{}{view_tag}  •  {sub}", guide.zone)
+            } else {
+                format!("{}{view_tag}  •  {}", guide.zone, guide.axes)
+            };
+            let badge_w = (label.len() as f32 * 8.2 + 28.0).clamp(160.0, 420.0);
+            let badge_h = 30.0;
+            let bx = (x - badge_w * 0.5).clamp(16.0, (w - badge_w - 16.0).max(16.0));
+            let by = (y - tip - badge_h - 10.0).max(16.0);
+            let badge = Rect::new(bx, by, badge_w, badge_h);
+            g.rrect(badge, 15.0, Color::rgba(0x11151B, 215));
+            g.stroke(badge, 15.0, 1.2, if guide.dragging { CHAMPAGNE } else { STEEL_HI });
+            g.text_in(&label, badge, T_BODY - 2.0, Weight::Semibold, if guide.dragging { CHAMPAGNE_HI } else { IVORY }, Align::Center);
+            return;
+        }
+
+        for d in dots {
+            let (x, y) = (d.sx * w, d.sy * h);
+            match d.kind {
+                1 => {
+                    g.circle(x, y, 8.0, CHAMPAGNE_HI.faded(0.50));
+                    g.ring(x, y, 8.0, 2.5, IVORY);
+                }
+                2 => {
+                    g.ring(x, y, 7.0, 2.0, IVORY.faded(0.90));
+                }
+                _ => {
+                    g.circle(x, y, 6.0, CHAMPAGNE.faded(0.45));
+                    g.ring(x, y, 6.0, 2.0, CHAMPAGNE);
+                }
+            }
+        }
     }
 
     /// The stand-in figure on its backdrop (prototype only: in the game the centre stays clear).
@@ -228,6 +532,156 @@ impl App {
                     g.text_in(&text, r, T_CAPTION, Weight::Regular, MIST, Align::Center);
                 }
             }
+        } else if !self.camera_widget_shown && !self.dock_open() {
+            let hover = if let crate::app::Hit::StudioBar(a) = self.hit { Some(a) } else { None };
+            draw_studio_bar_in(g, self.geo.centre, self.dock_open(), self.studio_bar_state, hover);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Canvas;
+    use crate::gfx::{take_text_trace, trace_text};
+    use crate::text::Text;
+
+    /// Computes `geo.centre` exactly like `App::compute_geo` for a backbuffer `(px_w, px_h)` at auto UI scale.
+    fn stage_centre_for(px_w: u32, px_h: u32) -> (f32, Rect) {
+        let ui_scale = auto_ui_scale(px_h);
+        let (s, w, h) = fit(px_w, px_h, ui_scale);
+        let body_h = h - TOP_BAR_H - STATUS_H;
+        let (sx, sw) = shell_bounds(w, h);
+        let rail_w = if sw - RAIL_W - PANEL_W < RAIL_COMPACT_BELOW { RAIL_W_COMPACT } else { RAIL_W };
+        let pw = panel_w(sw, rail_w);
+        (s, Rect::new(sx + rail_w, TOP_BAR_H, sw - rail_w - pw, body_h))
+    }
+
+    fn center_of(r: Rect) -> (f32, f32) {
+        (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+
+    #[test]
+    fn studio_bar_non_clipping_and_centered_across_narrow_800x600_and_wide_2560x1440() {
+        let tx = Text::embedded().expect("embedded font");
+        for (label, centre) in [
+            ("800x600 auto", stage_centre_for(800, 600).1),
+            ("800x600 raw", Rect::new(0.0, 0.0, 800.0, 600.0)),
+            ("min stage 480", Rect::new(96.0, 80.0, STUDIO_BAR_MIN_W, 800.0)),
+            ("1920x1080 auto", stage_centre_for(1920, 1080).1),
+            ("2560x1440 auto", stage_centre_for(2560, 1440).1),
+            ("2560x1440 raw", Rect::new(0.0, 0.0, 2560.0, 1440.0)),
+        ] {
+            let l = studio_bar_layout(centre, false).unwrap_or_else(|| panic!("{label}: expected bar visible for {centre:?}"));
+            assert_eq!(l.bar.h, STUDIO_BAR_H, "{label}: bar height must be 38");
+            // Strictly inside `centre` and horizontally centered.
+            assert!(l.bar.x >= centre.x - 0.01 && l.bar.right() <= centre.right() + 0.01, "{label}: horizontal clip");
+            assert!(l.bar.y >= centre.y - 0.01 && l.bar.bottom() <= centre.bottom() + 0.01, "{label}: vertical clip");
+            let centre_mid = centre.x + centre.w * 0.5;
+            let bar_mid = l.bar.x + l.bar.w * 0.5;
+            assert!((bar_mid - centre_mid).abs() < 0.01, "{label}: not horizontally centered");
+
+            // All interactive rects fit inside `bar` without overlapping one another.
+            let mut rects: Vec<Rect> = l.camera_pills.iter().map(|(_, _, r)| *r).collect();
+            rects.push(l.light_prev);
+            rects.push(l.light_label);
+            rects.push(l.light_next);
+            for (i, r) in rects.iter().enumerate() {
+                assert!(r.x >= l.bar.x && r.right() <= l.bar.right(), "{label}: child {i} x clip");
+                assert!(r.y >= l.bar.y && r.bottom() <= l.bar.bottom(), "{label}: child {i} y clip");
+                for o in &rects[i + 1..] {
+                    let ov = r.intersect(o);
+                    assert_eq!(ov.w * ov.h, 0.0, "{label}: child rects overlap");
+                }
+            }
+
+            // Every camera pill label and every lighting preset label fits with zero truncation.
+            for (_, text, r) in &l.camera_pills {
+                let tw = tx.measure(text, Weight::Semibold, STUDIO_BAR_FONT);
+                assert!(tw + 6.0 <= r.w, "{label}: {text:?} width {tw} exceeds pill width {}", r.w);
+            }
+            for preset in StudioLighting::ALL {
+                let text = format!("Light: {}", preset.label());
+                let tw = tx.measure(&text, Weight::Semibold, STUDIO_BAR_FONT);
+                assert!(tw + 6.0 <= l.light_label.w, "{label}: {text:?} width {tw} exceeds label width {}", l.light_label.w);
+            }
+        }
+    }
+
+    #[test]
+    fn studio_bar_hit_testing_covers_all_pills_and_steppers() {
+        for (_, centre) in [stage_centre_for(800, 600), stage_centre_for(2560, 1440)] {
+            let l = studio_bar_layout(centre, false).expect("visible");
+            let expected = [
+                StudioBarAction::Camera(FramingPreset::FullBody, false),
+                StudioBarAction::Camera(FramingPreset::Face, false),
+                StudioBarAction::Camera(FramingPreset::FullBody, true),
+                StudioBarAction::Camera(FramingPreset::Lower, false),
+            ];
+            for ((action, _, r), want) in l.camera_pills.iter().zip(expected) {
+                assert_eq!(*action, want);
+                let (cx, cy) = center_of(*r);
+                assert_eq!(l.hit(cx, cy), Some(want));
+                assert_eq!(studio_bar_hit(centre, false, cx, cy), Some(want));
+            }
+            let (px, py) = center_of(l.light_prev);
+            assert_eq!(l.hit(px, py), Some(StudioBarAction::LightingPrev));
+            let (nx, ny) = center_of(l.light_next);
+            assert_eq!(l.hit(nx, ny), Some(StudioBarAction::LightingNext));
+            let (lx, ly) = center_of(l.light_label);
+            assert_eq!(l.hit(lx, ly), Some(StudioBarAction::LightingNext));
+
+            // Divider and points outside the bar return None.
+            assert_eq!(l.hit(l.divider_x, l.bar.y + l.bar.h * 0.5), None);
+            assert_eq!(l.hit(l.bar.x - 2.0, l.bar.y + l.bar.h * 0.5), None);
+            assert_eq!(l.hit(l.bar.right() + 2.0, l.bar.y + l.bar.h * 0.5), None);
+            assert_eq!(l.hit(l.bar.x + 10.0, l.bar.y - 2.0), None);
+            assert_eq!(l.hit(l.bar.x + 10.0, l.bar.bottom() + 2.0), None);
+        }
+    }
+
+    #[test]
+    fn studio_bar_auto_hides_when_narrow_short_or_dock_open() {
+        let (_, narrow_stage) = stage_centre_for(800, 600);
+        let (_, wide_stage) = stage_centre_for(2560, 1440);
+        assert!(studio_bar_layout(narrow_stage, true).is_none(), "dock open hides on 800x600");
+        assert!(studio_bar_layout(wide_stage, true).is_none(), "dock open hides on 2560x1440");
+        assert_eq!(studio_bar_hit(wide_stage, true, wide_stage.x + wide_stage.w * 0.5, wide_stage.bottom() - 25.0), None);
+
+        // Stages narrower than STUDIO_BAR_MIN_W or shorter than STUDIO_BAR_MIN_H auto-hide.
+        for bad in [
+            Rect::new(0.0, 0.0, 320.0, 600.0),
+            Rect::new(0.0, 0.0, STUDIO_BAR_MIN_W - 1.0, 800.0),
+            Rect::new(0.0, 0.0, 900.0, STUDIO_BAR_MIN_H - 1.0),
+        ] {
+            assert!(studio_bar_layout(bad, false).is_none(), "expected auto-hide for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn studio_bar_renders_cleanly_without_text_ellipsization_at_800x600_and_2560x1440() {
+        let mut tx = Text::embedded().expect("embedded font");
+        for (pw, ph) in [(800u32, 600u32), (2560u32, 1440u32)] {
+            let (s, centre) = stage_centre_for(pw, ph);
+            let mut cv = Canvas::new(pw, ph);
+            let mut g = Gfx { cv: &mut cv, tx: &mut tx, s };
+            trace_text(true);
+            let state = StudioBarState { framing: FramingPreset::Lower, back: false, lighting: StudioLighting::NeutralStudio };
+            let layout = draw_studio_bar_in(&mut g, centre, false, state, Some(StudioBarAction::LightingNext)).expect("bar drawn");
+            let draws = take_text_trace();
+            trace_text(false);
+            assert_eq!(draws.len(), 7, "4 camera pills + '<' + 'Light: Neutral Studio' + '>'");
+            for d in &draws {
+                assert_eq!(d.text, d.shown, "{pw}x{ph}: text {:?} ellipsized to {:?}", d.text, d.shown);
+                let b = d.bounds.expect("bounded draw");
+                assert!(d.rect.x >= b.x - 0.5 && d.rect.right() <= b.right() + 0.5, "{pw}x{ph}: {:?} overflows bounds", d.text);
+                assert!(b.x >= layout.bar.x && b.right() <= layout.bar.right(), "{pw}x{ph}: bounds escape bar");
+            }
+            // Bar center pixel is non-transparent (rendered into canvas).
+            let cx = ((layout.bar.x + layout.bar.w * 0.5) * s) as usize;
+            let cy = ((layout.bar.y + layout.bar.h * 0.5) * s) as usize;
+            let alpha = cv.px[(cy * pw as usize + cx) * 4 + 3];
+            assert!(alpha > 0, "{pw}x{ph}: bar center pixel alpha was 0");
         }
     }
 }

@@ -517,7 +517,8 @@ impl RightDrag {
     }
 
     /// One raw mouse item: what to feed the studio's sink (if anything) and whether the game should get the
-    /// message (true only during a right drag). Keyboard items are not routed (`None`, pass).
+    /// message (true only during a pure right drag with no other mouse buttons pressed/released). Keyboard items
+    /// are not routed (`None`, pass).
     pub fn route(&self, ev: raw::RawEvent) -> (Option<raw::RawEvent>, bool) {
         let raw::RawEvent::Mouse { dx, dy, buttons, wheel, absolute } = ev else { return (None, true) };
         let r_flags = raw::BTN_R_DOWN | raw::BTN_R_UP;
@@ -544,7 +545,7 @@ impl RightDrag {
             }
         }
         let feed = (feed_buttons != 0 || wheel != 0).then_some(raw::RawEvent::Mouse { dx: 0, dy: 0, buttons: feed_buttons, wheel, absolute });
-        (feed, true)
+        (feed, others == 0)
     }
 }
 
@@ -619,6 +620,7 @@ pub struct InputSink {
     scanning: AtomicBool,
     scan_prev: [AtomicU64; 4],
     pad_buttons: AtomicU32,
+    pad_pressed: AtomicU32,
     pad_triggers: AtomicU32,
     pad_left: AtomicU32,
     pad_right: AtomicU32,
@@ -658,6 +660,7 @@ impl InputSink {
             scanning: AtomicBool::new(false),
             scan_prev: [const { AtomicU64::new(0) }; 4],
             pad_buttons: AtomicU32::new(0),
+            pad_pressed: AtomicU32::new(0),
             pad_triggers: AtomicU32::new(0),
             pad_left: AtomicU32::new(0),
             pad_right: AtomicU32::new(0),
@@ -858,7 +861,9 @@ impl InputSink {
     }
 
     pub fn set_pad(&self, s: xinput::PadState) {
-        self.pad_buttons.store(s.buttons as u32, Relaxed);
+        let cur = s.buttons as u32;
+        let prev = self.pad_buttons.swap(cur, AcqRel);
+        self.pad_pressed.fetch_or(cur & !prev, AcqRel);
         self.pad_triggers.store(s.lt as u32 | (s.rt as u32) << 8, Relaxed);
         self.pad_left.store(s.lx as u16 as u32 | (s.ly as u16 as u32) << 16, Relaxed);
         self.pad_right.store(s.rx as u16 as u32 | (s.ry as u16 as u32) << 16, Relaxed);
@@ -884,9 +889,9 @@ impl InputSink {
         self.sdl_pressed.fetch_or(mask & !before, AcqRel);
     }
 
-    /// The SDL presses since the last call, as XInput button bits.
+    /// The SDL and XInput pad presses since the last call, as XInput button bits.
     pub fn take_sdl_presses(&self) -> u16 {
-        sdl_to_xinput(self.sdl_pressed.swap(0, AcqRel))
+        sdl_to_xinput(self.sdl_pressed.swap(0, AcqRel)) | (self.pad_pressed.swap(0, AcqRel) as u16)
     }
 
     pub fn set_sdl_axis(&self, index: i32, value: i16) {
@@ -1624,9 +1629,10 @@ mod tests {
         d.route(m(0, 0, BTN_R_DOWN));
         d.route(m(1, 1, 0));
         assert_eq!(d.route(m(0, 0, BTN_R_UP)), (Some(m(0, 0, BTN_R_DOWN | BTN_R_UP)), true));
-        // other buttons during a drag still reach the studio; keyboard items pass untouched
+        // other buttons during a drag reach the studio and are NEVER passed to the game (prevents left/middle clicks
+        // from triggering melee/grapple while right-dragging); keyboard items pass untouched
         d.route(m(0, 0, BTN_R_DOWN));
-        assert_eq!(d.route(m(9, 0, BTN_L_DOWN)), (Some(m(0, 0, BTN_L_DOWN)), true));
+        assert_eq!(d.route(m(9, 0, BTN_L_DOWN)), (Some(m(0, 0, BTN_L_DOWN)), false));
         d.reset();
         assert!(!d.dragging());
         assert_eq!(d.route(RawEvent::Key { vkey: 0x41, make: 0x1e, down: true }), (None, true));
@@ -1635,6 +1641,26 @@ mod tests {
         s.feed_raw(m(0, 0, BTN_R_DOWN | BTN_R_UP), 1);
         let dr = s.drain();
         assert_eq!((dr.down & BTN_RIGHT, dr.up & BTN_RIGHT), (BTN_RIGHT, BTN_RIGHT));
+    }
+
+    #[test]
+    fn right_drag_never_passes_other_mouse_buttons_to_the_game() {
+        use raw::{RawEvent, BTN_L_DOWN, BTN_L_UP, BTN_M_DOWN, BTN_R_DOWN, BTN_R_UP, BTN_WHEEL};
+        let d = RightDrag::new();
+        let m = |dx: i32, dy: i32, buttons: u16, wheel: i16| RawEvent::Mouse { dx, dy, buttons, wheel, absolute: false };
+        // Pure right-down + motion + right-up pass to the game (`others == 0`).
+        assert_eq!(d.route(m(0, 0, BTN_R_DOWN, 0)), (None, true));
+        assert_eq!(d.route(m(12, -4, 0, 0)), (None, true));
+        // Left-down, left-up, middle-down, or wheel during right-drag: fed to studio, NEVER passed to game.
+        assert_eq!(d.route(m(3, 2, BTN_L_DOWN, 0)), (Some(m(0, 0, BTN_L_DOWN, 0)), false));
+        assert_eq!(d.route(m(1, 0, BTN_L_UP, 0)), (Some(m(0, 0, BTN_L_UP, 0)), false));
+        assert_eq!(d.route(m(0, 0, BTN_M_DOWN, 0)), (Some(m(0, 0, BTN_M_DOWN, 0)), false));
+        assert_eq!(d.route(m(0, 0, BTN_WHEEL, 120)), (Some(m(0, 0, BTN_WHEEL, 120)), false));
+        // Pure right-up after drag still passes cleanly.
+        assert_eq!(d.route(m(0, 0, BTN_R_UP, 0)), (None, true));
+        assert!(!d.dragging());
+        // Simultaneous right-down + left-down must NOT pass to the game.
+        assert_eq!(d.route(m(0, 0, BTN_R_DOWN | BTN_L_DOWN, 0)), (Some(m(0, 0, BTN_L_DOWN, 0)), false));
     }
 
 }
