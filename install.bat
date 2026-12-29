@@ -61,7 +61,7 @@ if defined BIN_DIR (
             echo.
             echo WARNING: Verified old Villain Wear winmm.dll in "%BIN_DIR%" ^(SHA-256: !WINMM_SHA!^).
             echo Keeping both winmm.dll and mods\villain-wear.dll will load Villain Wear twice!
-            set /p "DEL_OLD=Delete old Villain Wear "%BIN_DIR%\winmm.dll" now? [Y/n]: "
+            set /p "DEL_OLD=Delete old Villain Wear %BIN_DIR%\winmm.dll now? [Y/n]: "
             if /i not "!DEL_OLD!"=="n" if /i not "!DEL_OLD!"=="no" (
                 del /f /q "%BIN_DIR%\winmm.dll" && (
                     echo Removed old "%BIN_DIR%\winmm.dll".
@@ -141,7 +141,7 @@ if not exist "%TARGET%\villain-wear-render.txt" (
 )
 
 echo.
-set /p "DL_ASSETS=Download recommended Asset Pack (HD card thumbnails, cross-body hair & Crossfit clothing remeshes, style variants, ~327 MB)? [Y/n]: "
+set /p "DL_ASSETS=Download recommended Asset Pack (HD card thumbnails, cross-body hair and Crossfit clothing remeshes, style variants, ~327 MB)? [Y/n]: "
 if /i not "%DL_ASSETS%"=="n" if /i not "%DL_ASSETS%"=="no" (
     call "%TARGET%\download-assets.bat" "%TARGET%"
 ) else (
