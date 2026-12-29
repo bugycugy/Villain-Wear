@@ -348,6 +348,28 @@ fn read_book() -> Vec<(u64, [u8; 3])> {
     Vec::new()
 }
 
+/// Cached saved eye colour for `model` without disk I/O once loaded (used by Windows `iris_native`
+/// for partner and cutscene-clone lead peds).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn saved_colour(model: u64) -> Option<[u8; 3]> {
+    if model == 0 {
+        return None;
+    }
+    let mut cache = BOOK_CACHE.lock().ok()?;
+    if cache.is_none() {
+        let loaded = match crate::read_beside(EYE_FILE, 1 << 16) {
+            Some(Ok(text)) => parse_book(&text),
+            Some(Err(why)) => {
+                crate::log(&format!("eye_colour: {EYE_FILE} not read ({why})"));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        *cache = Some(loaded);
+    }
+    cache.as_deref().and_then(|book| colour_of(book, model))
+}
+
 /// Puts `model`'s colour on: the player scope recolours the private texture and dresses (or undresses) the eye
 /// child through a re-dress when it turns on or off; the global scope recolours the lead's own texture.
 fn apply(model: u64, rgb: Option<[u8; 3]>) -> bool {
@@ -444,5 +466,15 @@ mod tests {
         assert_eq!(parse_book(&format_book(&book)), book);
         let text = "eye lucia 30c060\neye jason A0B0C0 # a note\neye nobody 112233\neye lucia 12345\nhair jason 000000\neye lucia 010203\neye 0 112233\n";
         assert_eq!(parse_book(text), [(JASON_MODEL, [0xa0, 0xb0, 0xc0]), (LUCIA_MODEL, [1, 2, 3])]);
+    }
+
+    #[test]
+    fn saved_colour_reads_cached_book_entries() {
+        let prev = BOOK_CACHE.lock().unwrap().take();
+        *BOOK_CACHE.lock().unwrap() = Some(vec![(LUCIA_MODEL, [0x22, 0x88, 0xee])]);
+        assert_eq!(saved_colour(0), None);
+        assert_eq!(saved_colour(LUCIA_MODEL), Some([0x22, 0x88, 0xee]));
+        assert_eq!(saved_colour(JASON_MODEL), None);
+        *BOOK_CACHE.lock().unwrap() = prev;
     }
 }

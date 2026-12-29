@@ -327,6 +327,7 @@ fn write_size(ped: usize, size: f32) -> SizeUpdate {
     let want = bp::size_to_w(size);
     let Some(me) = read_matrix(ped + 0x40) else { return SizeUpdate::default() };
     let mut update = SizeUpdate { changed: false, complete: true };
+    let mut max_delta = 0.0f32;
     for a in size_matrices(ped).into_iter().flatten() {
         let Some(m) = read_matrix(a) else {
             update.complete = false;
@@ -340,6 +341,7 @@ fn write_size(ped: usize, size: f32) -> SizeUpdate {
             }
             bp::MatrixVerdict::Write => {}
         }
+        max_delta = max_delta.max((m[7] - want).abs()).max((m[11] - want).abs());
         // SAFETY: two floats inside a 64-byte matrix just read from this address; guarded.
         let ok = crate::guard::guarded(|| unsafe {
             std::ptr::write_unaligned((a + 0x1C) as *mut f32, want);
@@ -348,6 +350,9 @@ fn write_size(ped: usize, size: f32) -> SizeUpdate {
         .is_ok();
         update.changed |= ok;
         update.complete &= ok;
+    }
+    if update.changed && max_delta > 0.02 {
+        crate::ped_history::reset_ped(crate::preview_copy::base(), ped);
     }
     update
 }

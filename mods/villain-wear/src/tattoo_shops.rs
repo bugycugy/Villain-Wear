@@ -58,7 +58,9 @@ mod nat {
     pub const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
     pub const BLIP_ADD_STYLE: u64 = 0x665C_250F_429D_2678;
     pub const BLIP_ADD_MODIFIER: u64 = 0x40E9_21D0_99D2_C9B5;
-    pub const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
+    // NOTE: `MAP::DOES_BLIP_EXIST` (`0xBF7F_4C4E_327D_05E8`) checks current-script-thread ownership
+    // (`0x1420F47A0`) and false-negatives whenever `script_host` ticks on another script thread.
+    // Use `GET_BLIP_COORDS` (`0x145E53670`, global blip pool lookup) for liveness checks instead.
     pub const GET_BLIP_COORDS: u64 = 0x6842_59FC_DFE3_CE68;
     pub const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
 
@@ -1191,20 +1193,29 @@ fn remove_blip(id: i32) {
     let _ = crate::guard::guarded(|| invoke(nat::REMOVE_BLIP, &[cell.0.as_mut_ptr() as u64]));
 }
 
-fn blip_alive(id: i32) -> bool {
+/// Maximum distance (m) between `GET_BLIP_COORDS` and a shop's door for the blip to still be ours
+/// (rejects `(0, 0, 0)` absent blips and handles recycled to unrelated world blips).
+const BLIP_MATCH_RADIUS: f32 = 10.0;
+
+fn blip_coords_match(pos: [f32; 3], expected: [f32; 3]) -> bool {
+    if !pos.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0 {
+        return false;
+    }
+    dist_xy(pos, expected) <= BLIP_MATCH_RADIUS && (pos[2] - expected[2]).abs() <= BLIP_MATCH_RADIUS
+}
+
+/// Thread-independent blip liveness check via `MAP::GET_BLIP_COORDS` (`0x145E53670` -> global blip
+/// pool `0x1415446d0`), which writes `(0, 0, 0)` when the blip is absent and the world position when alive.
+fn blip_alive(id: i32, expected: [f32; 3]) -> bool {
     if id == 0 {
         return false;
     }
     let id_arg = id as u32 as u64;
-    let exists_ok = crate::guard::guarded(|| invoke(nat::DOES_BLIP_EXIST, &[id_arg]))
-        .ok()
-        .flatten()
-        .is_some_and(|r| r[0] & 1 == 1);
-    if !exists_ok {
-        return false;
-    }
     match crate::guard::guarded(|| invoke(nat::GET_BLIP_COORDS, &[id_arg])).ok().flatten().and_then(v3_from_ret) {
-        Some(p) => p[0] != 0.0 || p[1] != 0.0,
+        Some(p) => blip_coords_match(p, expected),
         None => true,
     }
 }
@@ -1755,7 +1766,7 @@ fn tick_blips(st: &mut State, now: u64) {
     }
     st.next_blip_ms = now + BLIP_CHECK_MS;
     for (i, shop) in SHOPS.iter().enumerate() {
-        if st.blips[i] != 0 && !blip_alive(st.blips[i]) {
+        if st.blips[i] != 0 && !blip_alive(st.blips[i], shop.door) {
             st.blips[i] = 0;
         }
         if st.blips[i] == 0 {
@@ -2233,6 +2244,19 @@ mod tests {
         let p = [-1220.1049f32, 683.7845, 3.3016];
         let [xy, z] = v3_arg(p);
         assert_eq!(v3_from_ret([xy, z, 0, 0]), Some(p));
+    }
+
+    #[test]
+    fn blip_coords_match_accepts_shop_door_and_rejects_absent_or_recycled() {
+        for shop in &SHOPS {
+            assert!(blip_coords_match(shop.door, shop.door), "{}: exact door", shop.name);
+            let near = [shop.door[0] + 1.5, shop.door[1] - 2.0, shop.door[2] + 0.5];
+            assert!(blip_coords_match(near, shop.door), "{}: nearby", shop.name);
+            assert!(!blip_coords_match([0.0, 0.0, 0.0], shop.door), "{}: zero = absent", shop.name);
+            assert!(!blip_coords_match([f32::NAN, 0.0, 0.0], shop.door), "{}: NaN", shop.name);
+            let far = [shop.door[0] + 50.0, shop.door[1], shop.door[2]];
+            assert!(!blip_coords_match(far, shop.door), "{}: recycled distant blip", shop.name);
+        }
     }
 
     #[test]

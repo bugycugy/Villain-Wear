@@ -442,6 +442,7 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, lead: usize, spec: &
                     if o.name != cur {
                         o.name = cur; // the game gave a new look its own name: that is the one to restore
                     } else if !crate::preview_copy::WANT.load(Relaxed)
+                        && !crate::vise_link::cutscene_playing()
                         && now.saturating_sub(st.worn_changed_at) >= 3_000
                         && o.back.again(now)
                     {

@@ -31,6 +31,7 @@ use crate::probe_logic::{
     metaped_lookup, plausible, Lookup, Mem, FN_BUILD_KEY, FN_REQUEST, FN_RESIDENT, MALE_MARKER, METAPED_TABLES,
     REC_MARKER, SIG_SAVE_STATE,
 };
+use crate::target_logic::{JASON_MODEL, LUCIA_MODEL};
 
 // ----------------------------------------------------------------------------------------------- constants
 
@@ -38,9 +39,13 @@ use crate::probe_logic::{
 /// dragging the eye colour wheel does not exhaust the shared 16-slot `native_engine::MAX_MOUNTS` pool.
 const DEBOUNCE: Duration = Duration::from_millis(350);
 const TICK_EVERY: u64 = 200;
+const TICK_EVERY_MENU: u64 = 100;
 /// Grace window on transient scan/material mismatch during outfit rebuilds before dropping an active lease
 /// (Modmee 0.43.7 `iris_surface.inc` `missing_until`, GPL-3.0-or-later).
 const MISSING_GRACE: Duration = Duration::from_secs(1);
+/// Maximum simultaneous non-player lead peds (partner / mirror / cutscene clones) tracked alongside player & copy.
+const MAX_EXTRAS: usize = 4;
+const EXTRAS_SCAN_EVERY: Duration = Duration::from_millis(500);
 
 /// The face slot (Modmee `story_body.inc` `face` / `own_eyes::PLACE`): eye items sit in it.
 const FACE_SLOT: u32 = 0xea24_b45e;
@@ -185,6 +190,54 @@ impl EyeAgain {
         self.tries += 1;
         self.next_at = Some(now + Duration::from_millis(pause));
         true
+    }
+
+    /// Transient retry pause that never exhausts `EYE_AGAIN_PAUSES_MS` (used during cutscenes and
+    /// preview-copy headwear/garment rebuilds so transient appearance churn never locks out eyes).
+    fn lost_transient(&mut self, now: Instant, key: u64, pause_ms: u64) {
+        self.sync_key(key);
+        self.on_since = None;
+        if self.tries >= EYE_AGAIN_PAUSES_MS.len() {
+            self.tries = 0;
+        }
+        self.next_at = Some(now + Duration::from_millis(pause_ms));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActorKind {
+    Player,
+    Copy,
+    Extra,
+}
+
+impl ActorKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Player => "player",
+            Self::Copy => "copy",
+            Self::Extra => "extra",
+        }
+    }
+
+    fn refuse_idx(self) -> usize {
+        match self {
+            Self::Player => 0,
+            Self::Copy => 1,
+            Self::Extra => 2,
+        }
+    }
+}
+
+/// Records a transient scan/independence/residency loss. Preview copy (headwear/garment rebuilds)
+/// and active cutscenes use short transient pauses instead of burning permanent `EyeAgain` tries.
+fn record_transient_loss(again: &mut EyeAgain, now: Instant, key: u64, kind: ActorKind, in_cutscene: bool) {
+    if kind == ActorKind::Copy {
+        again.lost_transient(now, key, 150);
+    } else if in_cutscene {
+        again.lost_transient(now, key, 600);
+    } else {
+        again.lost(now, key);
     }
 }
 
@@ -356,16 +409,33 @@ struct Way2State {
 }
 
 #[derive(Default)]
-struct NativeState {
-    pools_scanned: bool,
+struct PoolCache {
+    scanned: bool,
     pools: Vec<PathBuf>,
     pool_of: HashMap<u64, PathBuf>,
     built_pools: HashMap<u64, PathBuf>,
+}
+
+struct ExtraActor {
+    ped: usize,
+    model: u64,
+    rgb: [u8; 3],
+    lease: Lease,
+    again: EyeAgain,
+}
+
+#[derive(Default)]
+struct NativeState {
+    pools: PoolCache,
     seen_want_gen: [u64; 2],
     copy_lease: Lease,
     player_lease: Lease,
     /// Per-actor bounded exponential backoff (`[0]` = player, `[1]` = preview copy).
     again: [EyeAgain; 2],
+    /// Partner, mirror, and cutscene-clone lead peds (Lucia/Jason only, never street NPCs).
+    extras: Vec<ExtraActor>,
+    extras_scan_at: Option<Instant>,
+    was_in_cutscene: bool,
     /// Jason Way 2 donor eye cloning & piece-swap state.
     way2: Way2State,
 }
@@ -459,24 +529,25 @@ fn is_independent(base: usize, eye: &Eye) -> bool {
 }
 
 /// Logs why a requested eye colour was not applied, once per actor until the reason changes.
-fn refuse(is_copy: bool, model: u64, rgb: [u8; 3], why: &str) {
-    static LAST: Mutex<[String; 2]> = Mutex::new([String::new(), String::new()]);
-    let who = if is_copy { "copy" } else { "player" };
+fn refuse(kind: ActorKind, model: u64, rgb: [u8; 3], why: &str) {
+    static LAST: Mutex<[String; 3]> = Mutex::new([String::new(), String::new(), String::new()]);
+    let who = kind.label();
     let line = format!("iris_native: {who} model {model:#x} #{:02x}{:02x}{:02x} not applied: {why}", rgb[0], rgb[1], rgb[2]);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last[is_copy as usize] != line {
+    let idx = kind.refuse_idx();
+    if last[idx] != line {
         crate::log(&line);
-        last[is_copy as usize] = line;
+        last[idx] = line;
     }
 }
 
 // ----------------------------------------------------------------------------------------------- stock pool discovery & cache
 
-fn scan_pools(st: &mut NativeState) {
-    if st.pools_scanned {
+fn scan_pools(cache: &mut PoolCache) {
+    if cache.scanned {
         return;
     }
-    st.pools_scanned = true;
+    cache.scanned = true;
     let roots = game_roots();
     for root in &roots {
         let mut dirs = vec![root.join("data").join("ttdb").join("peds")];
@@ -496,31 +567,31 @@ fn scan_pools(st: &mut NativeState) {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                 if name.ends_with(".ttpf") {
                     if name.starts_with("ttdb_peds") {
-                        st.pools.push(path);
+                        cache.pools.push(path);
                     } else {
                         other.push(path);
                     }
                 }
             }
         }
-        st.pools.extend(other);
-        if !st.pools.is_empty() {
+        cache.pools.extend(other);
+        if !cache.pools.is_empty() {
             break;
         }
     }
-    crate::log(&format!("iris_native: found {} ped texture pool files", st.pools.len()));
-    if st.pools.is_empty() {
+    crate::log(&format!("iris_native: found {} ped texture pool files", cache.pools.len()));
+    if cache.pools.is_empty() {
         crate::log(&format!("iris_native: eye colours stay off, looked in {roots:?}"));
     }
 }
 
-fn load_stock_eye(st: &mut NativeState, stock_key: u64) -> Result<Vec<u8>, String> {
-    scan_pools(st);
-    let path = if let Some(p) = st.pool_of.get(&stock_key) {
+fn load_stock_eye(cache: &mut PoolCache, stock_key: u64) -> Result<Vec<u8>, String> {
+    scan_pools(cache);
+    let path = if let Some(p) = cache.pool_of.get(&stock_key) {
         p.clone()
     } else {
         let mut found = None;
-        for p in &st.pools {
+        for p in &cache.pools {
             let Ok(mut f) = File::open(p) else { continue };
             if iris_bc7::pool_has(|off, dst| read_file_at(&mut f, off, dst), stock_key) {
                 found = Some(p.clone());
@@ -528,17 +599,17 @@ fn load_stock_eye(st: &mut NativeState, stock_key: u64) -> Result<Vec<u8>, Strin
             }
         }
         let Some(p) = found else {
-            return Err(format!("stock eye map {stock_key:016x} not found in {} pools", st.pools.len()));
+            return Err(format!("stock eye map {stock_key:016x} not found in {} pools", cache.pools.len()));
         };
-        st.pool_of.insert(stock_key, p.clone());
+        cache.pool_of.insert(stock_key, p.clone());
         p
     };
     let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     iris_bc7::load_eye(|off, dst| read_file_at(&mut f, off, dst), stock_key)
 }
 
-fn ensure_pool_file(st: &mut NativeState, stock_key: u64, rgb: [u8; 3], key: u64, mounted: bool) -> Result<PathBuf, String> {
-    if let Some(cached) = st.built_pools.get(&key) {
+fn ensure_pool_file(cache: &mut PoolCache, stock_key: u64, rgb: [u8; 3], key: u64, mounted: bool) -> Result<PathBuf, String> {
+    if let Some(cached) = cache.built_pools.get(&key) {
         if cached.is_file() {
             return Ok(cached.clone());
         }
@@ -546,7 +617,7 @@ fn ensure_pool_file(st: &mut NativeState, stock_key: u64, rgb: [u8; 3], key: u64
     let dir = crate::beside("villain_wear_iris").ok_or_else(|| "no DLL dir".to_string())?;
     let _ = fs::create_dir_all(&dir);
     let out = dir.join(format!("{key:016x}.ttpf"));
-    let mut data = load_stock_eye(st, stock_key)?;
+    let mut data = load_stock_eye(cache, stock_key)?;
     let rgb24 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
     let stats = iris_bc7::recolour(&mut data, rgb24).ok_or_else(|| "recolour failed".to_string())?;
     if stats.bad != 0 || stats.changed < 200 {
@@ -556,7 +627,7 @@ fn ensure_pool_file(st: &mut NativeState, stock_key: u64, rgb: [u8; 3], key: u64
     if out.is_file() {
         if let Ok(existing) = fs::read(&out) {
             if existing == pool {
-                st.built_pools.insert(key, out.clone());
+                cache.built_pools.insert(key, out.clone());
                 return Ok(out);
             }
         }
@@ -570,7 +641,7 @@ fn ensure_pool_file(st: &mut NativeState, stock_key: u64, rgb: [u8; 3], key: u64
         let _ = fs::remove_file(&tmp);
         format!("rename pool: {e}")
     })?;
-    st.built_pools.insert(key, out.clone());
+    cache.built_pools.insert(key, out.clone());
     Ok(out)
 }
 
@@ -1538,6 +1609,7 @@ fn reset_lease(base: usize, l: &mut Lease) {
     release_lease(base, l);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_actor(
     st: &mut NativeState,
     base: usize,
@@ -1546,6 +1618,7 @@ fn step_actor(
     since: Option<Instant>,
     want_gen: u64,
     is_copy: bool,
+    in_cutscene: bool,
     load_gen: u64,
 ) {
     let actor_idx = usize::from(is_copy);
@@ -1553,13 +1626,32 @@ fn step_actor(
         st.seen_want_gen[actor_idx] = want_gen;
         st.again[actor_idx].reset();
     }
+    let NativeState { pools, copy_lease, player_lease, again, .. } = st;
+    let lease = if is_copy { copy_lease } else { player_lease };
+    let kind = if is_copy { ActorKind::Copy } else { ActorKind::Player };
+    step_lease(pools, lease, &mut again[actor_idx], base, ped, want, since, kind, in_cutscene, load_gen);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_lease(
+    pools: &mut PoolCache,
+    lease: &mut Lease,
+    actor_again: &mut EyeAgain,
+    base: usize,
+    ped: usize,
+    want: Option<(u64, Option<[u8; 3]>)>,
+    since: Option<Instant>,
+    kind: ActorKind,
+    in_cutscene: bool,
+    load_gen: u64,
+) {
+    let is_copy = kind == ActorKind::Copy;
     let now = Instant::now();
 
     if ped == 0 || FAULT.load(Acquire) {
         if let Some((model, Some(rgb))) = want {
-            refuse(is_copy, model, rgb, if ped == 0 { "no ped" } else { "disabled after a fault" });
+            refuse(kind, model, rgb, if ped == 0 { "no ped" } else { "disabled after a fault" });
         }
-        let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
         if lease.entry != 0 {
             reset_lease(base, lease);
         }
@@ -1567,31 +1659,22 @@ fn step_actor(
     }
     let Some((model, rgb_opt)) = want else { return };
     let Some(rgb) = rgb_opt else {
-        let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
         if lease.entry != 0 {
             reset_lease(base, lease);
         }
-        st.again[actor_idx].reset();
+        actor_again.reset();
         return;
     };
 
     // Stale load_gen lease: release immediately without touching dead peds.
-    {
-        let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
-        if lease.entry != 0 && lease.load_gen != load_gen {
-            release_lease(base, lease);
-        }
+    if lease.entry != 0 && lease.load_gen != load_gen {
+        release_lease(base, lease);
     }
 
     // Already matching active lease: monitor / finish binding once resident
-    let active_match = {
-        let lease = if is_copy { &st.copy_lease } else { &st.player_lease };
-        lease.entry != 0 && lease.model == model && lease.rgb == Some(rgb) && lease.eye.ap.ped == ped && lease.load_gen == load_gen
-    };
+    let active_match =
+        lease.entry != 0 && lease.model == model && lease.rgb == Some(rgb) && lease.eye.ap.ped == ped && lease.load_gen == load_gen;
     if active_match {
-        let NativeState { copy_lease, player_lease, again, .. } = st;
-        let lease = if is_copy { copy_lease } else { player_lease };
-        let actor_again = &mut again[actor_idx];
         if lease.next_check.is_some_and(|next| now < next) {
             return;
         }
@@ -1599,9 +1682,9 @@ fn step_actor(
         // immediately without flashing standard eyes.
         lease.next_check = Some(now + Duration::from_millis(if lease.set && !is_copy { 500 } else { 100 }));
         let scan_res = scan_ped_eye(base, ped, lease.entry, lease.stock_entry);
-        let Ok((live, _, stock_e)) = scan_res else {
+        let Ok((live, live_stock_key, stock_e)) = scan_res else {
             // 1.0 s grace window during staged outfit rebuilds on the same ped (even across `dh`/`tag` changes).
-            if lease.set && ped_appearance(base, ped).is_ok_and(|ap| ap.ped == lease.eye.ap.ped) {
+            if (lease.set || is_copy) && ped_appearance(base, ped).is_ok_and(|ap| ap.ped == lease.eye.ap.ped) {
                 let until = *lease.missing_until.get_or_insert_with(|| now + MISSING_GRACE);
                 if now < until {
                     lease.next_check = Some(now + Duration::from_millis(50));
@@ -1610,17 +1693,19 @@ fn step_actor(
             }
             let lost_key = lease.key;
             reset_lease(base, lease);
-            actor_again.lost(now, lost_key);
+            record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
             return;
         };
 
         // Keep the existing colour during intermediate draw-builder frames where the new material has neither
         // the stock nor our texture bound yet (`missing_until` 1.0 s grace).
         let is_syn_live = crate::eye_save_guard::is_synthetic_eye(live.item);
+        let same_stock = stock_e == lease.stock_entry || is_syn_live || (live_stock_key == lease.stock_key && stock_e != 0);
         if lease.set
             && !lease.eye.same_mats(&live)
             && live.ap.ped == lease.eye.ap.ped
             && !live.all_entry(lease.stock_entry)
+            && !(stock_e != 0 && live.all_entry(stock_e))
             && !live.all_entry(lease.entry)
             && !is_syn_live
         {
@@ -1630,41 +1715,68 @@ fn step_actor(
                 return;
             }
         }
-        lease.missing_until = None;
 
         if !lease.eye.same_mats(&live) {
             // Headwear/clothing previews rebuild the ped's appearance (`dh`/`tag` and material descriptors change
             // on the same ped). Hand off directly to the new descriptors without tearing down the warm texture
             // lease or charging exponential `EyeAgain` backoff, and rebind on this same tick.
-            let allow_handoff = lease.set
-                && live.ap.ped == lease.eye.ap.ped
-                && is_independent(base, &live)
-                && (stock_e == lease.stock_entry || is_syn_live);
-            if allow_handoff {
+            if live.ap.ped == lease.eye.ap.ped && same_stock {
+                if !is_independent(base, &live) {
+                    let until = *lease.missing_until.get_or_insert_with(|| now + MISSING_GRACE);
+                    if now < until {
+                        lease.next_check = Some(now + Duration::from_millis(50));
+                        return;
+                    }
+                    let lost_key = lease.key;
+                    reset_lease(base, lease);
+                    record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
+                    return;
+                }
+                lease.missing_until = None;
                 lease.eye = live;
+                if stock_e != 0 && !is_syn_live {
+                    lease.stock_entry = stock_e;
+                }
                 if live.all_entry(lease.entry) {
+                    lease.set = true;
                     actor_again.is_on(now);
                     return;
                 }
                 lease.set = false;
                 lease.started = Some(now);
             } else {
+                lease.missing_until = None;
                 let lost_key = lease.key;
                 reset_lease(base, lease);
-                actor_again.lost(now, lost_key);
+                record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
                 return;
             }
-        }
-        if lease.set {
-            if !live.all_entry(lease.entry) {
-                let lost_key = lease.key;
-                reset_lease(base, lease);
-                actor_again.lost(now, lost_key);
-            } else {
-                actor_again.is_on(now);
+        } else {
+            lease.missing_until = None;
+            if lease.set {
+                if live.all_entry(lease.entry) {
+                    actor_again.is_on(now);
+                    return;
+                }
+                // Headwear/garment rebuilds on `COPY_PED` or cutscene refreshes can reset the texture entry
+                // back to stock inside the same material descriptor: rebind in place on this same tick.
+                let stock_reset =
+                    live.all_entry(lease.stock_entry) || (stock_e != 0 && live.all_entry(stock_e)) || is_syn_live;
+                if (is_copy || in_cutscene) && same_stock && stock_reset && is_independent(base, &live) {
+                    if stock_e != 0 && !is_syn_live {
+                        lease.stock_entry = stock_e;
+                    }
+                    lease.set = false;
+                    lease.started = Some(now);
+                } else {
+                    let lost_key = lease.key;
+                    reset_lease(base, lease);
+                    record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
+                    return;
+                }
             }
-            return;
         }
+
         let ts = read_tex_state(base, lease.key);
         let mut applied_now = false;
         let ready_to_bind = ts.entry == lease.entry
@@ -1688,7 +1800,7 @@ fn step_actor(
                 actor_again.is_on(now);
                 crate::log(&format!(
                     "iris_native: {} applied #{:02x}{:02x}{:02x} key={:016x}",
-                    if is_copy { "copy" } else { "player" },
+                    kind.label(),
                     rgb[0],
                     rgb[1],
                     rgb[2],
@@ -1697,37 +1809,41 @@ fn step_actor(
             } else {
                 let lost_key = lease.key;
                 reset_lease(base, lease);
-                actor_again.lost(now, lost_key);
+                record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
                 return;
             }
         }
         if !applied_now && lease.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
             let lost_key = lease.key;
-            crate::log("iris_native: texture residency/independence timeout; scheduling exponential retry");
+            crate::log("iris_native: texture residency/independence timeout; scheduling retry");
             reset_lease(base, lease);
-            actor_again.lost(now, lost_key);
+            record_transient_loss(actor_again, now, lost_key, kind, in_cutscene);
         }
         return;
     }
 
     // New colour / actor requested: check per-(actor, key) EyeAgain exponential backoff.
-    if st.again[actor_idx].is_blocked(now) {
+    if actor_again.is_blocked(now) {
         return;
     }
-    let (lease_entry, lease_stock) = {
-        let lease = if is_copy { &st.copy_lease } else { &st.player_lease };
-        (lease.entry, lease.stock_entry)
-    };
-    let (_, probe_stock_map, _) = match scan_ped_eye(base, ped, lease_entry, lease_stock) {
+    let (probe_eye, probe_stock_map, _) = match scan_ped_eye(base, ped, lease.entry, lease.stock_entry) {
         Ok(v) => v,
         Err(why) => {
-            st.again[actor_idx].lost(now, 0);
-            return refuse(is_copy, model, rgb, &why);
+            record_transient_loss(actor_again, now, 0, kind, in_cutscene);
+            return refuse(kind, model, rgb, &why);
         }
     };
+    // Extra peds (partner / cutscene clones) only use NPC-safe Way 1 material swaps; Jason's stock eye item
+    // ignores Way 1 diffuse overrides without Way 2 inventory equips, which we never invoke on non-player peds.
+    if kind == ActorKind::Extra
+        && probe_stock_map == JASON_OWN_MAP
+        && !crate::eye_save_guard::is_synthetic_eye(probe_eye.item)
+    {
+        return;
+    }
     let key = iris_bc7::key_for_model(model, probe_stock_map, rgb);
-    st.again[actor_idx].sync_key(key);
-    if st.again[actor_idx].is_blocked(now) {
+    actor_again.sync_key(key);
+    if actor_again.is_blocked(now) {
         return;
     }
     let mounted = engine_find(base, key).unwrap_or(0) != 0;
@@ -1748,51 +1864,47 @@ fn step_actor(
     if is_copy && !mounted {
         PREVIEW_CAP_LOGGED.store(false, Relaxed);
     }
-    {
-        let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
-        reset_lease(base, lease);
-    }
+    reset_lease(base, lease);
     let (eye, stock_map, stock_entry) = match scan_ped_eye(base, ped, 0, 0) {
         Ok(v) => v,
         Err(why) => {
-            st.again[actor_idx].lost(now, key);
-            return refuse(is_copy, model, rgb, &why);
+            record_transient_loss(actor_again, now, key, kind, in_cutscene);
+            return refuse(kind, model, rgb, &why);
         }
     };
     if let Err(why) = independence(base, &eye) {
-        st.again[actor_idx].lost(now, key);
-        return refuse(is_copy, model, rgb, &why);
+        record_transient_loss(actor_again, now, key, kind, in_cutscene);
+        return refuse(kind, model, rgb, &why);
     }
-    let file = match ensure_pool_file(st, stock_map, rgb, key, mounted) {
+    let file = match ensure_pool_file(pools, stock_map, rgb, key, mounted) {
         Ok(p) => p,
         Err(why) => {
             crate::log(&format!("iris_native: pool build failed: {why}"));
-            st.again[actor_idx].lost(now, key);
+            actor_again.lost(now, key);
             return;
         }
     };
     if !mounted {
         if let Err(why) = engine_load_pool(base, &file, key) {
             crate::log(&format!("iris_native: pool mount failed: {why}"));
-            st.again[actor_idx].lost(now, key);
+            actor_again.lost(now, key);
             return;
         }
         if is_copy {
             crate::native_engine::note_preview_mount();
-        } else {
+        } else if kind == ActorKind::Player {
             crate::native_engine::reset_preview_mounts();
         }
     }
     let Some(entry) = tex_warm(base, key) else {
-        st.again[actor_idx].lost(now, key);
-        return refuse(is_copy, model, rgb, "the recoloured eye map did not stream in");
+        record_transient_loss(actor_again, now, key, kind, in_cutscene);
+        return refuse(kind, model, rgb, "the recoloured eye map did not stream in");
     };
     let Some(binding) = tex_bind(base, key) else {
         tex_unwarm(base, entry);
-        st.again[actor_idx].lost(now, key);
-        return refuse(is_copy, model, rgb, "the recoloured eye map could not be bound");
+        record_transient_loss(actor_again, now, key, kind, in_cutscene);
+        return refuse(kind, model, rgb, "the recoloured eye map could not be bound");
     };
-    let lease = if is_copy { &mut st.copy_lease } else { &mut st.player_lease };
     *lease = Lease {
         model,
         eye,
@@ -1808,6 +1920,92 @@ fn step_actor(
         next_check: Some(now + Duration::from_millis(80)),
         missing_until: None,
     };
+}
+
+/// Applies saved lead eye colours to non-player lead peds (partner lead, mirrors, and cutscene clones)
+/// using NPC-safe Way 1 material swaps. Restricted strictly to `LUCIA_MODEL` and `JASON_MODEL`.
+fn step_extras(st: &mut NativeState, base: usize, player_ped: usize, copy_ped: usize, in_cutscene: bool, load_gen: u64) {
+    let now = Instant::now();
+    // Immediately release any extra lease whose ped just became the active player or preview copy.
+    if st.extras.iter().any(|e| e.ped == player_ped || e.ped == copy_ped) {
+        let mut kept = Vec::with_capacity(st.extras.len());
+        for mut e in std::mem::take(&mut st.extras) {
+            if e.ped == player_ped || e.ped == copy_ped {
+                release_lease(base, &mut e.lease);
+            } else {
+                kept.push(e);
+            }
+        }
+        st.extras = kept;
+        st.extras_scan_at = None;
+    }
+
+    let saved_lucia = crate::eye_colour::saved_colour(LUCIA_MODEL);
+    let saved_jason = crate::eye_colour::saved_colour(JASON_MODEL);
+    if saved_lucia.is_none() && saved_jason.is_none() {
+        for mut e in std::mem::take(&mut st.extras) {
+            reset_lease(base, &mut e.lease);
+        }
+        return;
+    }
+
+    if st.extras_scan_at.is_none_or(|t| now >= t) {
+        st.extras_scan_at = Some(now + EXTRAS_SCAN_EVERY);
+        let mut wanted: Vec<(usize, u64, [u8; 3])> = Vec::with_capacity(MAX_EXTRAS);
+        for (model, rgb_opt) in [(LUCIA_MODEL, saved_lucia), (JASON_MODEL, saved_jason)] {
+            let Some(rgb) = rgb_opt else { continue };
+            for p in crate::preview_copy::peds_of_model(base, model) {
+                if p == 0 || p == player_ped || p == copy_ped || crate::preview_copy::is_our_ped(p) {
+                    continue;
+                }
+                if wanted.len() < MAX_EXTRAS && !wanted.iter().any(|w| w.0 == p) {
+                    wanted.push((p, model, rgb));
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(wanted.len());
+        for mut e in std::mem::take(&mut st.extras) {
+            if let Some(&(_, m, rgb)) = wanted.iter().find(|w| w.0 == e.ped) {
+                if e.model != m {
+                    reset_lease(base, &mut e.lease);
+                    e.again.reset();
+                    e.model = m;
+                }
+                e.rgb = rgb;
+                kept.push(e);
+            } else {
+                reset_lease(base, &mut e.lease);
+            }
+        }
+        for (p, m, rgb) in wanted {
+            if !kept.iter().any(|e| e.ped == p) {
+                kept.push(ExtraActor {
+                    ped: p,
+                    model: m,
+                    rgb,
+                    lease: Lease::default(),
+                    again: EyeAgain::default(),
+                });
+            }
+        }
+        st.extras = kept;
+    }
+
+    let NativeState { pools, extras, .. } = st;
+    for e in extras.iter_mut() {
+        step_lease(
+            pools,
+            &mut e.lease,
+            &mut e.again,
+            base,
+            e.ped,
+            Some((e.model, Some(e.rgb))),
+            None,
+            ActorKind::Extra,
+            in_cutscene,
+            load_gen,
+        );
+    }
 }
 
 // ----------------------------------------------------------------------------------------------- public API
@@ -1842,7 +2040,7 @@ pub(crate) fn mark_unloading() {
     UNLOADED.store(true, Release);
 }
 
-/// Script-thread tick: advances preview copy and live player BC7 iris leases and Jason Way 2 eye swaps.
+/// Script-thread tick: advances preview copy, live player, and partner/cutscene lead BC7 iris leases and Jason Way 2 eye swaps.
 pub fn tick() {
     if UNLOADED.load(Acquire) || crate::stopping() || !available() || FAULT.load(Acquire) {
         return;
@@ -1854,12 +2052,12 @@ pub fn tick() {
     let load_gen = LOAD_GEN.load(Acquire);
     let pending_reset = PENDING_LOAD_RESET.swap(false, AcqRel);
 
+    let menu_open = crate::preview_copy::WANT.load(Relaxed);
     let now_ms = crate::preview_copy::now_ms();
     if !pending_reset && now_ms < NEXT_TICK_MS.load(Relaxed) {
         return;
     }
-    NEXT_TICK_MS.store(now_ms + TICK_EVERY, Relaxed);
-    let menu_open = crate::preview_copy::WANT.load(Relaxed);
+    NEXT_TICK_MS.store(now_ms + if menu_open { TICK_EVERY_MENU } else { TICK_EVERY }, Relaxed);
     crate::native_engine::poll_preview_menu(menu_open);
 
     // Snapshot UI wants briefly and release `WANT` before touching `STATE`, disk, or engine locks.
@@ -1869,6 +2067,11 @@ pub fn tick() {
     if pending_reset {
         release_lease(base, &mut st.copy_lease);
         release_lease(base, &mut st.player_lease);
+        for mut e in std::mem::take(&mut st.extras) {
+            release_lease(base, &mut e.lease);
+        }
+        st.extras_scan_at = None;
+        st.was_in_cutscene = false;
         if st.way2.stock_binding != 0 {
             tex_unbind(base, st.way2.stock_binding);
             st.way2.stock_binding = 0;
@@ -1878,14 +2081,28 @@ pub fn tick() {
         st.way2.ask_after = None;
     }
 
+    let in_cutscene = crate::vise_link::cutscene_playing();
+    if in_cutscene != st.was_in_cutscene {
+        st.extras_scan_at = None;
+        if !in_cutscene {
+            // Cutscene just ended: clear retry delays so player & partner eyes rebind immediately.
+            st.again[0].reset();
+            for e in &mut st.extras {
+                e.again.reset();
+            }
+        }
+        st.was_in_cutscene = in_cutscene;
+    }
+
     let copy_ped = crate::preview_copy::COPY_PED.load(Acquire);
-    step_actor(&mut st, base, copy_ped, want.copy, want.copy_since, want.copy_gen, true, load_gen);
+    step_actor(&mut st, base, copy_ped, want.copy, want.copy_since, want.copy_gen, true, in_cutscene, load_gen);
     way2_step_actor(&mut st, base, copy_ped, want.copy, true, load_gen);
 
     if !menu_open {
         let player_ped = ptr(base + RVA_PLAYER_PED);
-        step_actor(&mut st, base, player_ped, want.player, want.player_since, want.player_gen, false, load_gen);
+        step_actor(&mut st, base, player_ped, want.player, want.player_since, want.player_gen, false, in_cutscene, load_gen);
         way2_step_actor(&mut st, base, player_ped, want.player, false, load_gen);
+        step_extras(&mut st, base, player_ped, copy_ped, in_cutscene, load_gen);
     }
 }
 
@@ -1898,12 +2115,44 @@ pub fn unload() {
     if let Ok(mut st) = STATE.try_lock() {
         let mut c = std::mem::take(&mut st.copy_lease);
         let mut p = std::mem::take(&mut st.player_lease);
+        let extras = std::mem::take(&mut st.extras);
         let sb = std::mem::replace(&mut st.way2.stock_binding, 0);
         drop(st);
         reset_lease(base, &mut c);
         reset_lease(base, &mut p);
+        for mut e in extras {
+            reset_lease(base, &mut e.lease);
+        }
         if sb != 0 {
             tex_unbind(base, sb);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_losses_during_copy_rebuilds_or_cutscenes_never_permanently_block() {
+        let t0 = Instant::now();
+        let mut copy_again = EyeAgain::default();
+        let mut cut_again = EyeAgain::default();
+        let mut live_again = EyeAgain::default();
+
+        for i in 0..20u64 {
+            let now = t0 + Duration::from_secs(i * 40);
+            record_transient_loss(&mut copy_again, now, 0x1234, ActorKind::Copy, false);
+            assert!(!copy_again.is_blocked(now + Duration::from_millis(200)), "copy must unblock after 150 ms");
+
+            record_transient_loss(&mut cut_again, now, 0x1234, ActorKind::Player, true);
+            assert!(!cut_again.is_blocked(now + Duration::from_millis(700)), "cutscene player must unblock after 600 ms");
+
+            record_transient_loss(&mut live_again, now, 0x1234, ActorKind::Player, false);
+        }
+        // Outside cutscenes, normal player still locks out after 8 permanent failures until reset.
+        assert!(live_again.is_blocked(t0 + Duration::from_secs(10_000)));
+        live_again.reset();
+        assert!(!live_again.is_blocked(t0 + Duration::from_secs(10_000)));
     }
 }

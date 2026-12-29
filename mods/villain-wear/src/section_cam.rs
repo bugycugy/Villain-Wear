@@ -69,6 +69,10 @@ pub fn set_lighting_preset(preset: cac_core::camera::StudioLighting) {
     // Release-publish colour & fill scale before intensity so camera threads Acquire-loading intensity see consistent lamps.
     CVL_KEY_INTENSITY.store(spec.key_intensity.to_bits(), Release);
     crate::noon::set_target_clock(preset.clock());
+    let cap = CAPTURE_CENTRED.load(Relaxed);
+    if CVL_ARMED.load(Acquire) || cap {
+        crate::studio_postfx::set_preset(CVL_ARMED.load(Acquire).then_some(preset), cap);
+    }
 }
 
 /// Active Studio Lighting preset.
@@ -186,6 +190,47 @@ static EASE: Mutex<Ease> = Mutex::new(Ease { h: 0.0, p: 0.0, d: 0.0, t: [0.0; 3]
 const EASE_K: f32 = 0.30;
 /// Set when the framed ped handle changes so `write_frame` snaps cleanly instead of gliding between models at the same spot.
 static SNAP_NEXT: AtomicBool = AtomicBool::new(false);
+/// Verified 1.0.2.1 `camFrame` cut flags (`Flag_HasCutPosition | Flag_HasCutOrientation` at `+0xA4`, low u16 of `m[41]`).
+/// Tested by `0x0087_4E80` (`test byte ptr [rdi+0xA4], 0x0C`) to clear viewport history (`vp+0x8A0` bit 3), matching
+/// `prev_view = cur_view` and resetting previous lens/FOV so camera cuts never smear TAA or motion blur.
+const CAM_FRAME_CUT_FLAGS: u16 = 0x000C;
+/// Queued on camera snaps (studio open, ped switch, far jump) and on studio close so the very next `S_CAM_TO_VIEW`
+/// hand-over sets `CAM_FRAME_CUT_FLAGS` for one frame.
+static CUT_PENDING: AtomicBool = AtomicBool::new(false);
+/// Set when we wrote `CAM_FRAME_CUT_FLAGS` into `FINAL_RVA`, so the following `S_CAM_TO_VIEW` clears our bits once.
+static CUT_BIT_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// Applies or clears `CAM_FRAME_CUT_FLAGS` in the low 16 bits of `m[41]` (`frame + 0xA4`), leaving the upper 16 bits
+/// and all other flag bits untouched. `from_view = true` (`S_CAM_TO_VIEW`) consumes `CUT_PENDING` once per rendered
+/// picture; `from_view = false` (`S_CAM_FINAL_SET`) mirrors a pending cut without consuming it so `S_CAM_TO_VIEW` sees it.
+fn apply_cut_flags(m: &mut [f32], from_view: bool) {
+    if m.len() <= 41 {
+        return;
+    }
+    let set_cut = if from_view {
+        if CUT_PENDING.swap(false, AcqRel) {
+            Some(true)
+        } else if CUT_BIT_WRITTEN.swap(false, AcqRel) {
+            Some(false)
+        } else {
+            None
+        }
+    } else if CUT_PENDING.load(Acquire) {
+        Some(true)
+    } else {
+        None
+    };
+    let Some(enable) = set_cut else { return };
+    let bits = m[41].to_bits();
+    let flags = (bits & 0xFFFF) as u16;
+    let next = if enable {
+        CUT_BIT_WRITTEN.store(true, Release);
+        flags | CAM_FRAME_CUT_FLAGS
+    } else {
+        flags & !CAM_FRAME_CUT_FLAGS
+    };
+    m[41] = f32::from_bits((bits & 0xFFFF_0000) | u32::from(next));
+}
 
 /// Frame-rate independent easing share (Modmee 0.43.7 `core/ease.hpp`: `1 - (1 - share)^(min(dt, 0.25) * 60)`).
 fn share_of(share: f32, dt_ms: u64) -> f32 {
@@ -406,20 +451,39 @@ fn cvl_try_draw(t: [f32; 3], h: f32, from_view: bool) {
 }
 
 unsafe extern "win64" fn frame_cb_common(frame: *mut f32, from_view: bool) {
-    if UNLOADING.load(Acquire) || !ON.load(Acquire) || frame.is_null() {
+    if UNLOADING.load(Acquire) || frame.is_null() {
+        return;
+    }
+    let on = ON.load(Acquire);
+    let return_cut = !on && from_view && CUT_PENDING.load(Acquire);
+    if !on && !return_cut {
         return;
     }
     BUSY.fetch_add(1, AcqRel);
     let _busy = BusyGuard;
-    if UNLOADING.load(Acquire) || !ON.load(Acquire) {
+    if UNLOADING.load(Acquire) {
+        return;
+    }
+    let on = ON.load(Acquire);
+    if !on && !(from_view && CUT_PENDING.load(Acquire)) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let _ = crate::guard::guarded(|| {
             // SAFETY: the game's final camera frame (at least 0x2c floats, Modmee reads that many), ours to change here.
             let m = unsafe { std::slice::from_raw_parts_mut(frame, 0x2c) };
-            if let Some((t, h)) = write_frame(m) {
-                cvl_try_draw(t, h, from_view);
+            if on {
+                if let Some((t, h)) = write_frame(m) {
+                    apply_cut_flags(m, from_view);
+                    cvl_try_draw(t, h, from_view);
+                }
+            } else if CUT_PENDING.swap(false, AcqRel) && m.len() > 41 {
+                // Studio just closed: mark one returning gameplay frame as a camera cut without touching gameplay
+                // transform/lens; the game's own camera copy overwrites FINAL_RVA on the next gameplay frame.
+                CUT_BIT_WRITTEN.store(false, Release);
+                let bits = m[41].to_bits();
+                let next = ((bits & 0xFFFF) as u16) | CAM_FRAME_CUT_FLAGS;
+                m[41] = f32::from_bits((bits & 0xFFFF_0000) | u32::from(next));
             }
         });
     });
@@ -450,6 +514,9 @@ fn write_frame(m: &mut [f32]) -> Option<([f32; 3], f32)> {
         let dt_ms = ms.saturating_sub(e.last_ms);
         let far_jump = (0..3).map(|i| (wt[i] - e.t[i]).powi(2)).sum::<f32>() >= 1.0;
         let snap = !e.primed || dt_ms > 400 || far_jump || SNAP_NEXT.swap(false, Relaxed);
+        if snap {
+            CUT_PENDING.store(true, Release);
+        }
         if !snap && ms <= e.last_ms {
             LAST_WRITE_MS.store(ms, Relaxed);
             (e.h, e.p, e.d, e.t)
@@ -654,7 +721,10 @@ fn install(base: usize) -> Result<(), String> {
 pub fn unload() {
     UNLOADING.store(true, Release);
     ON.store(false, Release);
+    CUT_PENDING.store(false, Release);
+    CUT_BIT_WRITTEN.store(false, Release);
     CVL_ARMED.store(false, Release);
+    crate::studio_postfx::set_preset(None, false);
     CVL_FN.store(0, Release);
     HOOKED.store(2, Release);
     clear_live_pose();
@@ -1049,8 +1119,11 @@ pub fn hold(on: bool) {
 
 /// Save load starting: immediately disable `ON` and `HOLD` and clear all per-session camera/pose/aim/turntable caches.
 pub fn on_save_load() {
-    ON.store(false, Release);
+    if ON.swap(false, Release) {
+        CUT_PENDING.store(true, Release);
+    }
     CVL_ARMED.store(false, Release);
+    crate::studio_postfx::set_preset(None, false);
     CVL_LAST_LIT_MS.store(0, Relaxed);
     CVL_LAST_VIEW_LIT_MS.store(0, Relaxed);
     HOLD.store(false, Release);
@@ -1273,7 +1346,9 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     let want = view_from(raw_view).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
     if want.is_none() && (target.is_none() || raw_view == 255) {
         CVL_ARMED.store(false, Release);
+        crate::studio_postfx::set_preset(None, false);
         if ON.swap(false, Relaxed) {
+            CUT_PENDING.store(true, Release);
             LAST_VIEW.store(255, Relaxed);
             TURNTABLE_LOCKED.store(false, Relaxed);
         }
@@ -1290,6 +1365,7 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     // hook is off, refused, or has not lit a picture in the last 250 ms. In `World` mode (`key_intensity <= 0.0`) both
     // paths skip drawing while keeping `CVL_ARMED` live so switching back to a lit preset responds on the next frame.
     let want_lamps = (target.is_some() || ON.load(Relaxed)) && raw_view != 255 && !GAME_CAMERA.load(Relaxed) && settings.on(cac_core::menu_settings::STUDIO_LIGHTS);
+    crate::studio_postfx::set_preset(want_lamps.then(lighting_preset), CAPTURE_CENTRED.load(Relaxed));
     if want_lamps {
         cvl_init_once(base);
         CVL_TLS_SLOT.store(crate::preview_copy::tls_slot(), Release);
@@ -1311,7 +1387,9 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
         return;
     }
     let (Some(view), Some(h)) = (want, target) else {
-        ON.store(false, Relaxed);
+        if ON.swap(false, Relaxed) {
+            CUT_PENDING.store(true, Release);
+        }
         LAST_VIEW.store(255, Relaxed);
         TURNTABLE_LOCKED.store(false, Relaxed);
         clear_live_pose();
@@ -1337,7 +1415,9 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
         return;
     }
     let Some(f) = crate::cam_frame::framing(h, view) else {
-        ON.store(false, Release);
+        if ON.swap(false, Release) {
+            CUT_PENDING.store(true, Release);
+        }
         clear_live_pose();
         return;
     };
@@ -1357,6 +1437,10 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     if ped_changed {
         OVERRIDE.store(255, Relaxed);
         SNAP_NEXT.store(true, Relaxed);
+        let copy_ped = crate::preview_copy::COPY_PED.load(Acquire);
+        if copy_ped != 0 {
+            crate::ped_history::reset_ped(base, copy_ped);
+        }
         clear_live_pose();
     }
     if (shown != view as u8 || turned || ovr_changed || ped_changed) && !KEEP_ORBIT.swap(false, Relaxed) {
@@ -1392,15 +1476,24 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
         }
         let base_head = ld(&TURNTABLE_BASE);
         let ch = (base_head + ld(&USER_CAM_YAW)).rem_euclid(std::f32::consts::TAU);
-        if crate::preview_copy::COPY_PED.load(Acquire) != 0 {
+        let copy_ped = crate::preview_copy::COPY_PED.load(Acquire);
+        if copy_ped != 0 {
             let view_off = f.head - f.front;
             let ped_heading = (base_head - std::f32::consts::FRAC_PI_2 - view_off - user_yaw).rem_euclid(std::f32::consts::TAU);
-            let need = LAST_PED_HEAD
-                .lock()
-                .ok()
-                .is_none_or(|lp| lp.is_none_or(|(lh, la)| lh != h || (la - ped_heading).abs() > 1e-4));
+            let prev_head = LAST_PED_HEAD.lock().ok().and_then(|lp| *lp);
+            let need = prev_head.is_none_or(|(lh, la)| lh != h || (la - ped_heading).abs() > 1e-4);
             if need {
+                let big_turn = prev_head.is_some_and(|(lh, la)| {
+                    if lh != h {
+                        return true;
+                    }
+                    let d = (ped_heading - la + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                    d.abs() >= std::f32::consts::FRAC_PI_4
+                });
                 let _ = crate::vise_link::invoke(SET_ENTITY_HEADING, &[h.0, h.1, u64::from(ped_heading.to_bits())]);
+                if big_turn {
+                    crate::ped_history::reset_ped(base, copy_ped);
+                }
                 if let Ok(mut lp) = LAST_PED_HEAD.lock() {
                     *lp = Some((h, ped_heading));
                 }
@@ -1653,5 +1746,36 @@ mod tests {
         orbit_reset();
         assert_eq!(ld(&USER_CAM_YAW), 0.0);
         assert_eq!(ld(&USER_YAW), 0.0);
+    }
+
+    #[test]
+    fn cut_flags_set_on_snap_preserve_upper_bits_and_clear_next_frame() {
+        CUT_PENDING.store(false, Release);
+        CUT_BIT_WRITTEN.store(false, Release);
+        let mut m = [0.0f32; 0x2c];
+        // Populate upper 16 bits and an unrelated lower flag bit (0x0001) to prove only 0x000C is touched.
+        m[41] = f32::from_bits(0xABCD_0001);
+
+        // No cut pending: untouched.
+        apply_cut_flags(&mut m, true);
+        assert_eq!(m[41].to_bits(), 0xABCD_0001);
+
+        // Pending cut: S_CAM_FINAL_SET mirrors 0x000C without consuming CUT_PENDING.
+        CUT_PENDING.store(true, Release);
+        apply_cut_flags(&mut m, false);
+        assert_eq!(m[41].to_bits(), 0xABCD_000D);
+        assert!(CUT_PENDING.load(Acquire));
+
+        // S_CAM_TO_VIEW consumes CUT_PENDING and keeps 0x000C for this rendered picture.
+        m[41] = f32::from_bits(0xABCD_0001);
+        apply_cut_flags(&mut m, true);
+        assert_eq!(m[41].to_bits(), 0xABCD_000D);
+        assert!(!CUT_PENDING.load(Acquire));
+        assert!(CUT_BIT_WRITTEN.load(Acquire));
+
+        // Next rendered picture (smooth frame): clears only 0x000C, preserves upper bits and 0x0001.
+        apply_cut_flags(&mut m, true);
+        assert_eq!(m[41].to_bits(), 0xABCD_0001);
+        assert!(!CUT_BIT_WRITTEN.load(Acquire));
     }
 }

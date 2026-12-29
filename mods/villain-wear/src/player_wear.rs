@@ -185,10 +185,50 @@ const HAIR_COLOUR_SLOT: u32 = 0x83BC_550A;
 /// used to suppress false in-game salon hair-dye detection during `OUR_HAIR_DRESS_GRACE_MS`.
 static LAST_OUR_HAIR_DRESS_MS: AtomicU64 = AtomicU64::new(0);
 const OUR_HAIR_DRESS_GRACE_MS: u64 = 4_000;
+/// Tracks cutscene entry/exit so cutscene outfits (e.g. story/Moses cutscenes) never masquerade as
+/// an in-game salon hair dye on the first post-cutscene tick.
+static SAW_CUTSCENE: AtomicBool = AtomicBool::new(false);
+static LAST_CUTSCENE_END_MS: AtomicU64 = AtomicU64::new(0);
+const CUTSCENE_HAIR_GRACE_MS: u64 = 5_000;
 
 fn note_our_hair_dress() {
     LAST_OUR_HAIR_DRESS_MS.store(crate::preview_copy::now_ms(), Release);
     crate::hair_colour::note_player_dressed();
+}
+
+/// Latches `SAW_CUTSCENE` on cutscene entry (clearing `LAST_HAIR_COL`), keeps it latched across
+/// post-cutscene fadeouts (`why_blocked.is_some()`), and on exit clears `LAST_HAIR_COL` and starts
+/// the post-cutscene `CUTSCENE_HAIR_GRACE_MS` window.
+fn observe_cutscene_for_hair(now: u64, why_blocked: Option<&str>, cutscene_flag: bool) {
+    let in_cut = cutscene_flag || why_blocked == Some("cutscene");
+    if in_cut {
+        if !SAW_CUTSCENE.swap(true, AcqRel) {
+            if let Ok(mut g) = LAST_HAIR_COL.lock() {
+                *g = None;
+            }
+        }
+        LAST_CUTSCENE_END_MS.store(now, Release);
+    } else if why_blocked.is_none() && SAW_CUTSCENE.swap(false, AcqRel) {
+        if let Ok(mut g) = LAST_HAIR_COL.lock() {
+            *g = None;
+        }
+        LAST_CUTSCENE_END_MS.store(now, Release);
+        crate::hair_colour::note_player_dressed();
+    }
+}
+
+/// True while a cutscene is active or within `CUTSCENE_HAIR_GRACE_MS` after returning from one.
+pub(crate) fn in_cutscene_hair_grace() -> bool {
+    in_cutscene_hair_grace_at(
+        crate::vise_link::cutscene_playing(),
+        SAW_CUTSCENE.load(Acquire),
+        crate::preview_copy::now_ms(),
+        LAST_CUTSCENE_END_MS.load(Acquire),
+    )
+}
+
+fn in_cutscene_hair_grace_at(cutscene_flag: bool, saw_cutscene: bool, now_ms: u64, last_end_ms: u64) -> bool {
+    cutscene_flag || saw_cutscene || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < CUTSCENE_HAIR_GRACE_MS)
 }
 /// Live outfit captured before a Protagonist Swap menu trial (`pswap_trial_begin`), per lead (`0` Lucia, `1` Jason),
 /// so closing with "Just exit" or Reset restores what the player actually wore before trying another character instead
@@ -919,7 +959,10 @@ fn live_hair_tick() {
         LIVE_HAIR_WATCH_NEXT_MS.store(now + 500, Relaxed);
     }
     let Some(me) = player() else { return };
-    if blocked(me).is_some() {
+    let now_ms = crate::preview_copy::now_ms();
+    let why_blocked = blocked(me);
+    observe_cutscene_for_hair(now_ms, why_blocked, crate::vise_link::cutscene_playing());
+    if why_blocked.is_some() {
         return;
     }
     let Some(worn) = live_worn_items() else { return };
@@ -963,7 +1006,9 @@ fn live_hair_tick() {
                 if !lock_wear {
                     save_hairstyle_for(model, Some((pick.0, var)));
                     let _ = crate::dress_gate::update_item_var(lead_index(model), pick.0, var);
-                    if crate::preview_copy::now_ms().saturating_sub(LAST_OUR_HAIR_DRESS_MS.load(Acquire)) >= OUR_HAIR_DRESS_GRACE_MS {
+                    if crate::preview_copy::now_ms().saturating_sub(LAST_OUR_HAIR_DRESS_MS.load(Acquire)) >= OUR_HAIR_DRESS_GRACE_MS
+                        && !in_cutscene_hair_grace()
+                    {
                         title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
                     }
                 } else {
@@ -1101,6 +1146,8 @@ pub fn on_save_load() {
     if let Ok(mut g) = LAST_HAIR_COL.lock() {
         *g = None;
     }
+    SAW_CUTSCENE.store(false, Release);
+    LAST_CUTSCENE_END_MS.store(0, Release);
     note_our_hair_dress();
     clear_pswap_trial();
     crate::face_swap::on_save_load();
@@ -1381,17 +1428,27 @@ fn hair_colour_changed(prev: &mut Option<(u64, u32, [u32; 8])>, key: u64, item: 
 }
 
 /// Pure gate for `kept_look_tick`'s live `0x83BC_550A` hair-colour watcher: only fires `title_dyed_hair`
-/// when settled, `Keep Wear look` is off, the menu is closed, outside `OUR_HAIR_DRESS_GRACE_MS`, and
-/// `hair_colour_changed` observed a prior dye change on the same `hair_key`.
+/// when settled, `Keep Wear look` is off, the menu is closed, not on a story/mission outfit switch,
+/// outside cutscene and `OUR_HAIR_DRESS_GRACE_MS` windows, and `hair_colour_changed` observed a prior
+/// dye change on the same `hair_key`.
+#[allow(clippy::too_many_arguments)]
 fn live_hair_col_triggers_title_dye(
     settled: bool,
     lock_wear: bool,
     menu_open: bool,
+    story_changed: bool,
+    cutscene_grace: bool,
     now_ms: u64,
     last_our_dress_ms: u64,
     changed_from: Option<u32>,
 ) -> Option<u32> {
-    if !settled || lock_wear || menu_open || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS {
+    if !settled
+        || lock_wear
+        || menu_open
+        || story_changed
+        || cutscene_grace
+        || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS
+    {
         return None;
     }
     changed_from
@@ -1399,16 +1456,24 @@ fn live_hair_col_triggers_title_dye(
 
 /// Pure gate for `kept_look_tick`'s `change.changed` hair-colour check: only fires `title_dyed_hair`
 /// when `had` already contained a `Hair Color` item, `pieces` replaced it with a different `Hair Color`
-/// item, the menu is closed, and we are outside `OUR_HAIR_DRESS_GRACE_MS`.
+/// item, the menu is closed, not on a story/mission outfit switch, and outside cutscene and
+/// `OUR_HAIR_DRESS_GRACE_MS` windows.
+#[allow(clippy::too_many_arguments)]
 fn kept_change_triggers_title_dye(
     had: &[u32],
     pieces: &[(u32, u32)],
     menu_open: bool,
+    story_changed: bool,
+    cutscene_grace: bool,
     now_ms: u64,
     last_our_dress_ms: u64,
     dyed: impl Fn(&u32) -> bool,
 ) -> bool {
-    if menu_open || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS {
+    if menu_open
+        || story_changed
+        || cutscene_grace
+        || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS
+    {
         return false;
     }
     had.iter().any(|h| dyed(h)) && pieces.iter().any(|p| !had.contains(&p.0) && dyed(&p.0))
@@ -1447,12 +1512,18 @@ fn kept_look_tick() {
         PSWAP_REVERT_WAIT_MS[lead_idx].store(0, Release);
         PSWAP_REVERT_DUE[lead_idx].store(true, Release);
     }
+    if crate::vise_link::cutscene_playing() {
+        observe_cutscene_for_hair(now, Some("cutscene"), true);
+        return;
+    }
     if now < KEPT_NEXT_MS.load(Relaxed) {
         return;
     }
     KEPT_NEXT_MS.store(now + 500, Relaxed);
     let Some(me) = player() else { return };
-    if blocked(me).is_some() {
+    let why_blocked = blocked(me);
+    observe_cutscene_for_hair(now, why_blocked, false);
+    if why_blocked.is_some() {
         return;
     }
     let b = base();
@@ -1485,6 +1556,15 @@ fn kept_look_tick() {
     // Watch live `0x83BC_550A` hair-colour changes independently of `with_kept`, so picking ANY salon hair colour
     // clears custom "Any colour" dye even with no saved kept look or when re-picking a colour already in `had`.
     let kept_opt = with_kept(|l| l.iter().find(|k| k.key == key).cloned());
+    let story = if lock_wear {
+        false
+    } else {
+        match (kept_opt.as_ref(), story_outfit(male)) {
+            (Some(look), s) if s != 0 => s != look.story,
+            _ => false,
+        }
+    };
+    let cutscene_grace = in_cutscene_hair_grace();
     let settled_for_hair_col = kept_opt.is_none() || KEPT_DONE.load(Relaxed) == key;
     if let Some(slots) = slots_opt.as_deref() {
         if let Some(hc) = slots.iter().find(|s| {
@@ -1499,6 +1579,8 @@ fn kept_look_tick() {
                 settled_for_hair_col,
                 lock_wear,
                 crate::preview_copy::WANT.load(Relaxed),
+                story,
+                cutscene_grace,
                 now,
                 LAST_OUR_HAIR_DRESS_MS.load(Acquire),
                 changed_from,
@@ -1520,14 +1602,6 @@ fn kept_look_tick() {
     if look.pieces.len() != prev_len {
         save_kept(key, Some(look.clone()), "gender_hygiene");
     }
-    let story = if lock_wear {
-        false
-    } else {
-        match story_outfit(male) {
-            0 => false,
-            s => s != look.story,
-        }
-    };
     let Ok(mut watch) = KEPT_WATCH.lock() else { return };
     let watch = watch.get_or_insert_with(Default::default);
     if KEPT_DONE.load(Relaxed) != key && watch.key != key {
@@ -1617,6 +1691,8 @@ fn kept_look_tick() {
             &had,
             &pieces,
             crate::preview_copy::WANT.load(Relaxed),
+            story,
+            cutscene_grace,
             now,
             LAST_OUR_HAIR_DRESS_MS.load(Acquire),
             dyed,
@@ -3372,18 +3448,20 @@ mod tests {
         let had = [0x1111_1111, 0x2222_2222];
         let pieces = [(0x1111_1111, 1), (0x2222_2222, 1), (stock_a, 1)];
         assert!(
-            !kept_change_triggers_title_dye(&had, &pieces, false, 10_000, 0, dyed),
+            !kept_change_triggers_title_dye(&had, &pieces, false, false, false, 10_000, 0, dyed),
             "stock hair colour appearing when had had none must never wipe custom Any Colour"
         );
 
         // Even when `had` had stock_a, same item does not trigger
         let had_with_a = [0x1111_1111, stock_a];
-        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces, false, 10_000, 0, dyed));
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces, false, false, false, 10_000, 0, dyed));
 
         // Replacing stock_a -> stock_b is suppressed while menu is open or within 4000 ms grace window
         let pieces_b = [(0x1111_1111, 1), (stock_b, 1)];
-        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, true, 10_000, 0, dyed), "menu open");
-        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, false, 10_000, 7_000, dyed), "within 4000 ms grace");
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, true, false, false, 10_000, 0, dyed), "menu open");
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, false, false, false, 10_000, 7_000, dyed), "within 4000 ms grace");
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, false, true, false, 10_000, 0, dyed), "story outfit switch");
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, false, false, true, 10_000, 0, dyed), "cutscene grace");
     }
 
     #[test]
@@ -3400,18 +3478,49 @@ mod tests {
         let changed = hair_colour_changed(&mut last, cal_key, dye_b, w);
         assert_eq!(changed, Some(dye_a));
 
-        // Suppressed during 4000 ms post-Wear/PSwap grace window, menu open, lock_wear, or unsettled
-        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, 10_000, 6_001, changed), None, "inside grace");
-        assert_eq!(live_hair_col_triggers_title_dye(true, false, true, 10_000, 0, changed), None, "menu open");
-        assert_eq!(live_hair_col_triggers_title_dye(true, true, false, 10_000, 0, changed), None, "lock_wear");
-        assert_eq!(live_hair_col_triggers_title_dye(false, false, false, 10_000, 0, changed), None, "unsettled");
+        // Suppressed during 4000 ms post-Wear/PSwap grace window, menu open, lock_wear, story switch, cutscene grace, or unsettled
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, false, false, 10_000, 6_001, changed), None, "inside grace");
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, true, false, false, 10_000, 0, changed), None, "menu open");
+        assert_eq!(live_hair_col_triggers_title_dye(true, true, false, false, false, 10_000, 0, changed), None, "lock_wear");
+        assert_eq!(live_hair_col_triggers_title_dye(false, false, false, false, false, 10_000, 0, changed), None, "unsettled");
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, true, false, 10_000, 0, changed), None, "story outfit switch");
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, false, true, 10_000, 0, changed), None, "cutscene grace");
 
-        // Fires cleanly at/after 4000 ms grace window when settled, unlocked, menu closed
-        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, 10_000, 6_000, changed), Some(dye_a));
+        // Fires cleanly at/after 4000 ms grace window when settled, unlocked, menu closed, not story/cutscene
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, false, false, 10_000, 6_000, changed), Some(dye_a));
 
         // Kept-look diff check also fires cleanly when prior dye A is replaced by dye B outside grace window
         let had = [0x1111_1111, dye_a];
         let pieces = [(0x1111_1111, 1), (dye_b, 1)];
-        assert!(kept_change_triggers_title_dye(&had, &pieces, false, 10_000, 6_000, dyed));
+        assert!(kept_change_triggers_title_dye(&had, &pieces, false, false, false, 10_000, 6_000, dyed));
+    }
+
+    #[test]
+    fn cutscene_exit_clears_last_hair_col_and_holds_grace_across_fade() {
+        let _pw_guard = PW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SAW_CUTSCENE.store(false, Release);
+        LAST_CUTSCENE_END_MS.store(0, Release);
+        *LAST_HAIR_COL.lock().unwrap() = Some((cac_core::JASON_KEY, 0x111, [1; 8]));
+
+        // Cutscene begins: clears LAST_HAIR_COL and latches SAW_CUTSCENE.
+        observe_cutscene_for_hair(10_000, Some("cutscene"), true);
+        assert!(SAW_CUTSCENE.load(Acquire));
+        assert!(LAST_HAIR_COL.lock().unwrap().is_none());
+        assert!(in_cutscene_hair_grace_at(true, true, 10_500, 10_000));
+
+        // Cutscene ends into a black fadeout: SAW_CUTSCENE stays latched until unblocked.
+        observe_cutscene_for_hair(12_000, Some("screen_faded"), false);
+        assert!(SAW_CUTSCENE.load(Acquire));
+
+        // Screen fades back in: SAW_CUTSCENE clears, LAST_HAIR_COL clears, and 5 s grace begins at 13_000.
+        *LAST_HAIR_COL.lock().unwrap() = Some((cac_core::JASON_KEY, 0x222, [2; 8]));
+        observe_cutscene_for_hair(13_000, None, false);
+        assert!(!SAW_CUTSCENE.load(Acquire));
+        assert!(LAST_HAIR_COL.lock().unwrap().is_none());
+        assert_eq!(LAST_CUTSCENE_END_MS.load(Acquire), 13_000);
+        assert!(in_cutscene_hair_grace_at(false, false, 17_999, 13_000));
+        assert!(!in_cutscene_hair_grace_at(false, false, 18_000, 13_000));
+
+        LAST_CUTSCENE_END_MS.store(0, Release);
     }
 }

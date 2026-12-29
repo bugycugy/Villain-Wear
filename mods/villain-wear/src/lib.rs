@@ -68,6 +68,8 @@ mod target_logic;
 mod kero_npc;
 mod kero_npc_logic;
 mod section_cam;
+mod studio_postfx;
+mod ped_history;
 mod body_shape;
 mod size_guard;
 mod hair_hit;
@@ -540,6 +542,7 @@ impl NativeMod for VillainWearMod {
         frame::unload();
         pswap::unload();
         section_cam::unload();
+        studio_postfx::unload();
         item_alias::unload();
         item_tables::unload();
         fur_copies::unload();
@@ -788,7 +791,7 @@ mod unload_parity_tests {
         const LINUX_FULL_UNLOADS: &[&str] = &[
             "addon_host", "mat_override", "pack_hold", "add_items", "eye_save_guard", "face_mesh",
             "face_sculpt", "freeform_tattoo", "tattoo_shops", "hair_hit", "hair_shape", "grillz", "mesh_patch", "garment_rgb", "frame", "pswap",
-            "section_cam", "item_alias", "item_tables", "fur_copies", "skin_tone", "lead_inventory",
+            "section_cam", "studio_postfx", "item_alias", "item_tables", "fur_copies", "skin_tone", "lead_inventory",
             "tattoo_stack", "world_freeze", "preview_copy", "truekeys_compat",
         ];
         let unloads = |src: &str| -> Vec<String> {

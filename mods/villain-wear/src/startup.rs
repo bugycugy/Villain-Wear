@@ -46,6 +46,7 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     // hooks of the studio camera and the face sculpt are placed now, with the title still starting: placed at the first
     // menu opening they held the script thread 83 ms and 43 ms (owner 12-18)
     crate::section_cam::place_early(game);
+    crate::studio_postfx::place_early(game);
     crate::face_sculpt::place_early(game);
     crate::lead_inventory::place_early(game);
     crate::tattoo_stack::place_early(game);

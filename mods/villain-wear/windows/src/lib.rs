@@ -103,6 +103,10 @@ mod kero_npc;
 mod kero_npc_logic;
 #[path = "../../src/section_cam.rs"]
 mod section_cam;
+#[path = "../../src/studio_postfx.rs"]
+mod studio_postfx;
+#[path = "../../src/ped_history.rs"]
+mod ped_history;
 #[path = "../../src/skin_tone.rs"]
 mod skin_tone;
 #[path = "../../src/title_pause.rs"]
@@ -397,6 +401,7 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, reserved: *m
         hair_shape::mark_unloading();
         freeform_tattoo::mark_unloading();
         tattoo_shops::mark_unloading();
+        studio_postfx::mark_unloading();
         tex_native::set_enabled(false);
         vise_link::mark_unloading();
         world_freeze::unload();

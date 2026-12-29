@@ -2438,12 +2438,14 @@ fn dress_gate(regs: &mut Regs) {
             }
         }
         None => {
+            let in_cutscene = crate::vise_link::cutscene_playing();
             if let Ok(mut q) = GATE_PENDING.try_lock() {
                 if q.len() < 8 && !q.iter().any(|e| e.0 == key) {
-                    q.push((key, Sixteen(look), seen));
+                    q.push((key, Sixteen(look), seen, in_cutscene));
                     GATE_PENDING_NONEMPTY.store(true, Release);
                 } else if let Some(e) = q.iter_mut().find(|e| e.0 == key) {
                     e.2 = seen;
+                    e.3 |= in_cutscene;
                     GATE_PENDING_NONEMPTY.store(true, Release);
                 }
             }
@@ -2626,10 +2628,12 @@ pub(crate) fn gate_make_pending() {
         return;
     }
     let policy = gl::GatePolicy { lock_wear };
-    for (key, asked, seen) in queued {
+    let now_cutscene = crate::vise_link::cutscene_playing();
+    for (key, asked, seen, queued_in_cutscene) in queued {
         if (key.2 & 0xff) != played as u32 || key.3 != generation {
             continue; // another lead or superseded set: ignored
         }
+        let suppress_title_dye = queued_in_cutscene || now_cutscene || crate::player_wear::in_cutscene_hair_grace();
         let (id, filed) = (key.0, key.1);
         let record = |ptr: usize, clothes: Vec<gl::Piece>| {
             if let Ok(mut m) = GATE_MADE.try_lock() {
@@ -2668,7 +2672,7 @@ pub(crate) fn gate_make_pending() {
             }
         }
         let gl::Verdict::Replace(mut list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
-            if set.title_changed_hair_colour(&game, None, policy) {
+            if !suppress_title_dye && set.title_changed_hair_colour(&game, None, policy) {
                 crate::player_wear::title_dyed_hair(played == 1);
             }
             let game_clothes = clothes(&game);
@@ -2683,7 +2687,7 @@ pub(crate) fn gate_make_pending() {
         if !lead_wears_other(played) && crate::body_mesh::lead_on_own_body(played) {
             crate::body_mesh::overlay_body_mesh_nonblocking(played, &mut list);
         }
-        if set.title_changed_hair_colour(&game, Some(&list), policy) {
+        if !suppress_title_dye && set.title_changed_hair_colour(&game, Some(&list), policy) {
             crate::player_wear::title_dyed_hair(played == 1);
         }
         // the made look depends on the outfit asked and on what goes on with it
@@ -2802,8 +2806,8 @@ fn worn_hash_of(clothes: &[crate::dress_gate_logic::Piece]) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
-/// Outfits the hook saw that are not made yet: ((asked id, filed, lead, generation, worn_hash), look bytes, dress count).
-static GATE_PENDING: Mutex<Vec<((u32, u32, u32, u32, u32), Sixteen, u32)>> = Mutex::new(Vec::new());
+/// Outfits the hook saw that are not made yet: ((asked id, filed, lead, generation, worn_hash), look bytes, dress count, in_cutscene).
+static GATE_PENDING: Mutex<Vec<((u32, u32, u32, u32, u32), Sixteen, u32, bool)>> = Mutex::new(Vec::new());
 static GATE_PENDING_NONEMPTY: AtomicBool = AtomicBool::new(false);
 /// Made looks by (asked id, filed, lead, generation, worn_hash) -> (made look ptr or 0, resulting clothes).
 static GATE_MADE: Mutex<Vec<((u32, u32, u32, u32, u32), usize, Vec<crate::dress_gate_logic::Piece>)>> = Mutex::new(Vec::new());
