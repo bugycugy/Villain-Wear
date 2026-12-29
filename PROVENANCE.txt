@@ -6,8 +6,8 @@ mods/villain-wear/NOTICE-Z-ROX.md, THIRD-PARTY-LICENSES.txt, RUST-STD-COPYRIGHT.
 Source revision
   repository   : the author's fork of PengVIn (https://github.com/lobomfz/PengVIn).
                  The commit is not pushed to that repository; this archive is its published form.
-  commit       : 05222835b0af8d6a603ca315ba0abae8ee346095
-  subject      : release: Villain Wear 0.2.6-beta.2 (Sims 4 sculpt, salon hair swatches, NPC morph fix, cross-body hair, stability)
+  commit       : 25fb8b230d8758da262bdb2b03cecffab5ad1e33
+  subject      : fix(ui): fix APPLY SCOPE label height and balance Looks action rows across UI scales
   this archive : git archive of that commit, paths mods/villain-wear, crates/pengvin-mod, LICENSE,
                  rust-toolchain.toml, rustfmt.toml, clippy.toml; plus the files listed under
                  "Added for publication".
@@ -22,7 +22,7 @@ Binaries this corresponds to (GitHub release v0.2.6-beta.2 of Villain-GH/Villain
           Built from the tag by .github/workflows/ci.yml, x86-64-v2. Its checksum is in the release's
           SHA256SUMS-Linux.txt, and `gh attestation verify` shows where it was built.
   Windows Villain-Wear-v0.2.6-beta.2.zip : villain-wear.dll (also attached on its own)
-          sha256 62f3f11b83bd4dea21106bcf21af2515bf1043c065b13c6c1ce3bbc2af3540ef
+          sha256 30a0c1bf4574f505f8cf476a9b891cf565a20e4b919a05084ae4f8a23d46153c
           Built from the commit with mods/villain-wear/windows/build.sh (output cac_menu.dll,
           renamed villain-wear.dll).
 

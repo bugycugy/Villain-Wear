@@ -493,6 +493,92 @@ pub fn commit_wear(lead: usize) -> bool {
     true
 }
 
+/// Reverts any un-worn menu edits (`trial` and `kept`) back to each lead's committed `worn` look.
+/// Only bumps `rev` when at least one lead's `kept` actually changed so the preview copy refreshes immediately.
+pub fn revert_unworn_all() {
+    let mut g = lock();
+    g.trial = None;
+    let mut kept_changed = false;
+    for l in &mut g.leads {
+        if l.kept != l.worn {
+            l.kept = l.worn;
+            kept_changed = true;
+        }
+    }
+    if kept_changed {
+        g.rev += 1;
+    }
+}
+
+/// What the panel/card shows for `lead`: the active trial for `lead`, else `lead`'s kept look.
+pub fn shown_for(lead: usize) -> Spec {
+    if lead >= LEADS {
+        return empty_spec();
+    }
+    let g = lock();
+    match g.trial {
+        Some((tl, s)) if tl == lead => s,
+        _ => g.leads[lead].kept,
+    }
+}
+
+/// UI: commits `trial` into `kept` when the active trial belongs to `lead`. False: nothing to keep for `lead`.
+pub fn ui_keep_for(lead: usize) -> bool {
+    if lead >= LEADS {
+        return false;
+    }
+    let mut g = lock();
+    let Some((tl, s)) = g.trial else { return false };
+    if tl != lead {
+        return false;
+    }
+    g.trial = None;
+    if g.leads[tl].kept == s {
+        return false;
+    }
+    g.leads[tl].kept = s;
+    g.rev += 1;
+    true
+}
+
+/// UI (picking a Hair Color / Beard Color card): turns off custom "Any colour" for `target` on `lead`
+/// in both `kept` and any active `trial` for `lead`. Bumps `rev` and returns `true` if either was on.
+pub fn ui_clear_target_for_card(lead: usize, target: usize) -> bool {
+    if lead >= LEADS || target >= TARGETS {
+        return false;
+    }
+    let mut g = lock();
+    let mut changed = false;
+    if g.leads[lead].kept[target].on {
+        g.leads[lead].kept[target].on = false;
+        changed = true;
+    }
+    if let Some((tl, s)) = &mut g.trial {
+        if *tl == lead && s[target].on {
+            s[target].on = false;
+            changed = true;
+        }
+    }
+    if changed {
+        g.rev += 1;
+    }
+    changed
+}
+
+/// Whether the edited lead (or `lead` when `edit_lead` is `None`) has un-worn hair colour changes
+/// compared to its committed `worn` look.
+pub fn has_unworn_for(lead: usize) -> bool {
+    let g = lock();
+    let l = g.edit_lead.unwrap_or(lead);
+    if l >= LEADS {
+        return false;
+    }
+    match g.trial {
+        Some((tl, s)) if tl == l => s != g.leads[l].worn,
+        _ => g.leads[l].kept != g.leads[l].worn,
+    }
+}
+
 // ------------------------------------------------------------------------------------------ the game's tables
 
 /// The title gave the lead another hair colour (a salon, a mirror): the menu's hair colour no longer covers it. True
@@ -968,9 +1054,11 @@ mod tests {
         assert_eq!(lead_of_model(1), None);
     }
 
+    static SHARED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn try_keep_wear_per_lead() {
-        // one test drives the shared state (other tests leave it alone)
+        let _guard = SHARED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut g = lock();
             g.enabled = true;
@@ -1009,6 +1097,92 @@ mod tests {
         g.enabled = false;
         g.edit_lead = None;
         g.leads = [LeadLook::default(); LEADS];
+        g.trial = None;
+    }
+
+    #[test]
+    fn shown_for_keep_for_clear_card_has_unworn_and_revert() {
+        let _guard = SHARED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut g = lock();
+            g.enabled = true;
+            g.edit_lead = Some(JASON);
+            g.leads = [LeadLook::default(); LEADS];
+            g.trial = None;
+        }
+        let blue = HairCol { on: true, h: 210, s: 80, v: 70, ..HairCol::default() };
+        let green = HairCol { on: true, h: 120, s: 75, v: 60, ..HairCol::default() };
+
+        // Out-of-bounds guards
+        assert_eq!(shown_for(LEADS), empty_spec());
+        assert!(!ui_keep_for(LEADS));
+        assert!(!ui_clear_target_for_card(LEADS, 0));
+        assert!(!ui_clear_target_for_card(JASON, TARGETS));
+        assert!(!has_unworn_for(JASON));
+
+        // Trial on Jason shows via shown_for and marks unworn
+        assert!(ui_try(0, blue));
+        assert_eq!(shown_for(JASON)[0], blue);
+        assert_eq!(shown_for(LUCIA), empty_spec());
+        assert!(has_unworn_for(JASON));
+
+        // ui_keep_for wrong lead leaves Jason's trial intact
+        assert!(!ui_keep_for(LUCIA));
+        assert_eq!(shown_for(JASON)[0], blue);
+        // ui_keep_for matching lead commits trial -> kept and bumps rev
+        let rev_before = lock().rev;
+        assert!(ui_keep_for(JASON));
+        assert_eq!(lock().rev, rev_before + 1);
+        assert!(!ui_keep_for(JASON), "second keep with no trial returns false");
+        assert_eq!(shown_for(JASON)[0], blue);
+        assert!(has_unworn_for(JASON), "kept != worn still counts as unworn");
+
+        // Commit wear on Jason, then verify has_unworn_for is false (including when edit_lead is None)
+        assert!(commit_wear(JASON));
+        assert!(!has_unworn_for(JASON));
+        lock().edit_lead = None;
+        assert!(!has_unworn_for(JASON));
+        assert!(!has_unworn_for(LEADS));
+
+        // Trial on target 1 (beard) + kept on target 0 (hair): ui_clear_target_for_card clears target 0 only
+        lock().edit_lead = Some(JASON);
+        assert!(ui_try(1, green));
+        assert_eq!(shown_for(JASON)[0], blue);
+        assert_eq!(shown_for(JASON)[1], green);
+        let rev_before = lock().rev;
+        assert!(ui_clear_target_for_card(JASON, 0));
+        assert_eq!(lock().rev, rev_before + 1);
+        assert!(!shown_for(JASON)[0].on, "target 0 turned off on trial and kept");
+        assert!(!lock().leads[JASON].kept[0].on);
+        assert!(shown_for(JASON)[1].on, "target 1 left untouched");
+        assert!(!ui_clear_target_for_card(JASON, 0), "already off: returns false and does not bump rev");
+        assert_eq!(lock().rev, rev_before + 1);
+
+        // revert_unworn_all drops trial and restores kept = worn, bumping rev because kept changed
+        let rev_before = lock().rev;
+        revert_unworn_all();
+        assert_eq!(lock().rev, rev_before + 1);
+        assert!(lock().trial.is_none());
+        {
+            let g = lock();
+            assert_eq!(g.leads[JASON].kept, g.leads[JASON].worn);
+        }
+        assert_eq!(shown_for(JASON)[0], blue);
+        assert!(!shown_for(JASON)[1].on);
+        assert!(!has_unworn_for(JASON));
+
+        // revert_unworn_all when only trial exists (kept == worn) drops trial without bumping rev
+        assert!(ui_try(1, green));
+        let rev_before = lock().rev;
+        revert_unworn_all();
+        assert!(lock().trial.is_none());
+        assert_eq!(lock().rev, rev_before, "rev must not bump when kept did not change");
+
+        let mut g = lock();
+        g.enabled = false;
+        g.edit_lead = None;
+        g.leads = [LeadLook::default(); LEADS];
+        g.trial = None;
     }
 
     #[test]

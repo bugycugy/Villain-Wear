@@ -1750,7 +1750,7 @@ impl App {
         for (a, r) in ts::actions(asked, v).iter().zip(l.target_actions.iter()) {
             let Some(a) = a else { continue };
             let hov = self.hit == Hit::Ctl(Ctl::TargetAction(*a));
-            let warn = *a == ts::Action::PlayNpc;
+            let warn = matches!(*a, ts::Action::PlayNpc | ts::Action::FullReset);
             g.rrect(*r, RADIUS, if hov { STEEL_HI } else { STEEL });
             if warn {
                 g.stroke(*r, RADIUS, 1.5, WARNING.faded(0.7));
@@ -1771,7 +1771,7 @@ impl App {
         g.rrect(l.card, RADIUS, GRAPHITE);
         g.stroke(l.card, RADIUS, 2.0, WARNING);
         g.text_in(&c.title(), l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
-        g.paragraph(&c.body(), l.body, T_BODY, Weight::Regular, MIST, 5);
+        g.paragraph(&c.body(), l.body, T_BODY, Weight::Regular, MIST, 6);
         let b = |x: PadButton| pad_label(self.pad_style, x);
         let (yes, cancel) = if self.device == Device::Pad { (format!("{} ({})", c.yes(), b(PadButton::A)), format!("Cancel ({})", b(PadButton::B))) } else { (c.yes().to_string(), "Cancel".to_string()) };
         for (which, label) in [(crate::model_confirm::ConfirmButton::Keep, cancel.as_str()), (crate::model_confirm::ConfirmButton::Apply, yes.as_str())] {
@@ -1840,8 +1840,11 @@ impl App {
             }
             for (a, label) in [(LookAct::Export, "Export"), (LookAct::Import, "Import"), (LookAct::BugReport, "Bug report"), (LookAct::FullReset, "Full reset"), (LookAct::Wardrobe, "To wardrobe")] {
                 if let Some((_, r)) = self.geo.look_btns.iter().find(|(b, _)| *b == a) {
-                    let on = a != LookAct::FullReset || self.has_save_look();
-                    self.button(g, *r, label, Icon::Looks, on, self.hit == Hit::Ctl(Ctl::LookBtn(a)), false);
+                    let ic = if a == LookAct::FullReset { Icon::Reset } else { Icon::Looks };
+                    self.button(g, *r, label, ic, true, self.hit == Hit::Ctl(Ctl::LookBtn(a)), false);
+                    if a == LookAct::FullReset {
+                        g.stroke(*r, RADIUS, 1.5, WARNING.faded(0.7));
+                    }
                     self.focus_ring(g, Ctl::LookBtn(a), *r, RADIUS);
                 }
             }
@@ -1879,10 +1882,21 @@ impl App {
                 g.text_in("Current", Rect::new(r.right() - 140.0, r.y, 120.0, r.h), T_CAPTION + 1.0, Weight::Semibold, SUCCESS, Align::Right);
             }
         }
+        if let Some((lbl, _)) = self.looks_layout(p).1 {
+            g.text_in("APPLY SCOPE", lbl, T_CAPTION, Weight::Semibold, MIST_DIM, Align::Left);
+        }
         let full = self.saved.len() >= crate::app::MAX_LOOKS_PER_LEAD;
         for (a, r) in &self.geo.look_btns {
             let hover = self.hit == Hit::Ctl(Ctl::LookBtn(*a));
             match a {
+                LookAct::Scope(scope) => {
+                    let sel = self.look_scope == *scope;
+                    g.rrect(*r, RADIUS, if sel { CHAMPAGNE } else if hover { STEEL_HI } else { STEEL });
+                    if sel {
+                        g.stroke(*r, RADIUS, 1.5, CHAMPAGNE_HI);
+                    }
+                    g.text_in(scope.label(), *r, T_BODY - 2.0, Weight::Semibold, if sel { GRAPHITE } else { IVORY }, Align::Center);
+                }
                 LookAct::Apply => self.button(g, *r, "Apply", Icon::Check, true, hover, true),
                 LookAct::Overwrite => self.button(g, *r, "Update", Icon::Save, self.can_save(), hover, false),
                 LookAct::Delete => {
@@ -1907,7 +1921,10 @@ impl App {
                 LookAct::Rename => self.button(g, *r, "Rename", Icon::Looks, true, hover, self.rename.is_some()),
                 LookAct::DressTarget => self.button(g, *r, "Dress target", Icon::Looks, self.saved.get(self.look_sel).is_some(), hover, false),
                 LookAct::Wardrobe => self.button(g, *r, "To wardrobe", Icon::Save, true, hover, self.ward_open),
-                LookAct::FullReset => self.button(g, *r, "Full reset", Icon::Looks, self.has_save_look(), hover, false),
+                LookAct::FullReset => {
+                    self.button(g, *r, "Full reset", Icon::Reset, true, hover, false);
+                    g.stroke(*r, RADIUS, 1.5, WARNING.faded(0.7));
+                }
                 LookAct::WardSlot(i) => self.ward_slot_button(g, *r, *i, hover),
             }
             self.focus_ring(g, Ctl::LookBtn(*a), *r, RADIUS);

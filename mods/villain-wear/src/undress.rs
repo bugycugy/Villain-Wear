@@ -52,20 +52,41 @@ fn category(item: u32) -> Option<String> {
     crate::catalog().and_then(|c| c.get(item)).map(|it| it.category.clone()).or_else(|| crate::player_wear::slot_category(item).map(str::to_string))
 }
 
-/// Stay Undressed is on (the menu button's state).
-pub fn stay_on() -> bool {
-    with_state(|s| s.stay)
+#[cfg(test)]
+thread_local! {
+    static TEST_NSFW_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// UI thread: Take Off Everything.
+fn nsfw_loaded() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NSFW_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    cac_core::addon::is_loaded()
+}
+
+/// Stay Undressed is on (the menu button's state). Always false when NSFWear is not loaded/enabled.
+pub fn stay_on() -> bool {
+    nsfw_loaded() && with_state(|s| s.stay)
+}
+
+/// UI thread: Take Off Everything. Refuses cleanly when NSFWear is not loaded/enabled.
 pub fn take_off_everything() {
+    if !nsfw_loaded() {
+        ONCE.store(false, Release);
+        return;
+    }
     crate::dress_gate::clear();
     ONCE.store(true, Release);
     emit("undress_requested", &[("what", "everything".into())]);
 }
 
-/// UI thread: Stay Undressed on or off. On takes the clothes off now.
+/// UI thread: Stay Undressed on or off. On takes the clothes off now. Refuses cleanly when NSFWear is not loaded/enabled.
 pub fn toggle_stay() {
+    if !nsfw_loaded() {
+        ONCE.store(false, Release);
+        return;
+    }
     crate::dress_gate::clear();
     let on = with_state(|s| {
         s.stay = !s.stay;
@@ -137,6 +158,29 @@ pub(crate) fn clear() {
     }
 }
 
+fn full_reset_with(persist: impl FnOnce(&State)) {
+    crate::dress_gate::clear();
+    ONCE.store(false, Release);
+    NEXT.store(0, Relaxed);
+    *GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Guard::new();
+    REMOVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let changed = with_state(|s| {
+        let c = s.active();
+        *s = State::default();
+        persist(s);
+        c
+    });
+    if changed {
+        emit("undress_cleared", &[]);
+    }
+}
+
+/// Full reset: sets Stay Undressed off, clears all saved/in-memory `off` and removed lists,
+/// persists cleared `villain-wear-undressed.txt`, and cancels any pending undress job.
+pub fn full_reset() {
+    full_reset_with(save);
+}
+
 /// A save load: the watcher starts over (the state itself is kept).
 pub fn on_save_load() {
     crate::dress_gate::clear();
@@ -149,6 +193,10 @@ pub fn on_save_load() {
 
 /// Script thread, every tick.
 pub fn tick() {
+    if !nsfw_loaded() {
+        ONCE.store(false, Release);
+        return;
+    }
     let once = ONCE.load(Acquire);
     let (state, active) = with_state(|s| (s.clone(), s.active()));
     if !once && !active {
@@ -222,5 +270,156 @@ pub fn tick() {
     crate::player_wear::request_undress(look);
     if once {
         say("Clothes off.", true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct NsfwScope;
+    impl NsfwScope {
+        fn set(override_val: Option<bool>) -> Self {
+            TEST_NSFW_OVERRIDE.with(|c| c.set(override_val));
+            Self
+        }
+    }
+    impl Drop for NsfwScope {
+        fn drop(&mut self) {
+            TEST_NSFW_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    fn reset_statics_in_memory() {
+        ONCE.store(false, Release);
+        NEXT.store(0, Relaxed);
+        *GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Guard::new();
+        REMOVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State::default());
+    }
+
+    #[test]
+    fn nsfw_off_blocks_take_off_toggle_stay_on_and_tick() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_statics_in_memory();
+        // Verify real `cac_core::addon::is_loaded()` is false by default when no override is set.
+        let _scope = NsfwScope::set(None);
+        assert!(!cac_core::addon::is_loaded());
+
+        // Pre-seed persisted stay=true + off row + pending ONCE to ensure NSFW-off defense-in-depth holds.
+        with_state(|s| {
+            s.stay = true;
+            s.off.insert("Shoes".into());
+        });
+        assert!(!stay_on(), "stay_on() must return false while NSFW is off");
+
+        take_off_everything();
+        assert!(!ONCE.load(Acquire), "take_off_everything() must refuse/no-op when NSFW is off");
+
+        toggle_stay();
+        assert!(!ONCE.load(Acquire), "toggle_stay() must refuse/no-op when NSFW is off");
+        assert!(with_state(|s| s.stay), "toggle_stay() must not mutate state while NSFW is off");
+
+        // Even if ONCE was armed before NSFW turned off, tick() must clear ONCE and never run or advance NEXT.
+        ONCE.store(true, Release);
+        NEXT.store(0, Relaxed);
+        tick();
+        assert!(!ONCE.load(Acquire), "tick() must clear stale ONCE when NSFW is off");
+        assert_eq!(NEXT.load(Relaxed), 0, "tick() must return before touching watcher timer when NSFW is off");
+        assert!(!crate::player_wear::asked(), "tick() must never request an undress Wear when NSFW is off");
+
+        reset_statics_in_memory();
+    }
+
+    #[test]
+    fn nsfw_on_allows_toggle_and_take_off_until_nsfw_turns_off() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_statics_in_memory();
+        let _scope = NsfwScope::set(Some(true));
+
+        assert!(!stay_on());
+        toggle_stay();
+        assert!(stay_on());
+        assert!(ONCE.load(Acquire));
+
+        ONCE.store(false, Release);
+        take_off_everything();
+        assert!(ONCE.load(Acquire));
+
+        // Switching NSFW off hides stay_on() immediately and stops tick().
+        TEST_NSFW_OVERRIDE.with(|c| c.set(Some(false)));
+        assert!(!stay_on());
+        tick();
+        assert!(!ONCE.load(Acquire));
+
+        reset_statics_in_memory();
+    }
+
+    #[test]
+    fn full_reset_clears_stay_off_removed_pending_job_and_persists_file() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_statics_in_memory();
+        let _scope = NsfwScope::set(Some(true));
+
+        with_state(|s| {
+            s.stay = true;
+            s.off.insert("Shoes".into());
+            s.off.insert("Pants".into());
+        });
+        note_removed(0x1234);
+        note_removed(0x5678);
+        ONCE.store(true, Release);
+        NEXT.store(999_999, Relaxed);
+        // Trip guard so we also verify it resets.
+        {
+            let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            for n in 0..=ul::MAX_PER_MINUTE {
+                let _ = g.hit(1_000 + u64::from(n));
+            }
+            assert!(!g.hit(2_000));
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-undress-reset-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ul::STATE_FILE);
+        std::fs::write(&path, "stay = on\noff = Shoes\noff = Pants\n").unwrap();
+
+        full_reset_with(|st| {
+            std::fs::write(&path, st.text()).unwrap();
+        });
+
+        assert!(!stay_on());
+        assert!(!with_state(|s| s.active()));
+        assert!(with_state(|s| !s.stay && s.off.is_empty()));
+        assert!(removed_now().is_empty());
+        assert!(!ONCE.load(Acquire), "pending undress job must be cancelled");
+        assert_eq!(NEXT.load(Relaxed), 0);
+        assert!(GUARD.lock().unwrap_or_else(|e| e.into_inner()).hit(2_000), "guard must be reset");
+
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(State::parse(&disk), State::default());
+        assert!(disk.contains("stay = off"));
+        assert!(!disk.contains("off = "));
+
+        // Also exercise public `full_reset()` entry point directly.
+        with_state(|s| {
+            s.stay = true;
+            s.off.insert("Gloves".into());
+        });
+        note_removed(0x9999);
+        ONCE.store(true, Release);
+        full_reset();
+        assert!(!stay_on());
+        assert!(!with_state(|s| s.active()));
+        assert!(removed_now().is_empty());
+        assert!(!ONCE.load(Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        reset_statics_in_memory();
     }
 }

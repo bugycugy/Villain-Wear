@@ -120,6 +120,7 @@ fn raise_request() {
         }
     }
     ASKED_FOR.store(crate::coll_dress::PLAYER_MODEL.load(Relaxed), Relaxed);
+    note_our_hair_dress();
     REQUEST.store(true, Release);
 }
 
@@ -174,11 +175,21 @@ static KEPT_FRESH: [AtomicBool; 2] = [AtomicBool::new(true), AtomicBool::new(tru
 static KEPT_NEXT_MS: AtomicU64 = AtomicU64::new(0);
 /// The look and variants `put_kept_on` asked for, for the next `live_worn` dress.
 static KEPT_DRESS: Mutex<Option<(Vec<u32>, Vec<(u32, u32)>)>> = Mutex::new(None);
-/// Last live hair-colour slot (`0x83BC_550A`) observation `(model, plain_item, words)` for detecting in-game salon hair
-/// dye changes independently of `KEPT` (clears custom "Any colour" dye even with no saved kept look or when re-picking
-/// a colour already in `had`). Reset on save load and on our own Wear finishes.
+/// Last live hair-colour slot (`0x83BC_550A`) observation `(key, plain_item, words)` keyed by `hair_key(model)`
+/// (Protagonist Swap-aware) for detecting in-game salon hair dye changes independently of `KEPT` (clears custom
+/// "Any colour" dye even with no saved kept look or when re-picking a colour already in `had`). Reset on save load,
+/// character switch, Protagonist Swap redress, and our own Wear finishes.
 static LAST_HAIR_COL: Mutex<Option<(u64, u32, [u32; 8])>> = Mutex::new(None);
 const HAIR_COLOUR_SLOT: u32 = 0x83BC_550A;
+/// Timestamp (ms) of the most recent Wear / kept-look / Protagonist Swap dress or character switch,
+/// used to suppress false in-game salon hair-dye detection during `OUR_HAIR_DRESS_GRACE_MS`.
+static LAST_OUR_HAIR_DRESS_MS: AtomicU64 = AtomicU64::new(0);
+const OUR_HAIR_DRESS_GRACE_MS: u64 = 4_000;
+
+fn note_our_hair_dress() {
+    LAST_OUR_HAIR_DRESS_MS.store(crate::preview_copy::now_ms(), Release);
+    crate::hair_colour::note_player_dressed();
+}
 /// Live outfit captured before a Protagonist Swap menu trial (`pswap_trial_begin`), per lead (`0` Lucia, `1` Jason),
 /// so closing with "Just exit" or Reset restores what the player actually wore before trying another character instead
 /// of leaving them in `pswap::wears::take_off()`'s vanilla default look.
@@ -345,6 +356,7 @@ pub fn request_saves_only() {
         raise_request();
         emit("player_wear_requested", &[("why", "eye_colour".into())]);
     } else {
+        note_our_hair_dress();
         emit("player_wear_saves_only", &[]);
     }
 }
@@ -800,29 +812,39 @@ fn saved_hairstyle_for(model: u64) -> Option<(u32, u32)> {
     list.iter().find(|&&(m, _, _)| m == model).map(|&(_, i, v)| (i, v))
 }
 
-fn save_hairstyle_for(model: u64, pick: Option<(u32, u32)>) {
-    if !is_story_lead_model(model) || (pick.is_some() && crate::data_files::external_swap()) {
+fn save_hairstyle_key_in(dir: Option<&std::path::Path>, key: u64, pick: Option<(u32, u32)>) {
+    if key == 0 {
         return;
     }
-    let model = hair_key(model);
     let Ok(mut g) = SAVED_HAIRSTYLES.lock() else { return };
     let list = g.get_or_insert_with(|| {
-        crate::read_beside(wl::HAIRSTYLE_FILE, 16 * 1024)
-            .and_then(Result::ok)
+        dir.and_then(|d| std::fs::read_to_string(d.join(wl::HAIRSTYLE_FILE)).ok())
+            .filter(|t| t.len() <= 16 * 1024)
             .map(|t| wl::parse_hairstyles(&t))
             .unwrap_or_default()
     });
-    if wl::set_hairstyle_entry(list, model, pick) {
+    if wl::set_hairstyle_entry(list, key, pick) {
         let text = wl::encode_hairstyles(list);
-        let _ = crate::write_beside_atomic(wl::HAIRSTYLE_FILE, &text);
+        if let Some(d) = dir {
+            let path = d.join(wl::HAIRSTYLE_FILE);
+            let tmp = path.with_file_name(format!("{}.new", wl::HAIRSTYLE_FILE));
+            let _ = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path));
+        }
         emit(
             "player_wear_hairstyle_saved",
             &[
-                ("model", pl::hex64(model)),
+                ("model", pl::hex64(key)),
                 ("item", pick.map_or("cleared".into(), |(i, _)| pl::hex32(i))),
             ],
         );
     }
+}
+
+fn save_hairstyle_for(model: u64, pick: Option<(u32, u32)>) {
+    if !is_story_lead_model(model) || (pick.is_some() && crate::data_files::external_swap()) {
+        return;
+    }
+    save_hairstyle_key_in(crate::data_dir(), hair_key(model), pick);
 }
 
 /// The slot words of `item` as the live player wears it (its variant is one of them).
@@ -935,7 +957,9 @@ fn live_hair_tick() {
                 if !lock_wear {
                     save_hairstyle_for(model, Some((pick.0, var)));
                     let _ = crate::dress_gate::update_item_var(lead_index(model), pick.0, var);
-                    title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
+                    if crate::preview_copy::now_ms().saturating_sub(LAST_OUR_HAIR_DRESS_MS.load(Acquire)) >= OUR_HAIR_DRESS_GRACE_MS {
+                        title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
+                    }
                 } else {
                     put_hair_on(model, &worn, pick, "hairstyle_keep_wear_look");
                 }
@@ -973,6 +997,90 @@ pub fn forget_live_only() {
     save_hairstyle_for(model, None);
 }
 
+/// Protagonist Swap switched `lead` (0 Lucia, 1 Jason) to another character (or back to themselves):
+/// reset per-character kept-look, hairstyle, hair-colour, and start-outfit caches so outgoing state
+/// never bleeds onto the incoming character.
+pub fn on_character_switch(lead: usize) {
+    let lead_idx = lead.min(1);
+    let lead_model = if lead_idx == 1 { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
+    let active_key = hair_key(lead_model);
+    KEPT_DONE.store(0, Release);
+    KEPT_TRIES.store(0, Relaxed);
+    KEPT_DRESSES.store(0, Relaxed);
+    KEPT_NEXT_MS.store(0, Relaxed);
+    KEPT_FRESH[lead_idx].store(true, Release);
+    if let Ok(mut w) = KEPT_WATCH.lock() {
+        *w = None;
+    }
+    LIVE_HAIR_DONE.store(0, Release);
+    LIVE_HAIR_PACK_SINCE.store(0, Relaxed);
+    LIVE_HAIR_WATCH_NEXT_MS.store(0, Relaxed);
+    if let Ok(mut w) = HAIR_WATCH.lock() {
+        *w = None;
+    }
+    if let Ok(mut g) = LAST_HAIR_COL.lock() {
+        *g = None;
+    }
+    note_our_hair_dress();
+    if let Ok(mut s) = START.lock() {
+        s.retain(|(k, _)| *k != lead_model && *k != active_key && *k != 0);
+    }
+}
+
+/// Full reset: clears `villain-wear-worn.txt` and `villain-wear-hairstyle.txt` entries for BOTH
+/// `lead_model` and `active_key` (if distinct & non-zero), plus `KEPT_WATCH`, `PRE_TRIAL_LOOK`,
+/// `KEPT_DONE`, `HAIR_WATCH`, and `LIVE_HAIR_DONE`.
+pub fn forget_all_for_lead(lead_model: u64, active_key: u64) {
+    forget_all_for_lead_in(crate::data_dir(), lead_model, active_key);
+}
+
+fn forget_all_for_lead_in(dir: Option<&std::path::Path>, lead_model: u64, active_key: u64) {
+    let mut keys = Vec::with_capacity(2);
+    if lead_model != 0 {
+        keys.push(lead_model);
+    }
+    if active_key != 0 && active_key != lead_model {
+        keys.push(active_key);
+    }
+    for &k in &keys {
+        save_kept_in(dir, k, None, "full_reset");
+        save_hairstyle_key_in(dir, k, None);
+    }
+    if let Ok(mut w) = KEPT_WATCH.lock() {
+        *w = None;
+    }
+    if let Ok(mut w) = HAIR_WATCH.lock() {
+        *w = None;
+    }
+    if let Ok(mut g) = LAST_HAIR_COL.lock() {
+        *g = None;
+    }
+    note_our_hair_dress();
+    if let Ok(mut pre) = PRE_TRIAL_LOOK.lock() {
+        if is_story_lead_model(lead_model) {
+            let idx = lead_index(lead_model);
+            pre[idx] = None;
+            PSWAP_REVERT_WAIT_MS[idx].store(0, Release);
+            PSWAP_REVERT_DUE[idx].store(false, Release);
+        }
+        for (i, slot) in pre.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|(k, _)| keys.contains(k)) {
+                *slot = None;
+                PSWAP_REVERT_WAIT_MS[i].store(0, Release);
+                PSWAP_REVERT_DUE[i].store(false, Release);
+            }
+        }
+    }
+    if let Ok(mut s) = START.lock() {
+        s.retain(|(k, _)| !keys.contains(k) && *k != 0);
+    }
+    KEPT_DONE.store(0, Release);
+    LIVE_HAIR_DONE.store(0, Release);
+    KEPT_TRIES.store(0, Relaxed);
+    KEPT_DRESSES.store(0, Relaxed);
+    KEPT_NEXT_MS.store(0, Relaxed);
+}
+
 /// A save-load began (script_host): the save's look is read again once it ends.
 pub fn on_save_load() {
     SAVE_LOOK_DUE.store(true, Release);
@@ -987,6 +1095,7 @@ pub fn on_save_load() {
     if let Ok(mut g) = LAST_HAIR_COL.lock() {
         *g = None;
     }
+    note_our_hair_dress();
     clear_pswap_trial();
 }
 
@@ -1112,6 +1221,10 @@ pub(crate) fn note_pswap_trial_reverted(lead: usize, wait_for_pswap_dress: bool)
 /// Game thread (`pswap::wears` after `take_off`/`put_on` dresses `lead`): releases the revert wait so `kept_look_tick`
 /// immediately re-applies the lead's pre-trial / kept outfit over the game's default look.
 pub(crate) fn on_pswap_dress_done(lead: usize) {
+    note_our_hair_dress();
+    if let Ok(mut g) = LAST_HAIR_COL.lock() {
+        *g = None;
+    }
     if lead < 2 && PSWAP_REVERT_WAIT_MS[lead].swap(0, AcqRel) != 0 {
         PSWAP_REVERT_DUE[lead].store(true, Release);
         KEPT_NEXT_MS.store(0, Relaxed);
@@ -1164,9 +1277,18 @@ fn wrong_gender_facial_hair(item: u32, key: u64) -> bool {
             .is_some_and(|it| it.category == "Facial Hair" && it.gender == cac_core::Gender::Male)
 }
 
-fn with_kept<R>(f: impl FnOnce(&mut Vec<kl::Kept>) -> R) -> R {
+fn with_kept_in<R>(dir: Option<&std::path::Path>, f: impl FnOnce(&mut Vec<kl::Kept>) -> R) -> R {
     let mut g = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(|| crate::read_beside(kl::FILE, 256 * 1024).and_then(Result::ok).map(|t| kl::parse(&t)).unwrap_or_default()))
+    f(g.get_or_insert_with(|| {
+        dir.and_then(|d| std::fs::read_to_string(d.join(kl::FILE)).ok())
+            .filter(|t| t.len() <= 256 * 1024)
+            .map(|t| kl::parse(&t))
+            .unwrap_or_default()
+    }))
+}
+
+fn with_kept<R>(f: impl FnOnce(&mut Vec<kl::Kept>) -> R) -> R {
+    with_kept_in(crate::data_dir(), f)
 }
 
 /// Non-blocking snapshot of `KEPT` for callers on the `APPLY_OUTFIT` hook thread (never blocks, never reads disk).
@@ -1197,13 +1319,21 @@ pub(crate) fn first_look(key: u64) -> Vec<(u32, u32)> {
         .unwrap_or_default()
 }
 
-fn save_kept(key: u64, look: Option<kl::Kept>, why: &str) {
+fn save_kept_in(dir: Option<&std::path::Path>, key: u64, look: Option<kl::Kept>, why: &str) {
     let n = look.as_ref().map_or(0, |l| l.pieces.len());
-    let text = with_kept(|l| kl::set(l, key, look).then(|| kl::encode(l)));
+    let text = with_kept_in(dir, |l| kl::set(l, key, look).then(|| kl::encode(l)));
     if let Some(text) = text {
-        let ok = crate::write_beside_atomic(kl::FILE, &text);
+        let ok = dir.is_some_and(|d| {
+            let path = d.join(kl::FILE);
+            let tmp = path.with_file_name(format!("{}.new", kl::FILE));
+            std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path)).is_ok()
+        });
         emit("player_wear_kept", &[("why", why.into()), ("character", pl::hex64(key)), ("pieces", n.to_string()), ("written", ok.to_string())]);
     }
+}
+
+fn save_kept(key: u64, look: Option<kl::Kept>, why: &str) {
+    save_kept_in(crate::data_dir(), key, look, why);
 }
 
 fn story_outfit(male: bool) -> u32 {
@@ -1232,15 +1362,49 @@ fn keep_worn(model: u64, pairs: &[(u32, u32)]) {
     save_kept(key, Some(kl::Kept { key, story: story_outfit(model == cac_core::JASON_KEY), pieces }), "wear");
 }
 
-/// Pure transition check for live `0x83BC_550A` hair-colour changes: seeds on first observation or lead switch
-/// (`None`), returns `Some(prev_item)` whenever the item or variant words change on the same `model`.
-fn hair_colour_changed(prev: &mut Option<(u64, u32, [u32; 8])>, model: u64, item: u32, words: [u32; 8]) -> Option<u32> {
-    let cur = (model, item, words);
+/// Pure transition check for live `0x83BC_550A` hair-colour changes: seeds on first observation or character-key
+/// switch (`None`), returns `Some(prev_item)` whenever the item or variant words change on the same `hair_key`.
+fn hair_colour_changed(prev: &mut Option<(u64, u32, [u32; 8])>, key: u64, item: u32, words: [u32; 8]) -> Option<u32> {
+    let cur = (key, item, words);
     let old = prev.replace(cur);
     match old {
-        Some((pm, pi, pw)) if pm == model && (pi != item || pw != words) => Some(pi),
+        Some((pk, pi, pw)) if pk == key && pi != 0 && item != 0 && (pi != item || pw != words) => Some(pi),
         _ => None,
     }
+}
+
+/// Pure gate for `kept_look_tick`'s live `0x83BC_550A` hair-colour watcher: only fires `title_dyed_hair`
+/// when settled, `Keep Wear look` is off, the menu is closed, outside `OUR_HAIR_DRESS_GRACE_MS`, and
+/// `hair_colour_changed` observed a prior dye change on the same `hair_key`.
+fn live_hair_col_triggers_title_dye(
+    settled: bool,
+    lock_wear: bool,
+    menu_open: bool,
+    now_ms: u64,
+    last_our_dress_ms: u64,
+    changed_from: Option<u32>,
+) -> Option<u32> {
+    if !settled || lock_wear || menu_open || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS {
+        return None;
+    }
+    changed_from
+}
+
+/// Pure gate for `kept_look_tick`'s `change.changed` hair-colour check: only fires `title_dyed_hair`
+/// when `had` already contained a `Hair Color` item, `pieces` replaced it with a different `Hair Color`
+/// item, the menu is closed, and we are outside `OUR_HAIR_DRESS_GRACE_MS`.
+fn kept_change_triggers_title_dye(
+    had: &[u32],
+    pieces: &[(u32, u32)],
+    menu_open: bool,
+    now_ms: u64,
+    last_our_dress_ms: u64,
+    dyed: impl Fn(&u32) -> bool,
+) -> bool {
+    if menu_open || now_ms.saturating_sub(last_our_dress_ms) < OUR_HAIR_DRESS_GRACE_MS {
+        return false;
+    }
+    had.iter().any(|h| dyed(h)) && pieces.iter().any(|p| !had.contains(&p.0) && dyed(&p.0))
 }
 
 /// Script thread, every tick: puts the kept look back once after a start, a save load or a change of lead, then takes
@@ -1323,12 +1487,17 @@ fn kept_look_tick() {
             let changed_from = LAST_HAIR_COL
                 .lock()
                 .ok()
-                .and_then(|mut g| hair_colour_changed(&mut g, model, plain_item(hc.item), hc.words));
-            if settled_for_hair_col && !lock_wear {
-                if let Some(prev_item) = changed_from {
-                    title_dyed_hair(male);
-                    let _ = crate::dress_gate::release(lead_idx, &[prev_item]);
-                }
+                .and_then(|mut g| hair_colour_changed(&mut g, key, plain_item(hc.item), hc.words));
+            if let Some(prev_item) = live_hair_col_triggers_title_dye(
+                settled_for_hair_col,
+                lock_wear,
+                crate::preview_copy::WANT.load(Relaxed),
+                now,
+                LAST_OUR_HAIR_DRESS_MS.load(Acquire),
+                changed_from,
+            ) {
+                title_dyed_hair(male);
+                let _ = crate::dress_gate::release(lead_idx, &[prev_item]);
             }
         }
     }
@@ -1433,7 +1602,14 @@ fn kept_look_tick() {
         }
         // a hair colour chosen at a salon is not covered by the menu's
         let dyed = |i: &u32| crate::catalog().and_then(|c| c.get(*i)).is_some_and(|it| it.category == "Hair Color");
-        if pieces.iter().any(|p| !had.contains(&p.0) && dyed(&p.0)) {
+        if kept_change_triggers_title_dye(
+            &had,
+            &pieces,
+            crate::preview_copy::WANT.load(Relaxed),
+            now,
+            LAST_OUR_HAIR_DRESS_MS.load(Acquire),
+            dyed,
+        ) {
             title_dyed_hair(male);
         }
         save_kept(key, Some(look), "changed_in_game");
@@ -1953,6 +2129,10 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
         forget_swapped_hair(s.lead);
         if same {
             crate::pswap::wears::redress(s.lead); // its number unchanged: Protagonist Swap would not dress it again
+        }
+        note_our_hair_dress();
+        if let Ok(mut g) = LAST_HAIR_COL.lock() {
+            *g = None;
         }
         settle_whole(strict, Whole::On);
         emit("player_wear_swap_look", &[("lead", s.lead.to_string()), ("character", s.name.into()), ("look", index.to_string()), ("source", source.into())]);
@@ -2583,6 +2763,7 @@ fn original_refresh_verified() {
 /// here: UNVERIFIED how to read a parked ped's list, so that one is trusted as before.)
 fn live_done(j: &mut Job, ok: bool, now: u64) -> Option<bool> {
     if ok && j.whom == Who::Player {
+        note_our_hair_dress();
         j.step = Step::LiveVerify { since: now };
         return None;
     }
@@ -2609,6 +2790,7 @@ fn note_partner_owners_outfit(male: bool, pairs: &[(u32, u32)]) {
 fn finish(j: &mut Job, live: bool) -> bool {
     settle_whole(j.strict, if live { Whole::On } else { Whole::Dropped });
     if live && j.whom == Who::Player {
+        note_our_hair_dress();
         if let Ok(mut g) = LAST_HAIR_COL.lock() {
             *g = None;
         }
@@ -2722,6 +2904,7 @@ fn finish(j: &mut Job, live: bool) -> bool {
         KEPT_DONE.store(hair_key(j.model), Relaxed);
     }
     if j.whom == Who::Partner && live {
+        crate::hair_colour::note_player_dressed();
         let partner_model = if j.male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
         let partner_lead = usize::from(j.male);
         if j.restore || j.full_reset {
@@ -2961,5 +3144,188 @@ mod tests {
         assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), Some(0x200), "re-picking earlier dye item");
         assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w2), Some(0x100), "same item, new variant words");
         assert_eq!(hair_colour_changed(&mut last, cac_core::JASON_KEY, 0x300, w1), None, "lead switch re-seeds");
+    }
+
+    static PW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn on_character_switch_resets_lead_caches_without_dropping_other_lead_start() {
+        let _pw_guard = PW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_pswap = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(1, 0);
+        crate::pswap::settings::set_restore(false);
+
+        KEPT_DONE.store(cac_core::JASON_KEY, Release);
+        LIVE_HAIR_DONE.store(cac_core::JASON_KEY, Release);
+        *KEPT_WATCH.lock().unwrap() = Some(Default::default());
+        *HAIR_WATCH.lock().unwrap() = Some(Default::default());
+        *LAST_HAIR_COL.lock().unwrap() = Some((cac_core::JASON_KEY, 0x111, [0; 8]));
+        {
+            let mut s = START.lock().unwrap();
+            s.clear();
+            s.push((cac_core::LUCIA_KEY, vec![1, 2, 3, 4]));
+            s.push((cac_core::JASON_KEY, vec![5, 6, 7, 8]));
+        }
+
+        on_character_switch(1);
+
+        assert_eq!(KEPT_DONE.load(Acquire), 0);
+        assert_eq!(LIVE_HAIR_DONE.load(Acquire), 0);
+        assert!(KEPT_WATCH.lock().unwrap().is_none());
+        assert!(HAIR_WATCH.lock().unwrap().is_none());
+        assert!(LAST_HAIR_COL.lock().unwrap().is_none());
+        let start = START.lock().unwrap();
+        assert!(start.iter().any(|(k, _)| *k == cac_core::LUCIA_KEY), "other lead START must survive");
+        assert!(!start.iter().any(|(k, _)| *k == cac_core::JASON_KEY), "switched lead START must clear");
+        drop(start);
+
+        START.lock().unwrap().clear();
+        crate::pswap::settings::restore_snapshot(&saved_pswap);
+    }
+
+    #[test]
+    fn forget_all_for_lead_wipes_both_lead_and_active_key_files() {
+        let _pw_guard = PW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-player-wear-reset-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cal_key: u64 = 0x1122_3344_5566_7788;
+        let saved_kept = KEPT.lock().unwrap().take();
+        let saved_hair = SAVED_HAIRSTYLES.lock().unwrap().take();
+
+        *KEPT.lock().unwrap() = Some(vec![
+            kl::Kept { key: cac_core::LUCIA_KEY, story: 0, pieces: vec![(0x10, 1)] },
+            kl::Kept { key: cac_core::JASON_KEY, story: 0, pieces: vec![(0x20, 1)] },
+            kl::Kept { key: cal_key, story: 0, pieces: vec![(0x30, 1)] },
+        ]);
+        *SAVED_HAIRSTYLES.lock().unwrap() = Some(vec![
+            (cac_core::LUCIA_KEY, 0x100, 1),
+            (cac_core::JASON_KEY, 0x200, 1),
+            (cal_key, 0x300, 1),
+        ]);
+        *KEPT_WATCH.lock().unwrap() = Some(Default::default());
+        PRE_TRIAL_LOOK.lock().unwrap()[1] = Some((cal_key, vec![(0x30, 1)]));
+        KEPT_DONE.store(cal_key, Release);
+
+        forget_all_for_lead_in(Some(&dir), cac_core::JASON_KEY, cal_key);
+
+        let worn_text = std::fs::read_to_string(dir.join(kl::FILE)).unwrap();
+        let worn_parsed = kl::parse(&worn_text);
+        assert!(worn_parsed.iter().any(|k| k.key == cac_core::LUCIA_KEY), "other lead kept entry preserved");
+        assert!(!worn_parsed.iter().any(|k| k.key == cac_core::JASON_KEY), "lead_model wiped from worn file");
+        assert!(!worn_parsed.iter().any(|k| k.key == cal_key), "active_key wiped from worn file");
+
+        let hair_text = std::fs::read_to_string(dir.join(wl::HAIRSTYLE_FILE)).unwrap();
+        let hair_parsed = wl::parse_hairstyles(&hair_text);
+        assert!(hair_parsed.iter().any(|&(k, _, _)| k == cac_core::LUCIA_KEY), "other lead hairstyle preserved");
+        assert!(!hair_parsed.iter().any(|&(k, _, _)| k == cac_core::JASON_KEY), "lead_model wiped from hairstyle file");
+        assert!(!hair_parsed.iter().any(|&(k, _, _)| k == cal_key), "active_key wiped from hairstyle file");
+
+        assert!(KEPT_WATCH.lock().unwrap().is_none());
+        assert!(PRE_TRIAL_LOOK.lock().unwrap()[1].is_none());
+        assert_eq!(KEPT_DONE.load(Acquire), 0);
+
+        *KEPT.lock().unwrap() = saved_kept;
+        *SAVED_HAIRSTYLES.lock().unwrap() = saved_hair;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pswap_swap_jason_to_cal_same_model_never_triggers_hair_colour_changed() {
+        let _pw_guard = PW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_pswap = crate::pswap::settings::snapshot();
+
+        let cal_idx = crate::pswap::settings::roster(1)
+            .iter()
+            .position(|c| c.id == "cal")
+            .expect("cal present in Jason's roster");
+        crate::pswap::settings::set_restore(false);
+
+        let mut last = None;
+        let w = [1, 0, 0, 0, 0, 0, 0, 0];
+
+        // Playing as Jason himself on JASON_KEY model
+        crate::pswap::settings::set_character(1, 0);
+        let jason_key = hair_key(cac_core::JASON_KEY);
+        assert_eq!(jason_key, cac_core::JASON_KEY);
+        assert_eq!(hair_colour_changed(&mut last, jason_key, 0xca00_e972, w), None, "seed Jason");
+
+        // Swap Jason -> Cal (SAME ped model JASON_KEY, DIFFERENT hair_key!) with Cal's stock hair colour
+        crate::pswap::settings::set_character(1, cal_idx);
+        let cal_key = hair_key(cac_core::JASON_KEY);
+        assert_ne!(cal_key, jason_key, "Cal must have a distinct PSwap hair_key");
+        assert_eq!(
+            hair_colour_changed(&mut last, cal_key, 0xafa8_b4c2, w),
+            None,
+            "swapping Jason -> Cal must re-seed, never trigger hair_colour_changed"
+        );
+
+        // Swap Cal -> Jason again
+        crate::pswap::settings::set_character(1, 0);
+        assert_eq!(
+            hair_colour_changed(&mut last, hair_key(cac_core::JASON_KEY), 0xca00_e972, w),
+            None,
+            "swapping Cal -> Jason must re-seed, never trigger hair_colour_changed"
+        );
+
+        crate::pswap::settings::restore_snapshot(&saved_pswap);
+    }
+
+    #[test]
+    fn stock_hair_colour_appearing_when_had_none_never_triggers_title_dye() {
+        let stock_a = 0xca00_e972u32;
+        let stock_b = 0xafa8_b4c2u32;
+        let dyed = |i: &u32| *i == stock_a || *i == stock_b;
+
+        // `had` contained only clothes (no Hair Color item); stock hair colour appears in `pieces`
+        let had = [0x1111_1111, 0x2222_2222];
+        let pieces = [(0x1111_1111, 1), (0x2222_2222, 1), (stock_a, 1)];
+        assert!(
+            !kept_change_triggers_title_dye(&had, &pieces, false, 10_000, 0, dyed),
+            "stock hair colour appearing when had had none must never wipe custom Any Colour"
+        );
+
+        // Even when `had` had stock_a, same item does not trigger
+        let had_with_a = [0x1111_1111, stock_a];
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces, false, 10_000, 0, dyed));
+
+        // Replacing stock_a -> stock_b is suppressed while menu is open or within 4000 ms grace window
+        let pieces_b = [(0x1111_1111, 1), (stock_b, 1)];
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, true, 10_000, 0, dyed), "menu open");
+        assert!(!kept_change_triggers_title_dye(&had_with_a, &pieces_b, false, 10_000, 7_000, dyed), "within 4000 ms grace");
+    }
+
+    #[test]
+    fn genuine_salon_dye_outside_grace_window_triggers_title_dye() {
+        let dye_a = 0x1001_0001u32;
+        let dye_b = 0x1001_0002u32;
+        let dyed = |i: &u32| *i == dye_a || *i == dye_b;
+        let cal_key: u64 = 0x78b2_6fde_4636_0cd8;
+        let w = [1, 0, 0, 0, 0, 0, 0, 0];
+
+        // Live 0x83BC_550A watcher: same hair_key, prior dye A -> new dye B
+        let mut last = None;
+        assert_eq!(hair_colour_changed(&mut last, cal_key, dye_a, w), None, "seed dye A");
+        let changed = hair_colour_changed(&mut last, cal_key, dye_b, w);
+        assert_eq!(changed, Some(dye_a));
+
+        // Suppressed during 4000 ms post-Wear/PSwap grace window, menu open, lock_wear, or unsettled
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, 10_000, 6_001, changed), None, "inside grace");
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, true, 10_000, 0, changed), None, "menu open");
+        assert_eq!(live_hair_col_triggers_title_dye(true, true, false, 10_000, 0, changed), None, "lock_wear");
+        assert_eq!(live_hair_col_triggers_title_dye(false, false, false, 10_000, 0, changed), None, "unsettled");
+
+        // Fires cleanly at/after 4000 ms grace window when settled, unlocked, menu closed
+        assert_eq!(live_hair_col_triggers_title_dye(true, false, false, 10_000, 6_000, changed), Some(dye_a));
+
+        // Kept-look diff check also fires cleanly when prior dye A is replaced by dye B outside grace window
+        let had = [0x1111_1111, dye_a];
+        let pieces = [(0x1111_1111, 1), (dye_b, 1)];
+        assert!(kept_change_triggers_title_dye(&had, &pieces, false, 10_000, 6_000, dyed));
     }
 }

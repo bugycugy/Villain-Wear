@@ -299,20 +299,22 @@ impl App {
             // what is worn now is where Reset goes back to (owner 12-17)
             self.start = self.view.committed.clone();
             // the kept hair colour goes on the lead's own ped (a colour tried and not kept yet is kept first)
-            let lead = cac_body_pure::haircol::lock().edit_lead.or(Some(if self.body == Gender::Female {
+            let l = cac_body_pure::haircol::lock().edit_lead.unwrap_or(if self.body == Gender::Female {
                 cac_body_pure::haircol::LUCIA
             } else {
                 cac_body_pure::haircol::JASON
-            }));
-            if let Some(l) = lead {
-                cac_body_pure::haircol::ui_keep();
-                cac_body_pure::haircol::commit_wear(l);
-            }
+            });
+            let _ = cac_body_pure::haircol::ui_keep_for(l);
+            cac_body_pure::haircol::commit_wear(l);
             cac_body_pure::garment_rgb::lock().trials = Some(true);
             self.worn_mark = true;
             self.note("Wearing this look on your character...", Tone::Active);
         } else {
-            cac_body_pure::haircol::ui_drop_trial();
+            if closing {
+                let _ = cac_body_pure::haircol::revert_unworn_all();
+            } else {
+                cac_body_pure::haircol::ui_drop_trial();
+            }
             cac_body_pure::garment_rgb::lock().trials = Some(false);
             // the menu closes without it: a Full reset not worn is not the next Wear's
             self.full_reset &= !closing;
@@ -388,6 +390,22 @@ impl App {
     /// Reset: a Random character not worn is dropped here; the host puts back the character of the last Wear.
     pub fn drop_model_trial(&mut self) -> bool {
         std::mem::take(&mut self.model_tried) | std::mem::take(&mut self.model_revert)
+    }
+
+    /// True once when the queued `BrowserAction::Apply` came from `random_character()`.
+    pub fn take_apply_was_random(&mut self) -> bool {
+        std::mem::take(&mut self.apply_from_random)
+    }
+
+    /// Host entered a reversible model trial (`Kind::Stand`): closing without Wear asks and reverts.
+    pub fn mark_model_tried(&mut self) {
+        self.model_tried = true;
+    }
+
+    /// Host committed a model change immediately (Protagonist Swap): clear trial/revert state.
+    pub fn clear_model_tried(&mut self) {
+        self.model_tried = false;
+        self.model_revert = false;
     }
 
     /// True once after the close card was answered and any Wear it asked for was taken by the host.
@@ -476,13 +494,17 @@ impl App {
             }
         }
         {
-            let hc = cac_body_pure::haircol::lock();
-            if hc.enabled {
-                if let Some(spec) = hc.shown() {
-                    for line in cac_body_pure::haircol::to_lines(&spec).lines() {
-                        if let Some(rest) = line.strip_prefix("haircol ") {
-                            look.hair_col.push(rest.to_string());
-                        }
+            let enabled = cac_body_pure::haircol::lock().enabled;
+            if enabled {
+                let hc_lead = if self.body == Gender::Male {
+                    cac_body_pure::haircol::JASON
+                } else {
+                    cac_body_pure::haircol::LUCIA
+                };
+                let spec = cac_body_pure::haircol::shown_for(hc_lead);
+                for line in cac_body_pure::haircol::to_lines(&spec).lines() {
+                    if let Some(rest) = line.strip_prefix("haircol ") {
+                        look.hair_col.push(rest.to_string());
                     }
                 }
             }
@@ -596,13 +618,15 @@ impl App {
         // the copy goes back to the outfit it started with whatever happened (owner 2026-12-10)
         self.look_actions.push(Btn::Reset);
         self.wear_state_reset();
-        // the hair colour and garment dyes tried since (Random's) go too (owner 12-17: the hair stayed after Reset)
-        cac_body_pure::haircol::ui_drop_trial();
+        self.full_reset = false;
+        self.confirm_delete = None;
+        // the hair colour and garment dyes tried since (Random's or kept-not-worn) go too
+        let _ = cac_body_pure::haircol::revert_unworn_all();
         cac_body_pure::garment_rgb::lock().trials = Some(false);
         if self.view.committed != start {
             self.set_look(start, true);
         }
-        self.note("Back to how you started", Tone::Neutral);
+        self.note("Reverted unsaved changes", Tone::Neutral);
     }
 
     pub(super) fn do_clean(&mut self) {

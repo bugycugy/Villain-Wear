@@ -1686,14 +1686,28 @@ pub fn guard_window(hwnd: usize) -> Option<String> {
     Some(format!("window guard: {hwnd:#x} procedure in front of {was:#x} (mouse presses and wheel hidden while the studio is open)"))
 }
 
-/// Windows that the process's raw mouse input is registered to when not the game window (VODKA and
+/// Windows that the process's raw mouse/keyboard input is registered to when not the game window (VODKA and
 /// TrueKeys's `TruekeysRawMouseInput` message window may each register their own target), paired with
 /// the procedure ours sits in front of. Up to 4 independent targets are tracked.
 const MAX_RAW_TARGETS: usize = 4;
 static RAW_TARGETS: [(AtomicUsize, AtomicUsize); MAX_RAW_TARGETS] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_RAW_TARGETS];
-/// The last registration logged (target + flags + 1), so each one is said once.
-static RAW_TARGET_SAID: AtomicUsize = AtomicUsize::new(0);
+/// Deduplicated log keys for raw input registrations so multi-device scans log each distinct registration once.
+static RAW_TARGET_SAID: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+fn log_raw_target_once(key: usize, line: String) {
+    let key = key.max(1);
+    for slot in &RAW_TARGET_SAID {
+        let cur = slot.load(Acquire);
+        if cur == key {
+            return;
+        }
+        if cur == 0 && slot.compare_exchange(0, key, AcqRel, Acquire).is_ok() {
+            crate::log(&line);
+            return;
+        }
+    }
+}
 
 unsafe extern "system" fn h_raw_target_proc(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_NCDESTROY};
@@ -1724,75 +1738,84 @@ unsafe extern "system" fn h_raw_target_proc(hwnd: *mut c_void, msg: u32, wp: usi
     unsafe { CallWindowProcW(Some(std::mem::transmute::<usize, WndProcFn>(prev)), hwnd, msg, wp, lp) }
 }
 
-/// When the studio opens: finds the window the raw mouse is registered to and, if it is another window of this
-/// process, puts `h_raw_target_proc` in front of it (once per window, up to `MAX_RAW_TARGETS`). Logs each
-/// registration found once.
+/// When the studio opens: iterates ALL registered raw mouse (usage page 1, usage 2) and raw keyboard (usage page 1,
+/// usage 6) devices targeting another window of this process, putting `h_raw_target_proc` in front of each unique
+/// target window (up to `MAX_RAW_TARGETS`). Logs each distinct registration found once.
 fn guard_raw_target() {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW, GWLP_WNDPROC};
-    let say = |key: usize, line: String| {
-        if RAW_TARGET_SAID.swap(key, Relaxed) != key {
-            crate::log(&line);
-        }
-    };
     // SAFETY: zeroed RAWINPUTDEVICE entries are valid out buffers.
     let mut devs: [RAWINPUTDEVICE; 16] = unsafe { std::mem::zeroed() };
     let mut n = devs.len() as u32;
     // SAFETY: a documented query with a buffer of `n` entries of the stated size.
     let got = unsafe { GetRegisteredRawInputDevices(devs.as_mut_ptr(), &mut n, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
     if got == u32::MAX {
-        say(1, format!("raw mouse: registrations unreadable ({n} registered)"));
+        log_raw_target_once(1, format!("raw input: registrations unreadable ({n} registered)"));
         return;
     }
-    let Some(m) = devs[..(got as usize).min(devs.len())].iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2) else {
-        say(2, "raw mouse: none registered in this process".into());
-        return;
-    };
-    let (t, flags) = (m.hwndTarget as usize, m.dwFlags);
+    let slice = &devs[..(got as usize).min(devs.len())];
     let game = GUARD_HWND.load(Acquire);
-    let key = t.wrapping_add(flags as usize).wrapping_add(3);
-    if t == 0 || t == game {
-        say(key, format!("raw mouse: registered to {} (flags {flags:#x})", if t == 0 { "the focus window" } else { "the game window" }));
-        return;
-    }
-    if RAW_TARGETS.iter().any(|(h, _)| h.load(Acquire) == t) {
-        return;
-    }
-    let mut pid = 0u32;
-    // SAFETY: plain queries on a window handle.
-    unsafe { GetWindowThreadProcessId(t as _, &mut pid) };
-    if pid != unsafe { GetCurrentProcessId() } {
-        say(key, format!("raw mouse: registered to {t:#x} of another process (flags {flags:#x}), left alone"));
-        return;
-    }
+    // SAFETY: plain query.
+    let my_pid = unsafe { GetCurrentProcessId() };
     let ours = h_raw_target_proc as WndProcFn as usize;
-    // SAFETY: a window of this process; the previous procedure is stored before ours can run.
-    let prev = unsafe { GetWindowLongPtrW(t as _, GWLP_WNDPROC) } as usize;
-    if prev == 0 || prev == ours {
-        say(key, format!("raw mouse: registered to {t:#x} (flags {flags:#x}), procedure {prev:#x}, not guarded"));
-        return;
+    let mut found_any = false;
+    for d in slice {
+        let kind = match (d.usUsagePage, d.usUsage) {
+            (1, 2) => "raw mouse",
+            (1, 6) => "raw keyboard",
+            _ => continue,
+        };
+        found_any = true;
+        let (t, flags) = (d.hwndTarget as usize, d.dwFlags);
+        let key = t
+            .wrapping_add(flags as usize)
+            .wrapping_add((usize::from(d.usUsage)) << 24)
+            .wrapping_add(3);
+        if t == 0 || t == game {
+            log_raw_target_once(key, format!("{kind}: registered to {} (flags {flags:#x})", if t == 0 { "the focus window" } else { "the game window" }));
+            continue;
+        }
+        if RAW_TARGETS.iter().any(|(h, _)| h.load(Acquire) == t) {
+            continue;
+        }
+        let mut pid = 0u32;
+        // SAFETY: plain queries on a window handle.
+        unsafe { GetWindowThreadProcessId(t as _, &mut pid) };
+        if pid != my_pid {
+            log_raw_target_once(key, format!("{kind}: registered to {t:#x} of another process (flags {flags:#x}), left alone"));
+            continue;
+        }
+        // SAFETY: a window of this process; the previous procedure is stored before ours can run.
+        let prev = unsafe { GetWindowLongPtrW(t as _, GWLP_WNDPROC) } as usize;
+        if prev == 0 || prev == ours {
+            log_raw_target_once(key, format!("{kind}: registered to {t:#x} (flags {flags:#x}), procedure {prev:#x}, not guarded"));
+            continue;
+        }
+        let Some((slot_h, slot_p)) = RAW_TARGETS.iter().find(|(h, _)| h.load(Acquire) == 0) else {
+            log_raw_target_once(key, format!("{kind}: registered to {t:#x} (flags {flags:#x}), all {MAX_RAW_TARGETS} raw-target slots full"));
+            continue;
+        };
+        slot_p.store(prev, Release);
+        if slot_h.compare_exchange(0, t, AcqRel, Acquire).is_err() {
+            continue;
+        }
+        // SAFETY: as above; `(t, prev)` is visible before `h_raw_target_proc` can be called.
+        let was = unsafe { SetWindowLongPtrW(t as _, GWLP_WNDPROC, ours as isize) } as usize;
+        if was == 0 {
+            slot_h.store(0, Release);
+            slot_p.store(0, Release);
+            log_raw_target_once(key, format!("{kind}: registered to {t:#x} (flags {flags:#x}), SetWindowLongPtrW failed"));
+            continue;
+        }
+        if was != prev && was != ours {
+            slot_p.store(was, Release);
+        }
+        log_raw_target_once(key, format!("{kind}: registered to its own window {t:#x} (flags {flags:#x}, game window {game:#x}); its raw input is routed while the studio is open"));
     }
-    let Some((slot_h, slot_p)) = RAW_TARGETS.iter().find(|(h, _)| h.load(Acquire) == 0) else {
-        say(key, format!("raw mouse: registered to {t:#x} (flags {flags:#x}), all {MAX_RAW_TARGETS} raw-target slots full"));
-        return;
-    };
-    slot_p.store(prev, Release);
-    if slot_h.compare_exchange(0, t, AcqRel, Acquire).is_err() {
-        return;
+    if !found_any {
+        log_raw_target_once(2, "raw input: no mouse or keyboard registered in this process".into());
     }
-    // SAFETY: as above; `(t, prev)` is visible before `h_raw_target_proc` can be called.
-    let was = unsafe { SetWindowLongPtrW(t as _, GWLP_WNDPROC, ours as isize) } as usize;
-    if was == 0 {
-        slot_h.store(0, Release);
-        slot_p.store(0, Release);
-        say(key, format!("raw mouse: registered to {t:#x} (flags {flags:#x}), SetWindowLongPtrW failed"));
-        return;
-    }
-    if was != prev && was != ours {
-        slot_p.store(was, Release);
-    }
-    say(key, format!("raw mouse: registered to its own window {t:#x} (flags {flags:#x}, game window {game:#x}); its raw input is routed while the studio is open"));
 }
 
 // ------------------------------------------------------------------ installation

@@ -98,18 +98,57 @@ pub fn publish(
     kind_of: &dyn Fn(u32) -> u32,
     is_grooming_kind: &dyn Fn(u32) -> bool,
 ) {
-    if !on() || pairs.is_empty() || lead >= LEADS {
+    if !on() || lead >= LEADS {
         return;
     }
+    let pairs: Vec<(u32, u32)> = pairs
+        .iter()
+        .copied()
+        .filter(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let before: Vec<(u32, u32)> = before
+        .iter()
+        .copied()
+        .filter(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item))
+        .collect();
     if let Ok(mut p) = PUBLISHED.lock() {
-        let merged_before = match p[lead].as_ref() {
-            Some(prev) => crate::dress_gate_logic::merge_before_pairs(&prev.pairs, &prev.before, before, kind_of, is_grooming_kind),
-            None => before.to_vec(),
+        let mut merged_before = match p[lead].as_ref() {
+            Some(prev) => crate::dress_gate_logic::merge_before_pairs(&prev.pairs, &prev.before, &before, kind_of, is_grooming_kind),
+            None => before,
         };
+        merged_before.retain(|&(item, _)| !crate::preview_copy::is_perschar_dirt_item(item));
         let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        p[lead] = Some(Published { generation: g, pairs: pairs.to_vec(), before: merged_before, story });
+        p[lead] = Some(Published { generation: g, pairs, before: merged_before, story });
         LIVE_GEN[lead].store(g, Release);
     }
+}
+
+/// Removes every entry in `lead`'s active `pairs` and `before` whose item is in `items` (e.g. persistent dirt MetaPed
+/// items on Clean), bumping `generation` + `LIVE_GEN[lead]` if anything changed. Returns total entries removed.
+pub fn strip_items(lead: usize, items: &[u32]) -> usize {
+    if lead >= LEADS || items.is_empty() {
+        return 0;
+    }
+    let Ok(mut p) = PUBLISHED.lock() else {
+        return 0;
+    };
+    let Some(s) = p[lead].as_mut() else {
+        return 0;
+    };
+    let had_pairs = s.pairs.len();
+    let had_before = s.before.len();
+    s.pairs.retain(|&(i, _)| !items.contains(&i));
+    s.before.retain(|&(i, _)| !items.contains(&i));
+    let removed = (had_pairs - s.pairs.len()) + (had_before - s.before.len());
+    if removed > 0 {
+        let g = GEN.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+        s.generation = g;
+        LIVE_GEN[lead].store(g, Release);
+    }
+    removed
 }
 
 /// A dress of the title took pieces off that `lead`'s set holds (the wheel's take-off): they leave the set, so the gate
@@ -178,8 +217,11 @@ pub fn generation_for(lead: usize) -> u32 {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn leads_are_isolated_and_clear_lead_keeps_other_lead() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let kind_of = |i: u32| match i {
             1 | 100 | 101 => 10,
             2 | 200 => 20,
@@ -217,5 +259,42 @@ mod tests {
         assert!(update_item_var(1, 300, 99).is_none());
         clear();
         assert_eq!(generation_for(1), 0);
+    }
+
+    #[test]
+    fn strip_items_removes_pairs_and_before_and_publish_filters_perschar_dirt() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kind_of = |i: u32| i;
+        let no_grm = |_: u32| false;
+        const DIRT_STAGE4: u32 = 0x1854_a29a;
+        const DIRT_STAGE0: u32 = 0x1842_4d55;
+
+        ON.store(true, Relaxed);
+        clear();
+        // Publish automatically strips perschar dirt items from both `pairs` and `before`.
+        publish(
+            &[(100, 1), (DIRT_STAGE4, 1), (200, 1)],
+            &[(10, 1), (DIRT_STAGE0, 1), (20, 1)],
+            1,
+            0xCAFE,
+            &kind_of,
+            &no_grm,
+        );
+        let g1 = generation_for(1);
+        assert_ne!(g1, 0);
+        let (_, pairs, before, _) = take_if_new(1, 0).unwrap();
+        assert_eq!(pairs, vec![(100, 1), (200, 1)]);
+        assert_eq!(before, vec![(10, 1), (20, 1)]);
+
+        // `strip_items` removes arbitrary items from both `pairs` and `before` and bumps generation.
+        assert_eq!(strip_items(1, &[999]), 0);
+        assert_eq!(generation_for(1), g1, "no-op strip does not bump generation");
+        assert_eq!(strip_items(1, &[200, 10]), 2);
+        let g2 = generation_for(1);
+        assert_ne!(g2, g1);
+        let (_, pairs2, before2, _) = take_if_new(1, g1).unwrap();
+        assert_eq!(pairs2, vec![(100, 1)]);
+        assert_eq!(before2, vec![(20, 1)]);
+        clear();
     }
 }

@@ -156,6 +156,14 @@ pub(crate) mod nat {
     pub const SET_PERSCHAR_DIRT_ZONE_LEVEL: u64 = 0x5599_F0AA_2537_F0C7;
     pub const RESET_SPECIFIC_PERSCHAR_DIRT_ZONE_BY_HASH: u64 = 0x1BEB_B141_206D_576B;
     pub const RESET_PERSCHAR_DIRT: u64 = 0xB97D_FBC7_24BF_CF47;
+    /// PED::_SET_PED_DAMAGE_CLEANLINESS (Ped, int 0..=3): 1.0.2.1 RVA 0x04BD86D0; 3 = cleanest tier.
+    pub const SET_PED_DAMAGE_CLEANLINESS: u64 = 0xFE57_F85A_8AD7_8DFE;
+    /// MISC::_REMOVE_CONFLICTING_OUTFIT_COLLECTION_ITEMS (u32 coll, ptr 0 = all default dirt zones): 1.0.2.1 RVA 0x03E8EF60.
+    pub const REMOVE_CONFLICTING_OUTFIT_COLLECTION_ITEMS: u64 = 0x24B7_F84B_4D18_9D25;
+    pub const REQUEST_OUTFIT_COLLECTION: u64 = 0xF3C8_7E2F_9F2F_F6B1;
+    pub const RELEASE_OUTFIT_COLLECTION: u64 = 0x8D7F_C247_5110_7432;
+    pub const COPY_PED_OUTFIT_TO_COLLECTION: u64 = 0xB50C_7619_AE6B_8700;
+    pub const FORCE_APPLY_OUTFIT_FROM_COLL: u64 = 0x445E_49C5_5E96_BD9E;
 }
 
 /// Game routines called directly, by RVA in game_scarlett_master.exe 1.0.2.1, each checked by its first 16 bytes.
@@ -171,9 +179,127 @@ const S_RESOLVE_ENTITY: Site = Site { rva: 0x0526_E340, bytes: [0x56, 0x48, 0x83
 const S_GET_PED_DMG_SET: Site = Site { rva: 0x0093_8FD0, bytes: [0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x30, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00, 0xe8] };
 /// Removes a decal handle from `CPedDamageSet*` unconditionally (clears mud/dirt/blood/bruise packs that `CLEAR_PED_*_BY_ZONE` skips).
 const S_REMOVE_PED_DECAL: Site = Site { rva: 0x0093_A7A0, bytes: [0x56, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0x14, 0x14, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x1b] };
+/// Resolves `ext` (`*(usize*)(CPed* + 0x28)`) -> `comp_0x12*` (ped dirt intensity component; game_scarlett_master.exe 1.0.2.1).
+const S_GET_DIRT_COMP: Site = Site { rva: 0x04E5_86E0, bytes: [0x48, 0x83, 0xc1, 0x18, 0xba, 0x12, 0x00, 0x00, 0x00, 0xe9, 0xe2, 0x7e, 0x21, 0x00, 0xcc, 0xcc] };
+/// Marks `comp_0x12*` dirty after writing `[comp + 0xa4]` (game_scarlett_master.exe 1.0.2.1; tail of `SET_PERSCHAR_DIRT_INTENSITY`).
+const S_MARK_DIRT_DIRTY: Site = Site { rva: 0x050B_6BD0, bytes: [0x0f, 0xb6, 0x41, 0x18, 0xa8, 0x02, 0x74, 0x01, 0xc3, 0x48, 0x8b, 0x51, 0x08, 0x48, 0x85, 0xd2] };
+/// Anchor (`MISC::_REMOVE_CONFLICTING_OUTFIT_COLLECTION_ITEMS` 1.0.2.1) validating the `0x0AB569F8` perschar dirt table layout.
+const S_REMOVE_CONFLICTING_OUTFIT_COLL: Site = Site { rva: 0x03E8_EF60, bytes: [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x2b, 0x48] };
 static RESOLVE_FAULTED: AtomicBool = AtomicBool::new(false);
 const RVA_PED_POOL: usize = 0x0ABB_6918;
+const RVA_PERSCHAR_DIRT_ZONES: usize = 0x0AB5_69F8;
+const RVA_PERSCHAR_DIRT_COUNT: usize = 0x0AB5_6A00;
 const PED_TASK_TYPE_HASH: u64 = 0x50C4_00F3_3D4A_0D55;
+
+/// Verified GTA VI 1.0.2.1 Jason Stage 0–4 persistent dirt MetaPed item hashes (sorted ascending for binary search).
+/// Acts as fallback/union with the runtime table at `base + 0x0AB569F8`.
+/// Note: `0x10a378ae, 0x11ab0a19, 0x17ac4f72, 0x55df024b` are NOT included — live logs show Jason wears them
+/// concurrently alongside Stage 0 dirt (`0x18424d55..0x821a7647`) and in clean stock outfits, so they belong to a
+/// separate non-dirt body layer.
+const STATIC_PERSCHAR_DIRT_ITEMS: [u32; 20] = [
+    0x1842_4d55, // Stage 0
+    0x1854_a29a, // Stage 4
+    0x2773_ebbc, // Stage 3
+    0x28ae_ee2e, // Stage 1
+    0x2d0c_cc2d, // Stage 3
+    0x3b4e_68b0, // Stage 4
+    0x4091_0d8d, // Stage 1
+    0x4162_0f33, // Stage 3
+    0x435c_f886, // Stage 1
+    0x4e82_a970, // Stage 2
+    0x4fb7_abde, // Stage 4
+    0x5058_92c4, // Stage 1
+    0x5118_1400, // Stage 0
+    0x5fd3_31b9, // Stage 2
+    0x69e0_602b, // Stage 0
+    0x821a_7647, // Stage 0
+    0xee96_4f1e, // Stage 3
+    0xf3b1_8438, // Stage 4
+    0xf6ed_0aab, // Stage 2
+    0xfcb5_eb5d, // Stage 2
+];
+
+/// Cached sorted union of runtime (`base + 0x0AB569F8`) + static perschar dirt MetaPed item hashes (non-empty once primed).
+static PERSCHAR_DIRT_CACHE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static DIRT_TABLE_PRIMED: AtomicBool = AtomicBool::new(false);
+static DIRT_TABLE_NEXT_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Walks the 3-level perschar dirt table (zones[stride 0x30] -> pcs[stride 0x20] -> items[stride 8]) with strict bounds.
+fn read_perschar_dirt_table_at(zones_ptr: usize, zones_count: usize) -> Vec<u32> {
+    if zones_ptr < 0x1_0000 || zones_count == 0 || zones_count > 32 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for z in 0..zones_count {
+        let Some(zone) = z.checked_mul(0x30).and_then(|off| zones_ptr.checked_add(off)) else { break };
+        let Some(pcs_count) = crate::mem::u16(zone + 0x18).map(usize::from) else { continue };
+        if pcs_count == 0 || pcs_count > 64 {
+            continue;
+        }
+        let Some(pcs_ptr) = rd(zone + 0x10) else { continue };
+        for p in 0..pcs_count {
+            let Some(pc) = p.checked_mul(0x20).and_then(|off| pcs_ptr.checked_add(off)) else { break };
+            let Some(items_count) = crate::mem::u16(pc + 0x18).map(usize::from) else { continue };
+            if items_count == 0 || items_count > 64 {
+                continue;
+            }
+            let Some(items_ptr) = rd(pc + 0x10) else { continue };
+            for k in 0..items_count {
+                let Some(entry) = k.checked_mul(8).and_then(|off| items_ptr.checked_add(off)) else { break };
+                let Some(item_hash) = crate::mem::u32(entry) else { break };
+                if item_hash != 0 {
+                    out.push(item_hash);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_perschar_dirt_table(b: usize) -> Vec<u32> {
+    if b == 0 || !site_ok(b, &S_REMOVE_CONFLICTING_OUTFIT_COLL) {
+        return Vec::new();
+    }
+    let (Some(zones_ptr), Some(zones_count)) = (rd(b + RVA_PERSCHAR_DIRT_ZONES), crate::mem::u16(b + RVA_PERSCHAR_DIRT_COUNT).map(usize::from)) else {
+        return Vec::new();
+    };
+    read_perschar_dirt_table_at(zones_ptr, zones_count)
+}
+
+/// All known GTA VI perschar persistent-dirt MetaPed item hashes: reads the runtime table at `base + 0x0AB569F8`
+/// (cached once non-empty) unioned with the 20 verified Stage 0–4 fallback hashes.
+pub fn perschar_dirt_items() -> Vec<u32> {
+    if let Ok(cache) = PERSCHAR_DIRT_CACHE.lock() {
+        if !cache.is_empty() {
+            return cache.clone();
+        }
+    }
+    let mut live = read_perschar_dirt_table(base());
+    if !live.is_empty() {
+        live.extend_from_slice(&STATIC_PERSCHAR_DIRT_ITEMS);
+        live.sort_unstable();
+        live.dedup();
+        if let Ok(mut cache) = PERSCHAR_DIRT_CACHE.lock() {
+            *cache = live.clone();
+        }
+        if !DIRT_TABLE_PRIMED.swap(true, AcqRel) {
+            crate::body_split::purge_dirt_entries();
+        }
+        return live;
+    }
+    STATIC_PERSCHAR_DIRT_ITEMS.to_vec()
+}
+
+/// Fast non-blocking check whether `item` is a perschar persistent-dirt MetaPed item. Safe from any thread.
+pub fn is_perschar_dirt_item(item: u32) -> bool {
+    if item == 0 {
+        return false;
+    }
+    if STATIC_PERSCHAR_DIRT_ITEMS.binary_search(&item).is_ok() {
+        return true;
+    }
+    PERSCHAR_DIRT_CACHE.try_lock().ok().is_some_and(|g| g.binary_search(&item).is_ok())
+}
 
 const SPAWN_TIMEOUT_MS: u64 = 15_000;
 const RELEASE_WAIT_MS: u64 = 50;
@@ -279,6 +405,13 @@ struct Copy {
     parked_gen: u64,
     /// When the copy's script last ran (Parked: forgotten after PARKED_OWNER_LOST_MS without it).
     owner_seen: u64,
+    /// True while `St::Spawning` is waiting on a `CREATE_PED_OUTFIT_VARIANT` call given an explicit outfit record,
+    /// so a refusal (e.g. status 7 on an odd model) falls back once to spawning with `outfit = None`.
+    spawn_with_outfit: bool,
+    /// Set after an explicit-outfit spawn fails so a retry via `St::Loading` uses `outfit = None`.
+    skip_spawn_outfit: bool,
+    /// `(spot, heading)` used for the active `Kind::Stand` / `Kind::Create` spawn, reused on outfit-fallback retry.
+    spawn_place: ([u64; 2], u32),
     /// The Mandy parlor copy beside a Lucia copy (owner 12-11, option A).
     parlor: Parlor,
 }
@@ -310,6 +443,9 @@ const NO_COPY: Copy = Copy {
     park: false,
     parked_gen: 0,
     owner_seen: 0,
+    spawn_with_outfit: false,
+    skip_spawn_outfit: false,
+    spawn_place: ([0, 0], 0),
     parlor: NO_PARLOR,
 };
 
@@ -576,9 +712,31 @@ pub(crate) fn current() -> Option<(usize, usize)> {
     current_program(base, image_size(base))
 }
 
+const DEFAULT_SPAWN_OUTFIT_C1: u64 = (-15_793_149i32) as u32 as u64;
+
+fn spawn_outfit_arg_pair(outfit: Option<(u64, u64)>) -> (u64, u64) {
+    match outfit {
+        Some((c0, c1)) if c0 != 0 => (c0, c1),
+        _ => (0, DEFAULT_SPAWN_OUTFIT_C1),
+    }
+}
+
 /// Asks the game for a ped of `model` at `pos` (two cells: x|y, z|w), facing `heading` (f32 radian bits, as
-/// GET_ENTITY_HEADING returns it). `Ok(None)`: the script on this thread has no ped task yet, try a later tick.
+/// GET_ENTITY_HEADING returns it), with the default unspecified outfit. `Ok(None)`: the script on this thread has no
+/// ped task yet, try a later tick.
 pub(crate) fn spawn_begin(model: u64, pos: [u64; 2], heading: u32) -> Result<Option<Spawn>, String> {
+    spawn_begin_with_outfit(model, pos, heading, None)
+}
+
+/// Asks the game for a ped of `model` at `pos` (two cells: x|y, z|w), facing `heading` (f32 radian bits, as
+/// GET_ENTITY_HEADING returns it), optionally passing an explicit `(c0, c1)` outfit record to
+/// `CREATE_PED_OUTFIT_VARIANT` (args[8], args[9]; Modmee 0.43.7 `spawn_outfit.inc`, GPL-3.0-or-later).
+pub(crate) fn spawn_begin_with_outfit(
+    model: u64,
+    pos: [u64; 2],
+    heading: u32,
+    outfit: Option<(u64, u64)>,
+) -> Result<Option<Spawn>, String> {
     let base = base();
     let Some((prog, slot)) = (base != 0).then(current).flatten() else {
         waiting("no script program on this thread (TLS scan found none)");
@@ -592,7 +750,8 @@ pub(crate) fn spawn_begin(model: u64, pos: [u64; 2], heading: u32) -> Result<Opt
     if !site_ok(base, &S_TASK_PIN) || !site_ok(base, &S_TASK_UNPIN) {
         return Err("pin/unpin routines are not what this build expects".into());
     }
-    let args = [model, pos[0], pos[1], u64::from(heading), 1, 0, 1, 0, 0, (-15_793_149i32) as u32 as u64, 1, 0, 0, u64::from(token)];
+    let (outfit_c0, outfit_c1) = spawn_outfit_arg_pair(outfit);
+    let args = [model, pos[0], pos[1], u64::from(heading), 1, 0, 1, 0, outfit_c0, outfit_c1, 1, 0, 0, u64::from(token)];
     let Some(r) = invoke(nat::CREATE_PED_OUTFIT_VARIANT, &args) else { return Err("the create call was refused".into()) };
     let task = r[0] as usize;
     if crate::mem::u64(task).is_none() {
@@ -1275,6 +1434,29 @@ fn clean_ped(h: H, ptr: usize, who: &str) {
             }
         }
     }
+    // For non-perschar peds (preview copy / parlor copy, where pc_hash == 0), directly zero `[comp_0x12 + 0xa4]` and
+    // mark dirty exactly as `SET_PERSCHAR_DIRT_INTENSITY` (0x1427ca230) does for perschar peds.
+    let mut dirt_comp_cleared = false;
+    if pc_hash_called == 0 && b != 0 && ptr != 0 && site_ok(b, &S_GET_DIRT_COMP) && site_ok(b, &S_MARK_DIRT_DIRTY) {
+        if let Some(ext) = rd(ptr + 0x28) {
+            let get_dirt_comp: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(b + S_GET_DIRT_COMP.rva) };
+            let mark_dirt_dirty: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + S_MARK_DIRT_DIRTY.rva) };
+            if let Ok(comp) = crate::guard::guarded(|| get_dirt_comp(ext)) {
+                if comp >= 0x1_0000
+                    && crate::mem::u32(comp + 0xa4).is_some_and(|bits| bits != 0)
+                    && crate::mem::write_bytes(comp + 0xa4, &0.0f32.to_le_bytes())
+                {
+                    let _ = crate::guard::guarded(|| mark_dirt_dirty(comp));
+                    dirt_comp_cleared = true;
+                }
+            }
+        }
+    }
+    // Cleanest damage cleanliness tier (0..=3 verified in 0x144be1880).
+    // Note: 0xE87223F8BC3B8547 (misnamed `PED::_SET_MISSION_ENTITY_DIRT_LEVEL` in natives.1.0.2.1.json, RVA 0x03E90D20)
+    // is actually `SET_PED_HEIGHT_IMPERIAL(ped, int feet [0..=7], int inches [0..=11])` writing `[comp_0x22 + 0x30]`
+    // scale; `CLEAR_PED_ENV_DIRT` below already zeros `[comp_0x22 + 0x154..0x160]` (read by `GET_PED_DIRT_LEVEL`).
+    let _ = invoke(nat::SET_PED_DAMAGE_CLEANLINESS, &[h.0, h.1, 3]);
     let _ = invoke(nat::CLEAR_PED_DECORATIONS, &args);
     let _ = invoke(nat::CLEAR_PED_BLOOD_DAMAGE, &args);
     let _ = invoke(nat::CLEAR_PED_ENV_DIRT, &args);
@@ -1314,11 +1496,46 @@ fn clean_ped(h: H, ptr: usize, who: &str) {
             }
         }
     }
+    // Strip all perschar dirt MetaPed items from `h`'s live outfit via a temporary outfit collection (essential for
+    // COPY_PED / PARLOR_PED where `pc_hash == 0`, and as a synchronous fallback on player).
+    let mut dirt_items_stripped = 0usize;
+    if let Some(coll) = invoke(nat::REQUEST_OUTFIT_COLLECTION, &[])
+        .map(|r| r[0] as u32)
+        .filter(|&c| crate::probe_logic::coll_valid(c))
+    {
+        let copied = invoke(nat::COPY_PED_OUTFIT_TO_COLLECTION, &[h.0, h.1, u64::from(coll)])
+            .is_some_and(|r| (r[0] as u32) != 0);
+        if copied {
+            let before = crate::coll_dress::coll_items(coll);
+            let _ = invoke(nat::REMOVE_CONFLICTING_OUTFIT_COLLECTION_ITEMS, &[u64::from(coll), 0u64]);
+            let after = crate::coll_dress::coll_items(coll);
+            let should_apply = match (before.as_ref(), after.as_ref()) {
+                (Some(b_items), Some(a_items)) => {
+                    dirt_items_stripped = b_items.len().saturating_sub(a_items.len());
+                    dirt_items_stripped > 0 && !a_items.is_empty()
+                }
+                _ => {
+                    // Fallback when collection items cannot be inspected under the outfit lock: check the ped's live
+                    // worn list directly so we only force-apply when dirt MetaPed items are actually worn.
+                    b != 0
+                        && ptr != 0
+                        && crate::probe_logic::read_ped(&crate::live::ProcMem, b, ptr)
+                            .meta
+                            .and_then(|m| crate::probe_logic::read_worn(&crate::live::ProcMem, m).ok())
+                            .is_some_and(|(w, _)| w.iter().any(|p| is_perschar_dirt_item(p.item)))
+                }
+            };
+            if should_apply && (ptr == 0 || crate::size_guard::before_dress(ptr).is_ok()) {
+                let _ = invoke(nat::FORCE_APPLY_OUTFIT_FROM_COLL, &[u64::from(coll), 0, h.0, h.1, 0]);
+            }
+        }
+        let _ = invoke(nat::RELEASE_OUTFIT_COLLECTION, &[u64::from(coll)]);
+    }
     let dirt_after = invoke(nat::GET_PED_DIRT_LEVEL, &args).map_or(-1.0, |r| f32::from_bits(r[0] as u32));
     let dirty_after = invoke(nat::IS_DIRTY, &args).is_some_and(|r| (r[0] as u32) != 0);
     let muddy_after = invoke(nat::IS_MUDDY_PED, &args).is_some_and(|r| (r[0] as u32) != 0);
     crate::log(&format!(
-        "clean_ped: {who} handle={:#x}:{:#x} ptr={:#x} pc_hash={:#x} dirt={dirt_before:.2}->{dirt_after:.2} decals={decals_before}->{decals_after} dirty={dirty_after} muddy={muddy_after}",
+        "clean_ped: {who} handle={:#x}:{:#x} ptr={:#x} pc_hash={:#x} dirt={dirt_before:.2}->{dirt_after:.2} decals={decals_before}->{decals_after} dirt_items_stripped={dirt_items_stripped} cleanliness=3 dirt_comp_cleared={dirt_comp_cleared} dirty={dirty_after} muddy={muddy_after}",
         h.0, h.1, ptr, pc_hash_called
     ));
 }
@@ -1328,6 +1545,15 @@ pub fn tick() {
     let b = base();
     if crate::vise_link::save_loading(b) {
         return;
+    }
+    // Lazily prime the runtime perschar dirt table cache once the game populates `base + 0x0AB569F8` so
+    // `body_split` and `dress_gate` filter all perschars' dirt items even before Clean is clicked.
+    if b != 0 && !DIRT_TABLE_PRIMED.load(Acquire) {
+        let now = now_ms();
+        if now >= DIRT_TABLE_NEXT_PROBE_MS.load(Relaxed) {
+            DIRT_TABLE_NEXT_PROBE_MS.store(now + 2_000, Relaxed);
+            let _ = perschar_dirt_items();
+        }
     }
     if CLEAN_REQUESTED.swap(false, AcqRel) {
         // Zero live wet/sweat slider values so `skin_tone::wet_tick()` does not re-wet the ped 500 ms later.
@@ -1339,6 +1565,16 @@ pub fn tick() {
             if changed {
                 sk.rev += 1;
             }
+        }
+        // Strip persistent dirt MetaPed items from `dress_gate` for both leads BEFORE resetting player dirt so
+        // `dress_gate` cannot slam saved muddy Stage 4 items right back onto the player on the next APPLY_OUTFIT.
+        let dirt = perschar_dirt_items();
+        let mut gate_stripped = 0usize;
+        for lead_idx in 0..crate::dress_gate::LEADS {
+            gate_stripped += crate::dress_gate::strip_items(lead_idx, &dirt);
+        }
+        if gate_stripped > 0 {
+            crate::log(&format!("clean_ped: stripped {gate_stripped} perschar dirt entries from dress_gate"));
         }
         let resolve_ptr = |h: H, cached: usize| -> usize {
             if cached != 0 || b == 0 {
@@ -1358,6 +1594,10 @@ pub fn tick() {
                     clean_ped(h, resolve_ptr(h, ptr), who);
                 }
             }
+        }
+        crate::coll_dress::mark_player_pairs_stale();
+        if WANT.load(Relaxed) {
+            crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
         }
     }
     if !ENABLED.load(Relaxed) {
@@ -1487,7 +1727,7 @@ pub fn tick() {
                     let z = f32::from_bits(pos[1] as u32) - 1.0;
                     let zw = (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits());
                     SPAWNING_COPY.store(true, Release);
-                    let res = spawn_begin(model, [pos[0], zw], heading);
+                    let res = spawn_begin_with_outfit(model, [pos[0], zw], heading, None);
                     SPAWNING_COPY.store(false, Release);
                     match res {
                         Ok(None) => {} // no script with a ped task on this thread yet: wait for one
@@ -1568,24 +1808,41 @@ pub fn tick() {
                 npc_done(&mut c);
                 return crate::target::refuse(kind, "the spot in front of you is unknown");
             };
-            match spawn_begin(key, spot, heading) {
+            let outfit = if c.skip_spawn_outfit {
+                None
+            } else {
+                crate::pswap::wears::clothed_spawn_outfit(key)
+            };
+            let mut used_outfit = outfit.is_some();
+            let mut res = spawn_begin_with_outfit(key, spot, heading, outfit);
+            if res.is_err() && used_outfit {
+                npc_note_with("spawn_outfit_fallback", || {
+                    format!("model={key:#x} begin_err={}; retrying without outfit", res.as_ref().err().map_or("", String::as_str))
+                });
+                used_outfit = false;
+                c.skip_spawn_outfit = true;
+                res = spawn_begin_with_outfit(key, spot, heading, None);
+            }
+            match res {
                 Ok(None) if now.saturating_sub(c.since) < MODEL_LOAD_MS + NO_SCRIPT_MS => {}
                 Ok(None) => {
                     let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
                     npc_done(&mut c);
-                    crate::target::refuse(Kind::Create(key), "no game script could make the person here");
+                    crate::target::refuse(kind, "no game script could make the person here");
                 }
                 Ok(Some(sp)) => {
                     c.sp = sp;
                     c.owner = sp.owner;
+                    c.spawn_with_outfit = used_outfit;
+                    c.spawn_place = (spot, heading);
                     c.st = St::Spawning;
                     c.since = now;
-                    npc_note_with("spawning", || format!("model={key:#x} loaded={loaded} program={:#x}", sp.owner));
+                    npc_note_with("spawning", || format!("model={key:#x} loaded={loaded} outfit={used_outfit} program={:#x}", sp.owner));
                 }
                 Err(e) => {
                     let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
                     npc_done(&mut c);
-                    crate::target::refuse(Kind::Create(key), &e);
+                    crate::target::refuse(kind, &e);
                 }
             }
         }
@@ -1593,6 +1850,7 @@ pub fn tick() {
             Polled::Wait => {}
             Polled::Done(h) => {
                 c.h = h;
+                c.spawn_with_outfit = false;
                 if c.kind.is_npc() {
                     c.source = h;
                     let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
@@ -1604,6 +1862,41 @@ pub fn tick() {
                 c.since = now;
             }
             Polled::Failed(e) => {
+                if c.spawn_with_outfit {
+                    c.spawn_with_outfit = false;
+                    c.skip_spawn_outfit = true;
+                    if want && crate::target::wanted() == c.kind {
+                        let (spot, heading) = c.spawn_place;
+                        npc_note_with("spawn_outfit_fallback", || {
+                            format!("model={:#x} err={e}; retrying without outfit", c.model)
+                        });
+                        match spawn_begin_with_outfit(c.model, spot, heading, None) {
+                            Ok(Some(sp)) => {
+                                c.sp = sp;
+                                c.owner = sp.owner;
+                                c.since = now;
+                                return;
+                            }
+                            Ok(None) => {
+                                // Current script has no ped task: retry without outfit via Loading on the next ped-task tick.
+                                c.st = St::Loading;
+                                c.since = now;
+                                return;
+                            }
+                            Err(e2) => {
+                                let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
+                                let k = c.kind;
+                                npc_note("spawn_refused", &e2);
+                                npc_done(&mut c);
+                                return crate::target::refuse(k, &format!("the game did not make the person ({e2})"));
+                            }
+                        }
+                    } else {
+                        let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
+                        npc_note("spawn_dropped", "menu closed or target changed after outfit spawn refusal");
+                        return npc_done(&mut c);
+                    }
+                }
                 if c.kind.is_npc() {
                     let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
                     let k = c.kind;
@@ -1746,10 +2039,12 @@ pub fn tick() {
             c.ptr = p;
             publish_target(&c);
             COPY_PED.store(p, Release);
+            if let Kind::Stand(key) | Kind::Create(key) = c.kind {
+                crate::pswap::wears::dress_clothed_stand_if_bare(p, key);
+            }
             // Kind::Stand already wears the browsed model's own outfit once render_gate passes: show immediately so
             // browsing Models does not flash an empty stage for up to SHOW_BY_MS (3 s).
-            if let Kind::Stand(key) = c.kind {
-                crate::pswap::wears::dress_clothed_stand_if_bare(p, key);
+            if let Kind::Stand(_) = c.kind {
                 ent_bool(nat::SET_ENTITY_VISIBLE, c.h, true);
                 if c.kind.hides_player() {
                     set_hidden(&mut c, true);
@@ -2353,7 +2648,7 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
             // a metre lower: the game sets a new ped down a metre above the place asked for (placed exactly after)
             let z = f32::from_bits(pos[1] as u32) - 1.0;
             let zw = (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits());
-            match spawn_begin(key, [pos[0], zw], heading) {
+            match spawn_begin_with_outfit(key, [pos[0], zw], heading, None) {
                 Ok(None) if now.saturating_sub(p.since) > MODEL_LOAD_MS + NO_SCRIPT_MS => {
                     c.parlor = p;
                     return parlor_give_up(c, "no game script could make the Mandy copy here");
@@ -2855,5 +3150,54 @@ mod pool_scan_tests {
         assert_eq!(calls.get(), 2);
         cached_scan(&cache, 1000 + POOL_SCAN_TTL_MS, 2, scan);
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn static_perschar_dirt_table_is_sorted_and_excludes_non_dirt_body_items() {
+        assert_eq!(STATIC_PERSCHAR_DIRT_ITEMS.len(), 20);
+        assert!(STATIC_PERSCHAR_DIRT_ITEMS.windows(2).all(|w| w[0] < w[1]));
+        assert!(is_perschar_dirt_item(0x1854_a29a));
+        assert!(is_perschar_dirt_item(0x1842_4d55));
+        assert!(!is_perschar_dirt_item(0));
+        // Jason's clean non-dirt 4-zone layer must never be classified as perschar dirt.
+        for non_dirt in [0x10a3_78ae, 0x11ab_0a19, 0x17ac_4f72, 0x55df_024b] {
+            assert!(!is_perschar_dirt_item(non_dirt));
+        }
+    }
+
+    #[test]
+    fn perschar_dirt_table_reader_walks_zones_pcs_items_with_bounds() {
+        let mut items = vec![0u8; 2 * 8];
+        items[0..4].copy_from_slice(&0xDEAD_0001u32.to_le_bytes());
+        items[4] = 4; // stage 4
+        items[8..12].copy_from_slice(&0xDEAD_0002u32.to_le_bytes());
+        items[12] = 0;
+
+        let mut pcs = vec![0u8; 0x20];
+        pcs[0..4].copy_from_slice(&0x072B_3FF4u32.to_le_bytes());
+        pcs[0x10..0x18].copy_from_slice(&(items.as_ptr() as u64).to_le_bytes());
+        pcs[0x18..0x1a].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut zones = vec![0u8; 0x30];
+        zones[0..4].copy_from_slice(&0xA40C_2AD1u32.to_le_bytes());
+        zones[0x10..0x18].copy_from_slice(&(pcs.as_ptr() as u64).to_le_bytes());
+        zones[0x18..0x1a].copy_from_slice(&1u16.to_le_bytes());
+
+        crate::mem::read_snapshot_now();
+        let got = read_perschar_dirt_table_at(zones.as_ptr() as usize, 1);
+        assert_eq!(got, vec![0xDEAD_0001, 0xDEAD_0002]);
+        assert!(read_perschar_dirt_table_at(zones.as_ptr() as usize, 33).is_empty(), "zones_count > 32 rejected");
+        assert!(read_perschar_dirt_table_at(0x100, 1).is_empty(), "low pointer rejected");
+    }
+
+    #[test]
+    fn spawn_outfit_arg_pair_uses_explicit_cells_only_when_c0_nonzero() {
+        let default = (0u64, (-15_793_149i32) as u32 as u64);
+        assert_eq!(spawn_outfit_arg_pair(None), default);
+        assert_eq!(spawn_outfit_arg_pair(Some((0, 4))), default);
+        assert_eq!(
+            spawn_outfit_arg_pair(Some((0xabcd_1234_6cfa_5ca3, 4))),
+            (0xabcd_1234_6cfa_5ca3, 4)
+        );
     }
 }

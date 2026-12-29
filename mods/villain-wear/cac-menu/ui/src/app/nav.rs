@@ -234,10 +234,11 @@ impl App {
                             let _ = self.ctl_nav(k);
                         }
                     } else if on_bottom {
-                        let on_first_btn_row = matches!(
-                            self.ctl_focus,
-                            Some(Ctl::LookBtn(LookAct::Apply | LookAct::Overwrite | LookAct::Delete | LookAct::New))
-                        );
+                        let on_first_btn_row = if self.saved.is_empty() {
+                            matches!(self.ctl_focus, Some(Ctl::LookBtn(LookAct::New)))
+                        } else {
+                            matches!(self.ctl_focus, Some(Ctl::LookBtn(LookAct::Scope(_))))
+                        };
                         if k == Key::Up && on_first_btn_row {
                             if !self.saved.is_empty() {
                                 self.ctl_focus = None;
@@ -780,14 +781,18 @@ impl App {
             self.note("Reading the shared characters", Tone::Neutral);
             return;
         }
+        if let LookAct::Scope(s) = a {
+            self.confirm_delete = None;
+            self.set_look_scope(s);
+            return;
+        }
         if a == LookAct::New {
             self.confirm_delete = None;
             self.do_save_new();
             return;
         }
         if a == LookAct::FullReset {
-            self.confirm_delete = None;
-            self.full_reset_look();
+            self.request_full_reset();
             return;
         }
         if a == LookAct::Overwrite {
@@ -801,18 +806,43 @@ impl App {
                 // a saved NPC's person is for Spawn; wearing the look never changes the lead's model
                 let mut look = look;
                 look.model = None;
+                self.confirm_delete = None;
                 self.full_reset = false;
-                self.set_look(look.clone(), true);
-                self.wear_state_reset();
-                self.unworn = true;
-                self.wearing = true;
-                self.worn_mark = false;
-                self.applied_look = Some(look.clone());
-                self.saved_host_baseline = Some(look.outfit.pieces().to_vec());
-                self.baseline = Some(look);
-                self.look_name = name;
-                self.dirty = true;
-                self.note("Look applied", Tone::Good);
+                let scope = self.look_scope;
+                match scope {
+                    LookScope::Outfit | LookScope::Whole => {
+                        self.set_look(look.clone(), true);
+                        self.wear_state_reset();
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look.clone(), scope));
+                        self.saved_host_baseline = Some(look.outfit.pieces().to_vec());
+                        self.baseline = Some(look);
+                        self.look_name = name;
+                        self.dirty = true;
+                        self.note(
+                            if scope == LookScope::Whole { "Whole look applied" } else { "Outfit applied" },
+                            Tone::Good,
+                        );
+                    }
+                    LookScope::Body => {
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look, LookScope::Body));
+                        self.dirty = true;
+                        self.note("Body sliders applied", Tone::Good);
+                    }
+                    LookScope::Face => {
+                        self.unworn = true;
+                        self.wearing = true;
+                        self.worn_mark = false;
+                        self.applied_look = Some((look, LookScope::Face));
+                        self.dirty = true;
+                        self.note("Face sliders applied", Tone::Good);
+                    }
+                }
             }
             LookAct::Delete => {
                 if self.confirm_delete != Some(self.look_sel) {
@@ -834,29 +864,8 @@ impl App {
             }
             #[cfg(feature = "testkit")]
             LookAct::PhotoSpot => {}
-            LookAct::New | LookAct::Overwrite | LookAct::Export | LookAct::Import | LookAct::BugReport | LookAct::MoveUp | LookAct::MoveDown | LookAct::Spawn | LookAct::Rename | LookAct::DressTarget | LookAct::Wardrobe | LookAct::WardSlot(_) | LookAct::FullReset => {}
+            LookAct::Scope(_) | LookAct::New | LookAct::Overwrite | LookAct::Export | LookAct::Import | LookAct::BugReport | LookAct::MoveUp | LookAct::MoveDown | LookAct::Spawn | LookAct::Rename | LookAct::DressTarget | LookAct::Wardrobe | LookAct::WardSlot(_) | LookAct::FullReset => {}
         }
-    }
-
-    /// Full reset: the outfit the loaded save gave the character becomes the draft as Apply makes a saved look one. The
-    /// character changes only on Wear (owner 12-20), which also puts body, face, skin, eyes and hair colour back to the
-    /// character's own (the host, `take_full_reset`): "Not worn" leaves everything as it was.
-    pub(super) fn full_reset_look(&mut self) {
-        let Some(pieces) = self.save_look.clone() else {
-            self.note("Load a save to use Full reset", Tone::Warn);
-            return;
-        };
-        let mut look = Appearance::new();
-        look.outfit = cac_core::Outfit::from_pieces(pieces);
-        self.set_look(look.clone(), true);
-        self.wear_state_reset();
-        self.wearing = true;
-        self.applied_look = Some(look);
-        self.saved_host_baseline = None;
-        self.baseline = None;
-        self.full_reset = true;
-        self.dirty = true;
-        self.note("Your character's own look: Wear puts it on", Tone::Good);
     }
 
     pub(super) fn click(&mut self) {

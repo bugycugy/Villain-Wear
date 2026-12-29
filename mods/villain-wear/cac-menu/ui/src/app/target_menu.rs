@@ -163,17 +163,44 @@ impl App {
             ts::Action::SaveNpc => self.push_target_ask(TargetAsk::SaveNpc),
             ts::Action::FixCombination => self.push_target_ask(TargetAsk::FixCombination),
             ts::Action::RemoveKit => self.push_target_ask(TargetAsk::RemoveKit),
+            ts::Action::FullReset => self.request_full_reset(),
         }
+    }
+
+    /// Opens the immediate Full Reset confirmation card (always enabled, from Character or Looks tab).
+    pub(super) fn request_full_reset(&mut self) {
+        self.confirm_delete = None;
+        self.target_confirm = Some((Confirm::FullReset, ConfirmButton::Keep));
+        self.search_focus = false;
+        self.dirty = true;
     }
 
     pub(super) fn answer_target(&mut self, b: ConfirmButton) {
         let Some((c, _)) = self.target_confirm.take() else { return };
         if b == ConfirmButton::Apply {
-            if let Confirm::Create { .. } = c {
-                self.target_asked = Choice::Create;
+            match &c {
+                Confirm::Create { .. } => {
+                    self.target_asked = Choice::Create;
+                    self.push_target_ask(c.ask());
+                    self.note("Creating the person...", Tone::Active);
+                }
+                Confirm::PlayAs { .. } => {
+                    self.push_target_ask(c.ask());
+                    self.note("Switching to this person...", Tone::Active);
+                }
+                Confirm::FullReset => {
+                    self.push_target_ask(c.ask());
+                    self.full_reset = false;
+                    self.wear_state_reset();
+                    self.unworn = false;
+                    self.baseline = None;
+                    self.saved_host_baseline = None;
+                    cac_body_pure::haircol::ui_drop_trial();
+                    cac_body_pure::garment_rgb::lock().trials = Some(false);
+                    self.dirty = true;
+                    self.note("Full reset requested: restoring character to stock...", Tone::Active);
+                }
             }
-            self.push_target_ask(c.ask());
-            self.note(if matches!(c, Confirm::Create { .. }) { "Creating the person..." } else { "Switching to this person..." }, Tone::Active);
         } else {
             self.note("Nothing changed.", Tone::Neutral);
         }

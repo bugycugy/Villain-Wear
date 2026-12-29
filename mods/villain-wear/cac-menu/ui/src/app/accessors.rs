@@ -36,6 +36,7 @@ impl App {
             random_queued: false,
             model_tried: false,
             model_revert: false,
+            apply_from_random: false,
             random_dyes: (Vec::new(), 0),
             btn_flash: None,
             wore_this_session: false,
@@ -110,6 +111,7 @@ impl App {
             saved_dirty: Vec::new(),
             saved_unwritten: Vec::new(),
             applied_look: None,
+            look_scope: LookScope::default(),
             save_look: None,
             save_read: 0,
             full_reset: false,
@@ -143,6 +145,7 @@ impl App {
             system_cursor: false,
             look_actions: Vec::new(),
             kept: Vec::new(),
+            kept_hc_checked: 0,
             kind_changes: Vec::new(),
             fur: HashSet::new(),
             unshown: HashSet::new(),
@@ -428,7 +431,7 @@ impl App {
                     v.push((n.to_string(), *r));
                 }
                 v.push(("saved_label".into(), Rect::new(sp.x + PAD, sp.y + 358.0, sp.w - 2.0 * PAD, 22.0)));
-                let (looks, btns, _) = self.looks_layout(sp);
+                let (looks, scope, btns, _) = self.looks_layout(sp);
                 for (i, r) in looks.iter().enumerate() {
                     v.push((format!("saved{i}"), *r));
                 }
@@ -436,6 +439,12 @@ impl App {
                     v.push(("empty_card".into(), Rect::new(sp.x + PAD, sp.y + 392.0, sp.w - 2.0 * PAD, 160.0)));
                     v.push(("save_new".into(), btns[0]));
                 } else {
+                    if let Some((lbl, pills)) = scope {
+                        v.push(("scope_label".into(), lbl));
+                        for (i, r) in pills.iter().enumerate() {
+                            v.push((format!("scope{i}"), *r));
+                        }
+                    }
                     for (n, r) in ["apply", "overwrite", "delete", "new"].iter().zip(btns.iter()) {
                         v.push((n.to_string(), *r));
                     }
@@ -548,10 +557,16 @@ impl App {
         self.results.get(idx).map(|&m| self.models[m].name.as_str())
     }
 
+    /// Whether `lead`'s saved looks have unsaved in-memory edits not yet written to disk.
+    pub fn is_saved_dirty(&self, lead: Gender) -> bool {
+        self.saved_dirty.contains(&lead) || self.saved_unwritten.contains(&lead)
+    }
+
     /// The studio closed (or lost input): any trial is dropped, the session restores the committed look.
     pub fn on_close(&mut self) {
         self.backend.send(TryOnInput::Interrupt(cac_core::Interrupt::MenuClosed));
         self.model_revert |= std::mem::take(&mut self.model_tried);
+        self.apply_from_random = false;
         self.unworn = false;
         self.wear_on_close = false;
         self.close_ready = false;
@@ -600,7 +615,7 @@ impl App {
         self.confirm_delete = None;
         self.full_reset = false;
         self.hover_dwell = None;
-        cac_body_pure::haircol::ui_drop_trial();
+        let _ = cac_body_pure::haircol::revert_unworn_all();
         cac_body_pure::garment_rgb::lock().trials = Some(false);
         // the preview copy stops animating (the DLL also stops it when the copy goes)
         crate::anims_panel::apply(crate::anims_panel::Act::Stop);

@@ -172,6 +172,7 @@ impl App {
             }
         }
         self.handle_input(input, w, h);
+        self.flush_kept_haircol_clears();
         // layout may have changed (scroll, category): lay out again so what is drawn matches what was hit
         if self.dirty {
             self.rebuild();
@@ -306,9 +307,34 @@ impl App {
         self.take_kept_styled().into_iter().map(|k| k.0).collect()
     }
 
+    fn clear_haircol_for_item(&self, item: u32) {
+        let Some(cat) = self.backend.catalog().get(item).map(|i| i.category.as_str()) else { return };
+        let target = match cat {
+            "Hair Color" => 0,
+            "Facial Hair & Brow Color" => 1,
+            _ => return,
+        };
+        let hc_lead = if self.body == Gender::Male {
+            cac_body_pure::haircol::JASON
+        } else {
+            cac_body_pure::haircol::LUCIA
+        };
+        let _ = cac_body_pure::haircol::ui_clear_target_for_card(hc_lead, target);
+    }
+
+    fn flush_kept_haircol_clears(&mut self) {
+        let start = self.kept_hc_checked.min(self.kept.len());
+        for i in start..self.kept.len() {
+            self.clear_haircol_for_item(self.kept[i].0);
+        }
+        self.kept_hc_checked = self.kept.len();
+    }
+
     /// As `take_kept`, with the wear style chosen for each (Some(variant): chosen in the Style row, the default
     /// variant included; None: the piece keeps its own).
     pub fn take_kept_styled(&mut self) -> Vec<(u32, Option<u32>)> {
+        self.flush_kept_haircol_clears();
+        self.kept_hc_checked = 0;
         std::mem::take(&mut self.kept)
     }
 
@@ -385,6 +411,7 @@ impl App {
             }
             _ => {}
         }
+        self.flush_kept_haircol_clears();
         self.kept.len() > before
     }
 
@@ -488,6 +515,9 @@ impl App {
 
     /// A None / Default / Random change: the look changes at once, the host's copy gets it as one change, one Undo step.
     pub(super) fn apply_kind_change(&mut self, change: cac_core::wardrobe_reset::Change) {
+        for p in &change.add {
+            self.clear_haircol_for_item(p.item);
+        }
         self.wear_state_reset();
         if self.kind_changes.len() < 16 {
             self.kind_changes.push((change.remove.iter().map(|p| p.item).collect(), change.add.iter().map(|p| (p.item, p.pack)).collect()));
@@ -980,6 +1010,7 @@ impl App {
             self.note("No other character to pick", Tone::Neutral);
             return;
         };
+        self.apply_from_random = true;
         self.model_tried = true;
         self.mb_push(apply);
         self.note("Changing character...", Tone::Neutral);

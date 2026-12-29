@@ -159,8 +159,8 @@ pub(super) fn body_face_unworn() -> bool {
     let walk = wk.rev != wk.loaded_rev;
     drop(wk);
     let addon = cac_body_pure::addon_panel::any_dirty();
-    let hc = cac_body_pure::haircol::lock();
-    let hair = hc.edit_lead.is_some_and(|l| hc.has_trial() || hc.leads[l].kept != hc.leads[l].worn);
+    let hair = cac_body_pure::haircol::has_unworn_for(cac_body_pure::haircol::JASON)
+        || cac_body_pure::haircol::has_unworn_for(cac_body_pure::haircol::LUCIA);
     body || face || jiggle || eyes || skin || walk || addon || hair
 }
 

@@ -328,6 +328,7 @@ pub fn start(catalog: Arc<Catalog>) {
         if run.is_err() {
             hooks::on_close();
             crate::eye_colour::menu_closed();
+            crate::hair_colour::on_menu_closed();
             crate::addon_host::panels_menu_closed();
             pswap_trial_closed();
             hover_pick_clear();
@@ -1068,6 +1069,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 // the studio closed itself (watchdog, window, renderer gone)
                 crate::eye_colour::menu_closed();
                 crate::skin_tone::menu_closed();
+                crate::hair_colour::on_menu_closed();
                 crate::addon_host::panels_menu_closed();
                 pswap_trial_closed();
                 hover_pick_clear();
@@ -1115,6 +1117,17 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         vignette.tick(&mut presenter);
         #[cfg(target_os = "linux")]
         crate::render::dxgi_hook::sync_active();
+        if !was_open {
+            if let Some((lucia_looks, jason_looks)) = crate::saved_looks::reload_if_changed() {
+                let app = presenter.app_mut();
+                if !app.is_saved_dirty(Gender::Female) {
+                    app.set_saved_looks(Gender::Female, lucia_looks);
+                }
+                if !app.is_saved_dirty(Gender::Male) {
+                    app.set_saved_looks(Gender::Male, jason_looks);
+                }
+            }
+        }
         was_open = true;
         #[cfg(not(target_os = "linux"))]
         hooks::block_title_if_open();
@@ -1482,14 +1495,18 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             let save_look = if target_zero { crate::player_wear::save_look() } else { None };
             presenter.app_mut().set_save_look(save_look, crate::player_wear::save_look_reads());
         }
-        if let Some(look) = presenter.app_mut().take_applied_look() {
-            let own = crate::saved_looks::own_for(crate::outfits::edited_model(), &look);
-            let (items, vars) = crate::saved_looks::split_look_pieces(&look, &own);
+        if let Some((look, scope)) = presenter.app_mut().take_applied_look_scoped() {
             let lead = presenter.app().edited_body();
             // Full reset's preview: the outfit only, body and the rest change on Wear
             let full = presenter.app().full_reset_pending();
-            let bump = !full && crate::saved_looks::apply_live_extras(lead, &look, presenter.app_mut());
-            crate::saved_looks::queue_apply_when_ready(lead, None, items, vars, own, false, "saved_look", bump);
+            let bump = !full && crate::saved_looks::apply_live_extras_scoped(lead, &look, presenter.app_mut(), scope);
+            if full || matches!(scope, cac_ui::app::LookScope::Outfit | cac_ui::app::LookScope::Whole) {
+                let own = crate::saved_looks::own_for(crate::outfits::edited_model(), &look);
+                let (items, vars) = crate::saved_looks::split_look_pieces(&look, &own);
+                crate::saved_looks::queue_apply_when_ready(lead, None, items, vars, own, false, "saved_look", bump);
+            } else if bump {
+                crate::probe_logic::bump_takeover_pick();
+            }
         }
         if pressed {
             // every mouse press: where it landed and what it hit (capped by the log's own budget)
@@ -1525,10 +1542,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         let asked = presenter.app_mut().take_wear();
         let full_reset = asked && presenter.app_mut().take_full_reset();
         if full_reset {
-            if let Some(pieces) = crate::player_wear::save_look() {
-                let lead = presenter.app().edited_body();
-                crate::saved_looks::wear_full_reset(lead, &pieces, presenter.app_mut());
-            }
+            let pieces = crate::player_wear::save_look().unwrap_or_default();
+            let lead = presenter.app().edited_body();
+            crate::saved_looks::wear_full_reset(lead, &pieces, presenter.app_mut());
         }
         if asked {
             // a character put on the Protagonist Swap way while the menu was open stays (Wear keeps it)
@@ -1536,9 +1552,13 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 *t = None;
             }
             crate::player_wear::clear_pswap_trial();
-            let stood = match crate::target::status().kind {
-                Some(crate::target::Kind::Stand(k)) => Some(k),
-                _ => None,
+            let stood = if full_reset {
+                None
+            } else {
+                match crate::target::status().kind {
+                    Some(crate::target::Kind::Stand(k)) => Some(k),
+                    _ => None,
+                }
             };
             // someone the lead can wear goes on the lead, unless their outfit was changed here: that is only on the
             // person tried on
@@ -1569,7 +1589,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                         crate::model_swap::next_body(Some((l == Gender::Female, k)));
                     }
                 }
-            } else if presenter.app().wear_changes_outfit() {
+            } else if full_reset || presenter.app().wear_changes_outfit() {
                 presenter.app_mut().wore_this_session = true;
                 crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Worn);
                 if full_reset {
@@ -1751,6 +1771,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         presenter.close();
         hooks::on_close();
         crate::eye_colour::menu_closed();
+        crate::hair_colour::on_menu_closed();
         crate::addon_host::panels_menu_closed();
         pswap_trial_closed();
         hover_pick_clear();
@@ -1790,8 +1811,8 @@ fn target_ops(app: &mut App) {
         // the other lead edited (Partner): their Protagonist Swap character, not the played lead's look (owner 12-16:
         // Restore on Lucia showed Jason's "Wear ...'s look")
         look: if st.kind == Some(Kind::Partner) { partner_look(edited_male) } else { crate::appearance::menu_state() },
-        // Take Off Everything and Stay Undressed: the played lead only
-        undress: (st.kind == Some(Kind::Me) && st.played_male.is_some()).then(crate::undress::stay_on),
+        // Take Off Everything and Stay Undressed: NSFW-only option on the played lead
+        undress: (st.kind == Some(Kind::Me) && st.played_male.is_some() && crate::addon_host::is_loaded()).then(crate::undress::stay_on),
     });
     for a in app.take_target_asks() {
         log(&format!("target: {a:?} asked"));
@@ -1814,8 +1835,16 @@ fn target_ops(app: &mut App) {
                 crate::target::ask_swap_lead();
             }
             TargetAsk::KeepNpc => crate::target::ask_keep(),
-            TargetAsk::TakeOffAll => crate::undress::take_off_everything(),
-            TargetAsk::StayUndressed => crate::undress::toggle_stay(),
+            TargetAsk::TakeOffAll => {
+                if crate::addon_host::is_loaded() {
+                    crate::undress::take_off_everything();
+                }
+            }
+            TargetAsk::StayUndressed => {
+                if crate::addon_host::is_loaded() {
+                    crate::undress::toggle_stay();
+                }
+            }
             TargetAsk::PlayAsNpc => crate::target::ask_play(),
             TargetAsk::SwitchBack if crate::model_swap::ENABLED.load(Relaxed) => crate::model_swap::ask(crate::model_swap::Ask::SwitchBack),
             TargetAsk::SwitchBack => app.show_notice("Model change is off (model_swap).", Tone::Warn),
@@ -1865,6 +1894,30 @@ fn target_ops(app: &mut App) {
             TargetAsk::SaveNpc => crate::kero_npc::ask(crate::kero_npc_logic::Ask::SaveNearest),
             TargetAsk::FixCombination => crate::appearance_ops::ask_fix(),
             TargetAsk::RemoveKit => crate::appearance_ops::ask_kit(),
+            TargetAsk::FullReset => {
+                if let Ok(mut t) = PSWAP_TRIAL.lock() {
+                    *t = None;
+                }
+                crate::player_wear::clear_pswap_trial();
+                crate::probe_logic::cancel_takeover_keeps();
+                let lead = app.edited_body();
+                let pieces = crate::player_wear::save_look().unwrap_or_default();
+                crate::saved_looks::wear_full_reset(lead, &pieces, app);
+                crate::coll_dress::mark_player_pairs_stale();
+                if !pieces.is_empty() {
+                    let mut stock = cac_core::Appearance::new();
+                    stock.outfit = cac_core::Outfit::from_pieces(pieces.iter().copied());
+                    let model = if lead == Gender::Male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
+                    let own = crate::saved_looks::own_for(model, &stock);
+                    let (items, vars) = crate::saved_looks::split_look_pieces(&stock, &own);
+                    crate::probe_logic::push_apply_look(items, vars, own);
+                    crate::player_wear::request_full_reset();
+                } else if !crate::pswap::wears::dress_pending() {
+                    let _ = crate::player_wear::request_mixed_body_repair();
+                    crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+                }
+                app.show_notice("Full reset applied: character restored to stock", Tone::Good);
+            }
         }
     }
     // Saved NPCs: the person's look becomes a saved look (the menu's own book, written like any saved look)
@@ -2344,6 +2397,26 @@ enum ApplyRoute {
     EntitySwap(u64),
 }
 
+/// Whether a Protagonist Swap apply commits immediately (explicit Models -> Apply, matching RestoreOwnLead) or opens
+/// a revertible trial (Random Character).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PswapApplyMode {
+    Commit,
+    Trial,
+}
+
+fn pswap_apply_mode(was_random: bool) -> PswapApplyMode {
+    if was_random { PswapApplyMode::Trial } else { PswapApplyMode::Commit }
+}
+
+fn clear_pswap_trial_state(app: &mut App) {
+    if let Ok(mut t) = PSWAP_TRIAL.lock() {
+        *t = None;
+    }
+    crate::player_wear::clear_pswap_trial();
+    app.clear_model_tried();
+}
+
 /// Pure routing for Model tab Apply: applying the played lead's own model key restores their own look (avoiding
 /// `"Already this model."`), story cast entries dress via story look swap, and everything else uses EntitySwap.
 fn apply_route(
@@ -2413,6 +2486,7 @@ fn model_ops(app: &mut App) {
         // a story character is worn the Protagonist Swap way (the lead keeps its model); only NPCs change model
         let cast_id = |key: u64| crate::STORY_CAST.get().and_then(|c| c.id_of(key).map(str::to_string));
         if let BrowserAction::Apply { key, .. } = a {
+            let was_random = app.take_apply_was_random();
             let pswap = crate::PROTAG_SWAP_LOADED.load(Relaxed);
             // While playing another model/NPC, `PLAYER_BODY` reflects the NPC's gender; consult `original_lead` first (P1-1).
             let lead_body = edited_lead();
@@ -2433,7 +2507,10 @@ fn model_ops(app: &mut App) {
             // 12-16: no spawn, the rig stays, cutscenes keep the look); anyone else is tried on in the player's place
             let same_body = lead_body.is_some() && body_of_key(key) == lead_body;
             if cast_id(key).is_none() && lead_can_wear(key, lead_body) {
-                pswap_trial_begin();
+                match pswap_apply_mode(was_random) {
+                    PswapApplyMode::Trial => pswap_trial_begin(),
+                    PswapApplyMode::Commit => clear_pswap_trial_state(app),
+                }
                 put_person_on_lead(app, key, playing_other);
                 app.set_action_result(PendingOp::Apply);
                 continue;
@@ -2443,6 +2520,7 @@ fn model_ops(app: &mut App) {
                     // tried on in the player's place like anyone else (owner 12-16: leave the player alone until Wear; a
                     // story pick dressed the real lead while the last person tried on still stood, invisible)
                     log(&format!("model: try on story cast {id} ({key:#x}) asked"));
+                    app.mark_model_tried();
                     crate::target::ask(crate::target::Kind::Stand(key));
                     if let Ok(mut p) = STAND_ASKED.lock() {
                         *p = Some(key);
@@ -2453,13 +2531,19 @@ fn model_ops(app: &mut App) {
                     // our own look swap (owner 12-12: Protagonist Swap dropped; the real lead and the preview copy alike),
                     // Protagonist Swap only while it is still loaded
                     let dressed = if pswap {
-                        pswap_trial_begin();
+                        match pswap_apply_mode(was_random) {
+                            PswapApplyMode::Trial => pswap_trial_begin(),
+                            PswapApplyMode::Commit => clear_pswap_trial_state(app),
+                        }
                         keep_lead_target();
                         crate::protag_swap_dress(Some(&id)).map(|l| {
                             crate::appearance::story_picked(l == "lucia", key, &id);
                             (l, "Protagonist Swap")
                         })
                     } else {
+                        if pswap_apply_mode(was_random) == PswapApplyMode::Commit {
+                            clear_pswap_trial_state(app);
+                        }
                         match lead_body {
                             Some(cac_core::Gender::Female) => crate::appearance::wear_story(true, key, &id).map(|l| (l, "own look swap")),
                             Some(cac_core::Gender::Male) => crate::appearance::wear_story(false, key, &id).map(|l| (l, "own look swap")),
@@ -2490,10 +2574,7 @@ fn model_ops(app: &mut App) {
                     if let Some(g) = edited_lead() {
                         crate::dress_gate::clear_lead(usize::from(g == Gender::Male));
                     }
-                    if let Ok(mut t) = PSWAP_TRIAL.lock() {
-                        *t = None;
-                    }
-                    crate::player_wear::clear_pswap_trial();
+                    clear_pswap_trial_state(app);
                     if pswap {
                         match crate::protag_swap_dress(None) {
                             Ok(lead) => {
@@ -2541,6 +2622,7 @@ fn model_ops(app: &mut App) {
             BrowserAction::Apply { key, mechanism: Mechanism::EntitySwap, .. } if on => {
                 // tried on in the player's place; the player becomes it only on Wear (owner 12-16)
                 log(&format!("model: try on {key:#x} asked"));
+                app.mark_model_tried();
                 crate::target::ask(crate::target::Kind::Stand(key));
                 if let Ok(mut p) = STAND_ASKED.lock() {
                     *p = Some(key);
@@ -2705,5 +2787,78 @@ mod tests {
         assert!(!menu_camera_forces_whole(Tab::Tattoos, false));
         assert!(!menu_camera_forces_whole(Tab::Clothing, false));
         assert!(!menu_camera_forces_whole(Tab::Face, false));
+    }
+
+    #[test]
+    fn explicit_models_apply_commits_without_trial_while_random_and_stand_remain_revertible() {
+        use cac_core::models::{Mechanism, ModelCatalog, Protagonist as MP};
+        use cac_ui::app::{Btn, Input};
+        use cac_ui::canvas::Canvas;
+        use cac_ui::model_browser::{BrowserAction, PendingOp, Target as BT};
+
+        // Pure Protagonist Swap apply mode: explicit Apply commits immediately (matching RestoreOwnLead);
+        // Random Character starts a revertible PSWAP_TRIAL.
+        assert_eq!(pswap_apply_mode(false), PswapApplyMode::Commit);
+        assert_eq!(pswap_apply_mode(true), PswapApplyMode::Trial);
+
+        const CAL: u64 = 0x78b2_6fde_4636_0cd8;
+        let models_tsv = "# c\n\
+            0x78b26fde46360cd8\tcs_cal\tCal\tped\tnpc\tkerosene,menyoo\n\
+            0x6b13b6b43f959856\tplayer_story000_00\tLucia\tplayer\tplayer\tkerosene,menyoo\n\
+            0xfbf1dae41545b75d\tplayer_story000_01\tJason\tplayer\tplayer\tmenyoo\n";
+        let cat = Arc::new(Catalog::from_tsv("11110001\tM\tShirts\tTee\tBlack\tkerosene\n").unwrap());
+        let backend = MockBackend::new(cat, &[], Gender::Male);
+        let mut app = App::new(Box::new(backend), Text::embedded().unwrap(), Gender::Male);
+        let mc = ModelCatalog::from_tsv(models_tsv).unwrap();
+        app.set_model_catalog(&mc);
+        app.set_read_protagonist(MP::Jason);
+        app.set_model_mechanism(Mechanism::EntitySwap);
+        app.set_model_browser_open(true);
+        let mut cv = Canvas::new(1920, 1080);
+        app.frame(&Input { dt_ms: 16, ..Input::default() }, &mut cv);
+        app.frame(&Input { dt_ms: 16, ..Input::default() }, &mut cv);
+
+        // Select Cal and click Apply in Models browser.
+        let cal_row = app
+            .model_browser()
+            .visible()
+            .iter()
+            .position(|e| e.key == CAL)
+            .expect("Cal listed in model browser");
+        let row_pos = app.model_browser_row_pos(cal_row).expect("Cal row laid out");
+        app.frame(&Input { mouse: Some(row_pos), click: true, dt_ms: 16, ..Input::default() }, &mut cv);
+        app.frame(&Input { dt_ms: 16, ..Input::default() }, &mut cv);
+        let apply_pos = app.model_browser_target_pos(BT::Apply).expect("Apply button laid out");
+        app.frame(&Input { mouse: Some(apply_pos), click: true, dt_ms: 16, ..Input::default() }, &mut cv);
+        let acts = app.take_browser_actions();
+        assert!(
+            acts.iter().any(|a| matches!(a, BrowserAction::Apply { key, .. } if *key == CAL)),
+            "explicit Models Apply queued Apply for Cal: {acts:?}"
+        );
+        assert!(!app.take_apply_was_random(), "explicit Models Apply must not set apply_from_random");
+        assert!(!app.drop_model_trial(), "explicit Models Apply must not blindly mark model_tried");
+        app.set_action_result(PendingOp::Apply);
+
+        // Stand-in trial (cross-body / EntitySwap): host calls mark_model_tried(); committing clears it.
+        app.mark_model_tried();
+        assert!(app.drop_model_trial(), "mark_model_tried arms reversible Stand trial");
+        app.mark_model_tried();
+        app.clear_model_tried();
+        assert!(!app.drop_model_trial(), "clear_model_tried disarms trial on committed swap");
+
+        // Random Character button: sets apply_from_random + model_tried so Random stays revertible.
+        app.set_model_browser_open(false);
+        app.clear_pending();
+        app.frame(&Input { dt_ms: 16, ..Input::default() }, &mut cv);
+        let rand_pos = app.btn_pos(Btn::RandomCharacter).expect("RandomCharacter button laid out");
+        app.frame(&Input { mouse: Some(rand_pos), click: true, dt_ms: 16, ..Input::default() }, &mut cv);
+        let acts = app.take_browser_actions();
+        assert!(
+            acts.iter().any(|a| matches!(a, BrowserAction::Apply { .. })),
+            "RandomCharacter queued Apply: {acts:?}"
+        );
+        assert!(app.take_apply_was_random(), "RandomCharacter must mark apply_from_random");
+        assert!(!app.take_apply_was_random(), "take_apply_was_random drains once");
+        assert!(app.drop_model_trial(), "RandomCharacter must mark model_tried so close/Reset reverts");
     }
 }

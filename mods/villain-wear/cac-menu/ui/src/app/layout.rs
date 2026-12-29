@@ -295,11 +295,16 @@ impl App {
             g.ctl.push((Ctl::SaveOutfit, b[0]));
             g.ctl.push((Ctl::PutOn, b[1]));
             g.ctl.push((Ctl::ClearOutfit, b[2]));
-            let (looks, btns, _) = self.looks_layout(sp);
+            let (looks, scope, btns, _) = self.looks_layout(sp);
             g.looks = looks;
             if self.saved.is_empty() {
                 g.look_btns.push((LookAct::New, btns[0]));
             } else {
+                if let Some((_, pills)) = scope {
+                    for (s, r) in LookScope::ALL.into_iter().zip(pills) {
+                        g.look_btns.push((LookAct::Scope(s), r));
+                    }
+                }
                 g.look_btns.push((LookAct::Apply, btns[0]));
                 g.look_btns.push((LookAct::Overwrite, btns[1]));
                 g.look_btns.push((LookAct::Delete, btns[2]));
@@ -324,18 +329,18 @@ impl App {
                     g.look_btns.push((a, Rect::new(ex_x + i as f32 * (ex_w + gap), y, ex_w, 56.0)));
                 }
             }
-            // Full reset on its own row above To wardrobe
+            // Full reset (+ Dress target when looks exist) above To wardrobe (+ Rename when looks exist):
+            // 2 balanced columns per row keep labels readable at every resolution and UI scale.
             let reset_y = btns[4].y + if self.saved.is_empty() { 68.0 } else { 136.0 };
-            let ward_w = (iw * 0.46).clamp(180.0, 300.0);
+            let half_w = (iw - gap) / 2.0;
+            let ward_w = if self.saved.is_empty() { (iw * 0.46).clamp(180.0, 300.0) } else { half_w };
             g.look_btns.push((LookAct::FullReset, Rect::new(sp.x + PAD, reset_y, ward_w, 56.0)));
             let ward_y = reset_y + 68.0;
             g.look_btns.push((LookAct::Wardrobe, Rect::new(sp.x + PAD, ward_y, ward_w, 56.0)));
             if !self.saved.is_empty() {
-                // Rename and Dress target beside To wardrobe
-                let bx = sp.x + PAD + ward_w + gap;
-                let bw = ((iw - ward_w - 2.0 * gap) / 2.0).max(90.0);
-                g.look_btns.push((LookAct::Rename, Rect::new(bx, ward_y, bw, 56.0)));
-                g.look_btns.push((LookAct::DressTarget, Rect::new(bx + bw + gap, ward_y, bw, 56.0)));
+                let rx = sp.x + PAD + half_w + gap;
+                g.look_btns.push((LookAct::DressTarget, Rect::new(rx, reset_y, half_w, 56.0)));
+                g.look_btns.push((LookAct::Rename, Rect::new(rx, ward_y, half_w, 56.0)));
             }
             if self.ward_open {
                 for (i, r) in self.ward_slot_rects(sp, ward_y - 68.0).into_iter().enumerate() {
@@ -810,10 +815,15 @@ impl App {
         Rect::new(self.geo.panel.x, self.geo.panel.y - self.scroll, self.geo.panel.w, self.geo.panel.h)
     }
 
-    /// The Looks screen's rows below the outfit card, against the scrolled panel `sp`: the saved looks, the
-    /// Apply / Overwrite / Delete / Save new row (or Save new when empty), the PhotoSpot anchor, and the unscrolled
-    /// bottom of the content (relative to the panel top).
-    pub(crate) fn looks_layout(&self, sp: Rect) -> (Vec<Rect>, [Rect; 5], f32) {
+    /// The Looks screen's rows below the outfit card, against the scrolled panel `sp`: the saved looks, the optional
+    /// 4-pill Apply Scope selector `(label, pills)` above the action buttons, the Apply / Overwrite / Delete / Save new
+    /// row (or Save new when empty) plus PhotoSpot anchor, and the unscrolled bottom of the first 3 action rows
+    /// (relative to the panel top).
+    pub(crate) fn looks_layout(&self, sp: Rect) -> (Vec<Rect>, Option<(Rect, [Rect; 4])>, [Rect; 5], f32) {
+        const SCOPE_LABEL_H: f32 = 24.0;
+        const SCOPE_PILL_Y: f32 = 28.0;
+        const SCOPE_PILL_H: f32 = 40.0;
+        const SCOPE_BLOCK_H: f32 = 78.0;
         let x0 = sp.x + PAD;
         let iw = sp.w - 2.0 * PAD;
         let n = self.saved.len().min(LOOKS_SHOWN);
@@ -827,10 +837,18 @@ impl App {
             let photo_r = Rect::new(x0, photo_y, photo_w, 56.0);
             let bottom = 392.0 + 160.0 + 16.0 + 68.0 + 56.0;
             let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
-            return (looks, [new_r, empty, empty, empty, photo_r], bottom);
+            return (looks, None, [new_r, empty, empty, empty, photo_r], bottom);
         }
-        // the buttons sit at the bottom of the panel when there is room, and follow the last look when there is not
-        let rel = (sp.h - PAD - 56.0 - 68.0 - 68.0).max(392.0 + n as f32 * 92.0);
+        // the scope selector and all 5 action rows sit at the bottom of the panel when there is room, and follow the
+        // last look when there is not
+        let block_h = SCOPE_BLOCK_H + 56.0 + 68.0 * 4.0;
+        let scope_rel = (sp.h - PAD - block_h).max(392.0 + n as f32 * 92.0);
+        let scope_top = sp.y + scope_rel;
+        let scope_label = Rect::new(x0, scope_top, iw, SCOPE_LABEL_H);
+        let sw = (iw - 3.0 * gap) / 4.0;
+        let sp_pill = |i: usize| Rect::new(x0 + i as f32 * (sw + gap), scope_top + SCOPE_PILL_Y, sw, SCOPE_PILL_H);
+        let scope_pills = [sp_pill(0), sp_pill(1), sp_pill(2), sp_pill(3)];
+        let rel = scope_rel + SCOPE_BLOCK_H;
         let by = sp.y + rel;
         let bw = (iw - 3.0 * gap) / 4.0;
         let b = |i: usize| Rect::new(x0 + i as f32 * (bw + gap), by, bw, 56.0);
@@ -838,7 +856,7 @@ impl App {
         let btns = [b(0), b(1), b(2), b(3), Rect::new(x0, photo_y, photo_w, 56.0)];
         // the third row (Move up, Move down, Spawn) sits under the Export row
         let bottom = rel + 68.0 + 56.0 + 68.0;
-        (looks, btns, bottom)
+        (looks, Some((scope_label, scope_pills)), btns, bottom)
     }
 
     /// The ten wardrobe slot buttons (two rows of five) under the To wardrobe button, below the Looks buttons' last row at `row_y`.
@@ -870,7 +888,7 @@ impl App {
         let top = Self::page_top(panel);
         match self.tab {
             Tab::Character => self.char_layout(panel).content_h,
-            Tab::Looks => self.looks_layout(self.page_panel()).2 + panel.y + PAD - top + 68.0 * 2.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
+            Tab::Looks => self.looks_layout(self.page_panel()).3 + panel.y + PAD - top + 68.0 * 2.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
             // the Body sliders scroll inside their own widget
             Tab::Body if crate::body_panel::enabled() => 0.0,
             Tab::Body => self.locked_layout(self.page_panel()).2 + panel.y + PAD - top,

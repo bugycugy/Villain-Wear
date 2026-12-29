@@ -272,8 +272,33 @@ pub enum Btn {
     RandomCharacter,
 }
 
+/// Which sections of a saved look `Apply` loads (Modmee `saved_part` style): outfit-only by default so loading
+/// an outfit leaves body and face sculpts untouched unless explicitly chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LookScope {
+    #[default]
+    Outfit,
+    Whole,
+    Body,
+    Face,
+}
+
+impl LookScope {
+    pub const ALL: [LookScope; 4] = [LookScope::Outfit, LookScope::Whole, LookScope::Body, LookScope::Face];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LookScope::Outfit => "Outfit only",
+            LookScope::Whole => "Whole look",
+            LookScope::Body => "Body only",
+            LookScope::Face => "Face only",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookAct {
+    Scope(LookScope),
     Apply,
     Overwrite,
     Delete,
@@ -516,10 +541,12 @@ pub struct App {
     /// A Random character press that came while a character change ran: it goes again once that change ends (owner
     /// 12-17: the press was dropped and had to be made twice).
     random_queued: bool,
-    /// Random character changed the model and no Wear kept it since: closing without Wear switches back
-    /// (`take_model_revert`).
+    /// Random character or Stand trial changed the model and no Wear kept it since: closing without Wear asks first
+    /// and switches back (`take_model_revert`).
     model_tried: bool,
     model_revert: bool,
+    /// True when the queued `BrowserAction::Apply` came from `random_character()` instead of explicit Models -> Apply.
+    apply_from_random: bool,
     /// Random look: worn pieces still to be dyed their palette colour once the preview copy wears them, and until when.
     random_dyes: (Vec<(u32, [u8; 3])>, u64),
     /// The top bar button pressed last and when (`now`): drawn pressed in, then lit for a second (owner 12-17).
@@ -648,7 +675,8 @@ pub struct App {
     saved_dirty: Vec<Gender>,
     /// Leads whose looks file could not be written.
     saved_unwritten: Vec<Gender>,
-    applied_look: Option<Appearance>,
+    applied_look: Option<(Appearance, LookScope)>,
+    pub(crate) look_scope: LookScope,
     /// The look the loaded save gave the played character (the host reads it at each load): Full reset loads it.
     save_look: Option<Vec<Piece>>,
     /// The host's load count of `save_look` last taken as Reset's look.
@@ -694,6 +722,8 @@ pub struct App {
     /// Pieces the player chose to keep (A, click, Enter on a fitting piece not yet worn), for the host to put on its
     /// preview character whatever the try-on backend made of the click (owner 2026-12-10: nothing kept in game).
     kept: Vec<(u32, Option<u32>)>,
+    /// Index in `kept` up to which catalog Hair Color / Facial Hair & Brow Color clears have already run.
+    kept_hc_checked: usize,
     /// None / Default changes for the host's copy, each one base change (pieces off, pieces on): `take_kind_changes`.
     kind_changes: Vec<(Vec<u32>, Vec<(u32, u32)>)>,
     /// The Fur tab's items (`set_fur`).

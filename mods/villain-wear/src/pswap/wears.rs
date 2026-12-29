@@ -750,20 +750,109 @@ fn find_clothed_default_look(number: u32, count: usize) -> ClothedDefault {
     )
 }
 
-/// Dresses a freshly spawned Model Browser `Kind::Stand` preview ped in a clothed default look when the character's
-/// default look 0 has no outer clothing (e.g. Cal spawning in underwear).
+fn pick_clothed_look_from(
+    count: usize,
+    pick: ClothedDefault,
+    look0: impl FnOnce() -> [u8; 16],
+) -> Option<(usize, [u8; 16])> {
+    if count == 0 {
+        return None;
+    }
+    match pick {
+        ClothedDefault::Found(cand, lk) => Some((cand, lk)),
+        ClothedDefault::AlreadyClothed | ClothedDefault::NotReady => Some((0, look0())),
+    }
+}
+
+/// Picks the clothed look `(index, look_bytes)` for `number` (with `count` own looks): upgrades bare look 0
+/// to a clothed candidate when found, or returns look 0 when look 0 is already clothed (e.g. Cal) or not ready yet.
+fn pick_clothed_look_for_model(number: u32, count: usize) -> Option<(usize, [u8; 16])> {
+    if count == 0 {
+        return None;
+    }
+    pick_clothed_look_from(count, find_clothed_default_look(number, count), || look_of(number, 0).0)
+}
+
+/// Encodes a 16-byte look record into `(cell0, cell1)` outfit arguments for `PED::_CREATE_PED_OUTFIT_VARIANT`
+/// (credit Modmee 0.43.7 `spawn_outfit.inc`, GPL-3.0-or-later). Only explicit outfit records with
+/// `id != 0 && (kind & 15) == 4` are valid; passing other kinds causes status 7 spawn refusal.
+fn spawn_outfit_cells(lk: &[u8; 16]) -> Option<(u64, u64)> {
+    let id = u32::from_le_bytes([lk[0], lk[1], lk[2], lk[3]]);
+    let filed = u32::from_le_bytes([lk[4], lk[5], lk[6], lk[7]]);
+    let kind = u32::from_le_bytes([lk[8], lk[9], lk[10], lk[11]]);
+    if id == 0 || (kind & 15) != 4 {
+        return None;
+    }
+    Some((u64::from(id) | (u64::from(filed) << 32), u64::from(kind)))
+}
+
+/// Returns `(cell0, cell1)` outfit arguments for `PED::_CREATE_PED_OUTFIT_VARIANT` so preview peds
+/// (`Kind::Stand` / `Kind::Create`) spawn directly in a clothed look instead of a bare/underwear default variant
+/// (credit Modmee 0.43.7 `spawn_outfit.inc`, GPL-3.0-or-later).
+pub(crate) fn clothed_spawn_outfit(key: u64) -> Option<(u64, u64)> {
+    if key == 0 || BASE.load(Relaxed) == 0 || !on_game_thread() {
+        return None;
+    }
+    let other = lookup(key)?;
+    let (_, count) = own_looks(&other);
+    let (_, lk) = pick_clothed_look_for_model(other.number, count)?;
+    spawn_outfit_cells(&lk)
+}
+
+fn is_worn_bare(worn: Option<&[u32]>, slot_of: impl FnMut(u32) -> Option<u32>) -> bool {
+    worn.is_some_and(|w| {
+        if w.is_empty() {
+            return false;
+        }
+        let pairs: Vec<(u32, u32)> = w.iter().map(|&c| (c, 0u32)).collect();
+        clothed_score(&pairs, slot_of) < 2
+    })
+}
+
+fn stand_dress_target(
+    default_pick: ClothedDefault,
+    ped_is_bare: bool,
+    mut look0: impl FnMut() -> [u8; 16],
+) -> Option<(usize, [u8; 16])> {
+    match default_pick {
+        ClothedDefault::Found(cand, lk) => Some((cand, lk)),
+        ClothedDefault::AlreadyClothed | ClothedDefault::NotReady if ped_is_bare => {
+            let lk = look0();
+            (u32::from_le_bytes([lk[0], lk[1], lk[2], lk[3]]) != 0).then_some((0, lk))
+        }
+        ClothedDefault::AlreadyClothed | ClothedDefault::NotReady => None,
+    }
+}
+
+/// Dresses a freshly spawned Model Browser `Kind::Stand` / `Kind::Create` preview ped in a clothed look when
+/// look 0 has no outer clothing or when the spawned ped itself came out bare/underwear (e.g. Cal spawning in
+/// underwear while his look 0 is clothed).
 pub(crate) fn dress_clothed_stand_if_bare(ped: usize, key: u64) {
-    if ped < 0x1_0000 || key == 0 || BASE.load(Relaxed) == 0 || !on_game_thread() {
+    let base = BASE.load(Relaxed);
+    if ped < 0x1_0000 || key == 0 || base == 0 || !on_game_thread() {
         return;
     }
     let Some(other) = lookup(key) else { return };
     let (_, count) = own_looks(&other);
-    let ClothedDefault::Found(cand, lk) = find_clothed_default_look(other.number, count) else { return };
+    if count == 0 {
+        return;
+    }
+    let worn = ped_worn_items(base, ped);
+    let ped_is_bare = is_worn_bare(worn.as_deref(), super::registry::slot_of);
+    let Some((cand, lk)) = stand_dress_target(
+        find_clothed_default_look(other.number, count),
+        ped_is_bare,
+        || look_of(other.number, 0).0,
+    ) else {
+        return;
+    };
     let mut aligned = Align16(lk);
     let ptr = aligned.0.as_mut_ptr() as usize;
     ask_files(other.number, ptr);
     let _ = dress_in(ped as u64, ptr, "clothed stand preview");
-    say(format_args!("stand preview: model {key:#018x} look 0 unclothed; dressed in look {cand} of {count}"));
+    say(format_args!(
+        "stand preview: model {key:#018x} dressed in look {cand} of {count} (ped_bare={ped_is_bare})"
+    ));
 }
 
 impl Lead {
@@ -4757,6 +4846,12 @@ impl Lead {
         }
 
         self.reset_session(true);
+        crate::dress_gate::clear_lead(self.index);
+        crate::saved_looks::on_character_switch(self.index == 1);
+        crate::player_wear::on_character_switch(self.index);
+        crate::body_shape::on_character_switch(self.index);
+        crate::face_sculpt::on_character_switch(self.index);
+        crate::face_mesh::on_character_switch();
         parts.push("reset done".into());
 
         let id = registry::LEAD_IDS[self.index];
@@ -5490,5 +5585,105 @@ mod gate_tests {
             ClothedDefault::AlreadyClothed,
             "clothed look 0 is kept"
         );
+    }
+
+    #[test]
+    fn spawn_outfit_cells_enforces_kind_4_and_nonzero_id() {
+        let mk_look = |id: u32, filed: u32, kind: u32, tail: u32| -> [u8; 16] {
+            let mut lk = [0u8; 16];
+            lk[0..4].copy_from_slice(&id.to_le_bytes());
+            lk[4..8].copy_from_slice(&filed.to_le_bytes());
+            lk[8..12].copy_from_slice(&kind.to_le_bytes());
+            lk[12..16].copy_from_slice(&tail.to_le_bytes());
+            lk
+        };
+        // Valid explicit outfit record (kind low nibble == 4), including Cal's look 0 id 0x6cfa5ca3.
+        let cal0 = mk_look(0x6cfa_5ca3, 0xabcd_1234, 0x0000_0004, 0xdead_beef);
+        assert_eq!(
+            spawn_outfit_cells(&cal0),
+            Some((0xabcd_1234_6cfa_5ca3, 0x0000_0004)),
+            "packs id in low 32 bits, filed in high 32 bits, kind in cell 1, ignoring bytes 12..16"
+        );
+        // Upper bits of kind are preserved when (kind & 15) == 4.
+        let flagged = mk_look(0x1122_3344, 0x5566_7788, 0x0003_0024, 0);
+        assert_eq!(spawn_outfit_cells(&flagged), Some((0x5566_7788_1122_3344, 0x0003_0024)));
+        // Zero filed with nonzero id and kind 4 is still packed cleanly.
+        let zero_filed = mk_look(0x0000_0001, 0, 4, 0);
+        assert_eq!(spawn_outfit_cells(&zero_filed), Some((1, 4)));
+        // Zero id must be rejected even with kind 4.
+        assert_eq!(spawn_outfit_cells(&mk_look(0, 0xabcd_1234, 4, 0)), None);
+        assert_eq!(spawn_outfit_cells(&[0u8; 16]), None);
+        // Non-4 low nibbles must be rejected to prevent status 7 spawn refusal.
+        for bad_kind in [0u32, 1, 2, 3, 5, 6, 7, 15, 0x30, 0x31, 0xffff_fff0] {
+            assert_eq!(
+                spawn_outfit_cells(&mk_look(0x6cfa_5ca3, 0xabcd_1234, bad_kind, 0)),
+                None,
+                "kind {bad_kind:#x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_clothed_look_and_stand_dress_handle_cal_clothed_look0_bare_spawn() {
+        const UNDERWEAR: u32 = 0x768b_c00a;
+        const GLASSES: u32 = 0x1111_2222;
+        const TOP: u32 = 0x3f50_f104;
+        const PANTS: u32 = 0x1d4c_528a;
+        let slot = |id: u32| Some(id);
+        let mk_id = |id: u32| {
+            let mut lk = [0u8; 16];
+            lk[0..4].copy_from_slice(&id.to_le_bytes());
+            lk[8] = 4;
+            lk
+        };
+        let cal_look0 = mk_id(0x6cfa_5ca3);
+        let alt_look2 = mk_id(0x2222_3333);
+
+        // pick_clothed_look_from returns None for 0 looks, Found(cand, lk) when upgraded,
+        // and Some((0, look0)) for both AlreadyClothed (Cal) and NotReady.
+        assert_eq!(pick_clothed_look_from(0, ClothedDefault::AlreadyClothed, || cal_look0), None);
+        assert_eq!(
+            pick_clothed_look_from(45, ClothedDefault::AlreadyClothed, || cal_look0),
+            Some((0, cal_look0))
+        );
+        assert_eq!(
+            pick_clothed_look_from(45, ClothedDefault::NotReady, || cal_look0),
+            Some((0, cal_look0))
+        );
+        assert_eq!(
+            pick_clothed_look_from(45, ClothedDefault::Found(2, alt_look2), || cal_look0),
+            Some((2, alt_look2))
+        );
+
+        // Actual spawned ped bare check (`is_worn_bare`).
+        assert!(!is_worn_bare(None, slot));
+        assert!(!is_worn_bare(Some(&[]), slot));
+        assert!(is_worn_bare(Some(&[UNDERWEAR, GLASSES]), slot));
+        assert!(!is_worn_bare(Some(&[TOP, UNDERWEAR]), slot));
+        assert!(!is_worn_bare(Some(&[TOP, PANTS]), slot));
+
+        // Cal scenario: look 0 is AlreadyClothed, yet spawned ped came out bare -> dress in look 0.
+        assert_eq!(
+            stand_dress_target(ClothedDefault::AlreadyClothed, true, || cal_look0),
+            Some((0, cal_look0))
+        );
+        // Cal spawned clothed -> no redress needed.
+        assert_eq!(stand_dress_target(ClothedDefault::AlreadyClothed, false, || cal_look0), None);
+        // Bare look 0 upgraded to look 2 -> dress in look 2 regardless of ped_is_bare.
+        assert_eq!(
+            stand_dress_target(ClothedDefault::Found(2, alt_look2), false, || cal_look0),
+            Some((2, alt_look2))
+        );
+        assert_eq!(
+            stand_dress_target(ClothedDefault::Found(2, alt_look2), true, || cal_look0),
+            Some((2, alt_look2))
+        );
+        // NotReady + bare ped -> dress in look 0 unless look 0 faulted to zero id.
+        assert_eq!(
+            stand_dress_target(ClothedDefault::NotReady, true, || cal_look0),
+            Some((0, cal_look0))
+        );
+        assert_eq!(stand_dress_target(ClothedDefault::NotReady, true, || [0u8; 16]), None);
+        assert_eq!(stand_dress_target(ClothedDefault::NotReady, false, || cal_look0), None);
     }
 }

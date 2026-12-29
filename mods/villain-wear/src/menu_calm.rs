@@ -42,9 +42,190 @@ const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
 const IS_ENTITY_POSITION_FROZEN: u64 = 0xA848_BFF0_F7C2_B682;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
+/// `PAD::DISABLE_CONTROL_ACTION(int group, u32 action_hash, BOOL disable_related)` (`natives.1.0.2.1.json:15800`).
+/// Per-frame and auto-expires at end of frame (port of Modmee 0.43.7 `creator.inc:14685-14790` `cc_menu_controls()`,
+/// GPL-3.0-or-later, credit "KLVS and Z-ROX").
+const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+const CLOSE_GRACE_MS: u64 = 400;
 const MAX_ARRAY: u64 = 512;
 const MAX_EXAMINED: usize = 64;
 const LOG_PER_EVENT: u32 = 40;
+
+/// Lowercase ASCII Jenkins one-at-a-time hash matching Modmee 0.43.7 `cc_input_hash` (KLVS and Z-ROX).
+const fn joaat(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = if b[i] >= b'A' && b[i] <= b'Z' { b[i] + 32 } else { b[i] };
+        h = h.wrapping_add(c as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+const _: () = assert!(joaat("input_map") == 0xE31C_6A41);
+
+/// Group 0 gameplay/combat/grapple/interaction actions disabled every frame while the Wear menu is open.
+const GROUP0_OPEN_ACTIONS: &[u32] = &[
+    joaat("input_attack"),
+    joaat("input_attack2"),
+    joaat("input_aim"),
+    joaat("input_melee_attack"),
+    joaat("input_melee_attack_light"),
+    joaat("input_melee_attack_heavy"),
+    joaat("input_melee_attack_alternate"),
+    joaat("input_melee_block"),
+    joaat("input_melee_grapple"),
+    joaat("input_melee_grapple_attack"),
+    joaat("input_melee_grapple_choke"),
+    joaat("input_melee_grapple_stand_switch"),
+    joaat("input_melee_grapple_breakout"),
+    joaat("input_context"),
+    joaat("input_context_secondary"),
+    joaat("input_context_a"),
+    joaat("input_context_b"),
+    joaat("input_enter"),
+    joaat("input_veh_exit"),
+    joaat("input_veh_attack"),
+    joaat("input_veh_attack2"),
+    joaat("input_veh_aim"),
+    joaat("input_sprint"),
+    joaat("input_jump"),
+    joaat("input_duck"),
+    joaat("input_cover"),
+    joaat("input_reload"),
+    joaat("input_move_lr"),
+    joaat("input_move_ud"),
+    joaat("input_phone"),
+    joaat("input_open_wheel_menu"),
+    joaat("input_character_wheel"),
+    joaat("input_show_switch_character"),
+    joaat("input_switch_character"),
+    joaat("input_switch_character_alt"),
+    joaat("input_map"),
+    joaat("input_frontend_pause"),
+    joaat("input_frontend_pause_alternate"),
+    joaat("input_frontend_up"),
+    joaat("input_frontend_down"),
+    joaat("input_frontend_left"),
+    joaat("input_frontend_right"),
+    joaat("input_frontend_accept"),
+    joaat("input_frontend_cancel"),
+    joaat("input_next_camera"),
+    joaat("input_next_camera_alt"),
+    joaat("input_look_behind"),
+];
+
+/// Group 0 camera look axes disabled while open only when the section camera is active (when section cam is off,
+/// right-drag may still orbit the game camera on Windows).
+const GROUP0_LOOK_ACTIONS: &[u32] = &[joaat("input_look_lr"), joaat("input_look_ud")];
+
+/// Group 2 menu/script actions disabled every frame while open (Modmee 0.43.7 `creator.inc:14767-14780` `menu[]`,
+/// GPL-3.0-or-later, credit "KLVS and Z-ROX").
+const GROUP2_OPEN_ACTIONS: &[u32] = &[
+    joaat("input_game_menu_up"),
+    joaat("input_game_menu_down"),
+    joaat("input_game_menu_left"),
+    joaat("input_game_menu_right"),
+    joaat("input_game_menu_accept"),
+    joaat("input_game_menu_cancel"),
+    joaat("input_game_menu_tab_left"),
+    joaat("input_game_menu_tab_right"),
+    joaat("input_game_menu_tab_left_secondary"),
+    joaat("input_game_menu_tab_right_secondary"),
+    joaat("input_game_menu_select"),
+    joaat("input_game_menu_ls"),
+    joaat("input_game_menu_rs"),
+    joaat("input_script_pad_up"),
+    joaat("input_script_pad_down"),
+    joaat("input_script_pad_left"),
+    joaat("input_script_pad_right"),
+    joaat("input_script_rup"),
+    joaat("input_script_rdown"),
+    joaat("input_script_rleft"),
+    joaat("input_script_rright"),
+    joaat("input_script_lb"),
+    joaat("input_script_rb"),
+    joaat("input_script_lt"),
+    joaat("input_script_rt"),
+    joaat("input_script_ls"),
+    joaat("input_script_rs"),
+    joaat("input_script_select"),
+    joaat("input_frontend_select"),
+    joaat("input_frontend_pause"),
+    joaat("input_frontend_pause_alternate"),
+    joaat("input_map"),
+];
+
+/// Combat/grapple/cancel actions disabled in group 0 (`disable_related = 0`) for `CLOSE_GRACE_MS` right after close.
+const GROUP0_CLOSE_GRACE_ACTIONS: &[u32] = &[
+    joaat("input_attack"),
+    joaat("input_attack2"),
+    joaat("input_melee_attack"),
+    joaat("input_melee_attack_light"),
+    joaat("input_melee_attack_heavy"),
+    joaat("input_melee_attack_alternate"),
+    joaat("input_melee_grapple"),
+    joaat("input_melee_grapple_attack"),
+    joaat("input_context_b"),
+    joaat("input_frontend_cancel"),
+];
+
+/// Cancel actions disabled in group 2 (`disable_related = 0`) for `CLOSE_GRACE_MS` right after close.
+const GROUP2_CLOSE_GRACE_ACTIONS: &[u32] = &[
+    joaat("input_game_menu_cancel"),
+    joaat("input_script_rright"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlMode {
+    None,
+    Open,
+    PostCloseGrace,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ControlSuppress {
+    was_open: bool,
+    grace_until: u64,
+    faulted: bool,
+    last_ok: Option<bool>,
+}
+
+impl ControlSuppress {
+    fn reset(&mut self) {
+        self.was_open = false;
+        self.grace_until = 0;
+    }
+
+    fn step(&mut self, open: bool, now: u64) -> ControlMode {
+        if self.faulted {
+            self.reset();
+            return ControlMode::None;
+        }
+        if open {
+            self.was_open = true;
+            self.grace_until = 0;
+            ControlMode::Open
+        } else {
+            if self.was_open {
+                self.was_open = false;
+                self.grace_until = now.saturating_add(CLOSE_GRACE_MS);
+            }
+            if self.grace_until != 0 && now < self.grace_until {
+                ControlMode::PostCloseGrace
+            } else {
+                self.grace_until = 0;
+                ControlMode::None
+            }
+        }
+    }
+}
 
 static CFG: OnceLock<cl::Config> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -67,6 +248,8 @@ struct State {
     /// Post-close watchdog (Modmee 0.43.7 `cc_unfreeze_tick`): checks 1/2/3 s after close that a player who
     /// opened the menu unfrozen was not left frozen in place.
     unfreeze: Option<UnfreezeWatch>,
+    /// Per-frame `PAD::DISABLE_CONTROL_ACTION` menu input suppression + 400 ms post-close grace window.
+    ctrl: ControlSuppress,
 }
 
 #[derive(Debug)]
@@ -121,6 +304,7 @@ pub fn on_save_load() {
         if let Some(st) = slot.as_mut() {
             st.calmed_player = None;
             st.unfreeze = None;
+            st.ctrl.reset();
             st.next_scan = 0;
             st.failed = 0;
             let _ = st.m.release_all("save_load");
@@ -128,10 +312,79 @@ pub fn on_save_load() {
     }
 }
 
+/// Per-frame `PAD::DISABLE_CONTROL_ACTION` suppression while the menu is open (and 400 ms post-close grace for
+/// combat/grapple/cancel actions). Always runs regardless of `menu_calm = off` so menu clicks never trigger melee or
+/// grapples (port of Modmee 0.43.7 `creator.inc:14685-14790` `cc_menu_controls()`, GPL-3.0-or-later, credit "KLVS and Z-ROX").
+fn suppress_menu_controls(ctrl: &mut ControlSuppress, open: bool, now: u64) {
+    let mode = ctrl.step(open, now);
+    if mode == ControlMode::None {
+        return;
+    }
+    if base() == 0 || !crate::vise_link::attached() {
+        return;
+    }
+    if yes("GET_IS_LOADING_SCREEN_ACTIVE", nat::GET_IS_LOADING_SCREEN_ACTIVE, &[]).unwrap_or(true) {
+        return;
+    }
+    let mut ok = true;
+    let mut disable = |group: u64, action: u32, related: u64| -> bool {
+        match call("DISABLE_CONTROL_ACTION", DISABLE_CONTROL_ACTION, &[group, u64::from(action), related]) {
+            Ok(_) => true,
+            Err(Bad::Refused(_)) => {
+                ok = false;
+                true
+            }
+            Err(Bad::Fault(_, f)) => {
+                ok = false;
+                ctrl.faulted = true;
+                crate::log(&format!("menu_calm_controls: DISABLE_CONTROL_ACTION faulted ({f:?}); off for this session"));
+                false
+            }
+        }
+    };
+    match mode {
+        ControlMode::None => return,
+        ControlMode::Open => {
+            for &action in GROUP0_OPEN_ACTIONS {
+                if !disable(0, action, 1) {
+                    return;
+                }
+            }
+            if crate::section_cam::active() {
+                for &action in GROUP0_LOOK_ACTIONS {
+                    if !disable(0, action, 1) {
+                        return;
+                    }
+                }
+            }
+            for &action in GROUP2_OPEN_ACTIONS {
+                if !disable(2, action, 1) {
+                    return;
+                }
+            }
+        }
+        ControlMode::PostCloseGrace => {
+            for &action in GROUP0_CLOSE_GRACE_ACTIONS {
+                if !disable(0, action, 0) {
+                    return;
+                }
+            }
+            for &action in GROUP2_CLOSE_GRACE_ACTIONS {
+                if !disable(2, action, 0) {
+                    return;
+                }
+            }
+        }
+    }
+    if ctrl.last_ok != Some(ok) {
+        ctrl.last_ok = Some(ok);
+        crate::log(&format!("menu_calm_controls: PAD::DISABLE_CONTROL_ACTION accepted={ok}"));
+    }
+}
+
 /// Script thread (VISE tick), every tick.
 pub fn tick() {
     let now = crate::preview_copy::now_ms();
-    let Some(cfg) = CFG.get() else { return };
     let Ok(mut slot) = STATE.try_lock() else { return };
     let st = slot.get_or_insert_with(|| State {
         m: cl::Machine::new(),
@@ -141,12 +394,14 @@ pub fn tick() {
         failed: 0,
         calmed_player: None,
         unfreeze: None,
+        ctrl: ControlSuppress::default(),
     });
-    if st.m.disabled || st.stopped {
+    if st.stopped {
         return;
     }
     if crate::gate_feed::SHUTDOWN.load(Relaxed) {
         st.stopped = true;
+        st.ctrl.reset();
         release_player(st, now);
         st.unfreeze = None;
         let acts = st.m.release_all("dll_stopping");
@@ -154,6 +409,13 @@ pub fn tick() {
         return;
     }
     let open = crate::preview_copy::WANT.load(Relaxed);
+    // Per-frame input safety: runs every single tick while open (and during post-close grace) even when
+    // `menu_calm = off` or nearby-ped scanning is throttled/faulted.
+    suppress_menu_controls(&mut st.ctrl, open, now);
+    let Some(cfg) = CFG.get() else { return };
+    if st.m.disabled {
+        return;
+    }
     // closing is acted on at once (the next tick), not at the next scan; reopening also scans immediately
     if !open || !cfg.on {
         st.next_scan = 0;
@@ -353,4 +615,65 @@ fn scan(st: &mut State) -> R<Option<(H, Vec<Cand>)>> {
         out.push(c);
     }
     Ok(Some((me, out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn joaat_matches_modmee_input_map_hash_and_is_case_insensitive() {
+        assert_eq!(joaat("input_map"), 0xE31C_6A41);
+        assert_eq!(joaat("INPUT_MAP"), 0xE31C_6A41);
+        assert_eq!(joaat("Input_Melee_Grapple"), joaat("input_melee_grapple"));
+    }
+
+    #[test]
+    fn control_action_tables_are_non_empty_and_unique() {
+        for (name, tbl) in [
+            ("GROUP0_OPEN_ACTIONS", GROUP0_OPEN_ACTIONS),
+            ("GROUP0_LOOK_ACTIONS", GROUP0_LOOK_ACTIONS),
+            ("GROUP2_OPEN_ACTIONS", GROUP2_OPEN_ACTIONS),
+            ("GROUP0_CLOSE_GRACE_ACTIONS", GROUP0_CLOSE_GRACE_ACTIONS),
+            ("GROUP2_CLOSE_GRACE_ACTIONS", GROUP2_CLOSE_GRACE_ACTIONS),
+        ] {
+            assert!(!tbl.is_empty(), "{name} must not be empty");
+            assert!(tbl.iter().all(|&h| h != 0), "{name} must not contain zero hashes");
+            let uniq: HashSet<u32> = tbl.iter().copied().collect();
+            assert_eq!(uniq.len(), tbl.len(), "{name} must not contain duplicate action hashes");
+        }
+        assert!(GROUP0_OPEN_ACTIONS.contains(&joaat("input_melee_grapple")));
+        assert!(GROUP0_OPEN_ACTIONS.contains(&joaat("input_attack")));
+        assert!(GROUP0_CLOSE_GRACE_ACTIONS.contains(&joaat("input_melee_grapple")));
+        assert!(GROUP2_OPEN_ACTIONS.contains(&joaat("input_game_menu_cancel")));
+        assert!(GROUP2_CLOSE_GRACE_ACTIONS.contains(&joaat("input_game_menu_cancel")));
+    }
+
+    #[test]
+    fn post_close_grace_window_suppresses_for_400ms_and_expires_cleanly() {
+        let mut s = ControlSuppress::default();
+        // Starts closed: no suppression.
+        assert_eq!(s.step(false, 100), ControlMode::None);
+        // Opens: full menu control suppression every frame.
+        assert_eq!(s.step(true, 1_000), ControlMode::Open);
+        assert_eq!(s.step(true, 1_016), ControlMode::Open);
+        // Closes at t = 2000: enters 400 ms post-close grace window [2000, 2400).
+        assert_eq!(s.step(false, 2_000), ControlMode::PostCloseGrace);
+        assert_eq!(s.step(false, 2_399), ControlMode::PostCloseGrace);
+        // At t = 2400: grace window expires and does not re-arm while closed.
+        assert_eq!(s.step(false, 2_400), ControlMode::None);
+        assert_eq!(s.step(false, 2_500), ControlMode::None);
+        // Reopening during grace window immediately returns to Open and resets grace.
+        assert_eq!(s.step(true, 3_000), ControlMode::Open);
+        assert_eq!(s.step(false, 3_100), ControlMode::PostCloseGrace);
+        assert_eq!(s.step(true, 3_200), ControlMode::Open);
+        // Save-load/shutdown reset drops active grace window.
+        assert_eq!(s.step(false, 4_000), ControlMode::PostCloseGrace);
+        s.reset();
+        assert_eq!(s.step(false, 4_050), ControlMode::None);
+        // Fault disables permanently for the session.
+        s.faulted = true;
+        assert_eq!(s.step(true, 5_000), ControlMode::None);
+    }
 }

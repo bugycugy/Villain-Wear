@@ -438,6 +438,10 @@ pub(crate) fn assets_dir() -> Option<PathBuf> {
     pack.or_else(|| SELF_PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf))
 }
 
+pub(crate) fn data_dir() -> Option<&'static Path> {
+    SELF_PATH.get().and_then(|p| p.parent())
+}
+
 pub(crate) fn beside(name: &str) -> Option<PathBuf> {
     SELF_PATH.get().map(|p| p.with_file_name(name))
 }

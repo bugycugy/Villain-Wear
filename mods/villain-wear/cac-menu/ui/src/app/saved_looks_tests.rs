@@ -657,53 +657,121 @@ fn wardrobe_slots_not_read_cannot_be_pressed() {
 }
 
 #[test]
-fn full_reset_loads_the_save_look_and_only_wear_takes_it() {
+fn full_reset_opens_confirm_immediately_without_save_look_and_queues_target_ask() {
     let mut app = make_app(false);
     let mut a1 = Appearance::new();
     a1.outfit = Outfit::from_pieces([Piece::new(0x1111_0001)]);
     a1.eye_rgb = Some([1, 2, 3]);
     app.set_saved_looks(Gender::Female, vec![("Club".into(), a1.clone())]);
+    app.baseline = Some(a1.clone());
+    app.saved_host_baseline = Some(a1.outfit.pieces().to_vec());
+    app.full_reset = true;
     app.set_tab(Tab::Looks);
 
-    // no look read yet: nothing to load
+    // Works even when save_look is None: opens Confirm::FullReset with Cancel (Keep) focused.
     press_scrolled(&mut app, LookAct::FullReset);
-    assert!(app.take_applied_look().is_none());
+    assert_eq!(app.target_confirm_open(), Some(&Confirm::FullReset));
+    assert_eq!(app.target_confirm_focus(), Some(ConfirmButton::Keep));
+    assert!(app.take_target_asks().is_empty());
+
+    // Backing out cancels without queueing or clearing baseline.
+    app.update(&Input { keys: vec![Key::Back], pad: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert!(app.target_confirm_open().is_none());
+    assert!(app.take_target_asks().is_empty());
+    assert_eq!(app.baseline, Some(a1.clone()));
+
+    // Confirming queues TargetAsk::FullReset immediately (no extra Wear click needed) and clears UI state.
+    press_scrolled(&mut app, LookAct::FullReset);
+    assert_eq!(app.target_confirm_open(), Some(&Confirm::FullReset));
+    app.update(&Input { keys: vec![Key::Right, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert!(app.target_confirm_open().is_none());
+    assert_eq!(app.take_target_asks(), vec![TargetAsk::FullReset]);
     assert!(!app.full_reset_pending());
+    assert!(!app.unworn);
+    assert!(app.baseline.is_none());
+    assert!(app.saved_host_baseline.is_none());
+    assert_eq!(app.note_text(), Some("Full reset requested: restoring character to stock..."));
+}
 
-    let own = vec![Piece::new(0x3333_0001), Piece { item: 0x3333_0002, pack: 7 }];
-    app.set_save_look(Some(own.clone()), 1);
-    press_scrolled(&mut app, LookAct::FullReset);
-    let look = app.take_applied_look().expect("the save's look goes on the preview");
-    assert_eq!(look.outfit.pieces(), own.as_slice());
-    assert_eq!(look.eye_rgb, None, "nothing of a saved look's edits");
-    assert!(app.unworn && app.wearing, "the close asks Wear");
-    assert!(app.full_reset_pending());
+#[test]
+fn look_scope_defaults_to_outfit_and_applies_outfit_whole_body_face_independently() {
+    let mut app = make_app(false);
+    assert_eq!(app.look_scope(), LookScope::Outfit);
+    assert_eq!(LookScope::Outfit.label(), "Outfit only");
+    assert_eq!(LookScope::Whole.label(), "Whole look");
+    assert_eq!(LookScope::Body.label(), "Body only");
+    assert_eq!(LookScope::Face.label(), "Face only");
 
-    // not worn, menu stays: still the next Wear's
-    app.answer_wear(ConfirmButton::Keep);
-    assert!(app.full_reset_pending());
-    app.do_wear();
-    app.answer_wear(ConfirmButton::Apply);
-    assert!(app.take_wear());
-    assert!(app.take_full_reset(), "the Wear puts Full reset's look on");
-    assert!(!app.take_full_reset());
+    let mut initial = Appearance::new();
+    initial.outfit = Outfit::from_pieces([Piece::new(0x1111_0001)]);
+    app.set_look(initial.clone(), false);
 
-    // a saved look applied after it: its Wear is not a Full reset
-    press_scrolled(&mut app, LookAct::FullReset);
-    assert!(app.full_reset_pending());
+    let mut saved_look = Appearance::new();
+    saved_look.outfit = Outfit::from_pieces([Piece::new(0x1111_0002)]);
+    saved_look.set_body_size(1.08);
+    saved_look.set_slider(0x5a50_2ae2, 0.4);
+    saved_look.face_sliders.push(("head_w".into(), 0.12));
+    saved_look.eye_rgb = Some([10, 20, 30]);
+    app.set_saved_looks(Gender::Female, vec![("Club".into(), saved_look.clone())]);
+    app.set_tab(Tab::Looks);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+
+    // All 4 scope pills sit cleanly above Apply without overlapping Apply.
+    let apply_r = app.geo.look_btns.iter().find(|(a, _)| *a == LookAct::Apply).map(|(_, r)| *r).expect("Apply laid out");
+    for s in LookScope::ALL {
+        let sr = app.geo.look_btns.iter().find(|(a, _)| *a == LookAct::Scope(s)).map(|(_, r)| *r).expect("Scope pill laid out");
+        assert!(sr.bottom() <= apply_r.y, "{s:?} sits above Apply");
+    }
+
+    // 1. Default scope = Outfit
     press(&mut app, LookAct::Apply);
-    assert!(!app.full_reset_pending());
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Outfit)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert_eq!(app.look_name, "Club");
+    assert_eq!(app.note_text(), Some("Outfit applied"));
 
-    // not worn as the menu closes: dropped
-    press_scrolled(&mut app, LookAct::FullReset);
-    app.wear_on_close = true;
-    app.answer_wear(ConfirmButton::Keep);
-    assert!(!app.full_reset_pending());
+    // 2. Switch to Whole via pill click
+    press(&mut app, LookAct::Scope(LookScope::Whole));
+    assert_eq!(app.look_scope(), LookScope::Whole);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Whole)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert_eq!(app.note_text(), Some("Whole look applied"));
 
-    // another load's look replaces a pending one
-    press_scrolled(&mut app, LookAct::FullReset);
-    app.set_save_look(Some(vec![Piece::new(0x4444_0001)]), 2);
-    assert!(!app.full_reset_pending());
+    // 3. Switch to Body: must NOT change outfit pieces or look_name
+    app.set_look(initial.clone(), false);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.look_name = "Current".into();
+    app.unworn = false;
+    app.wearing = false;
+    press(&mut app, LookAct::Scope(LookScope::Body));
+    assert_eq!(app.look_scope(), LookScope::Body);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Body)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0001)], "Body scope leaves outfit pieces untouched");
+    assert_eq!(app.look_name, "Current", "Body scope leaves current look name untouched");
+    assert!(app.unworn && app.wearing);
+    assert_eq!(app.note_text(), Some("Body sliders applied"));
+
+    // 4. Switch to Face: must NOT change outfit pieces or look_name
+    app.unworn = false;
+    app.wearing = false;
+    press(&mut app, LookAct::Scope(LookScope::Face));
+    assert_eq!(app.look_scope(), LookScope::Face);
+    press(&mut app, LookAct::Apply);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    assert_eq!(app.take_applied_look_scoped(), Some((saved_look.clone(), LookScope::Face)));
+    assert_eq!(app.view.committed.outfit.pieces(), &[Piece::new(0x1111_0001)], "Face scope leaves outfit pieces untouched");
+    assert_eq!(app.look_name, "Current", "Face scope leaves current look name untouched");
+    assert!(app.unworn && app.wearing);
+    assert_eq!(app.note_text(), Some("Face sliders applied"));
+
+    // Programmatic setter
+    app.set_look_scope(LookScope::Outfit);
+    assert_eq!(app.look_scope(), LookScope::Outfit);
 }
 
 #[test]
@@ -719,9 +787,14 @@ fn reset_after_a_load_goes_back_to_that_saves_look_not_the_last_wear() {
     app.set_save_look(Some(story.clone()), 1);
     app.set_look(named(0x1111_0003, None), true);
     frame(&mut app);
+    app.full_reset = true;
+    app.confirm_delete = Some(0);
     app.do_reset();
     frame(&mut app);
     assert_eq!(app.view.committed.outfit.pieces(), story.as_slice(), "the loaded save's own look");
+    assert!(!app.full_reset_pending());
+    assert!(app.confirm_delete.is_none());
+    assert_eq!(app.note_text(), Some("Reverted unsaved changes"));
     // a Wear after the load is where Reset goes; the same load's read, seen again, does not move it
     app.set_look(named(0x1111_0004, None), true);
     frame(&mut app);

@@ -13,6 +13,7 @@ pub mod garment_panel;
 pub mod settings_panel;
 pub mod voice_panel;
 pub mod app;
+pub use app::LookScope;
 pub mod backend;
 pub mod body_panel;
 pub mod face_panel;

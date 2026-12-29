@@ -26,8 +26,14 @@ const NAT_IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD68_86E2_12DF_34E0;
 const NAT_CHARACTER_SWAP_ACTIVE: u64 = 0xDDDB_538E_4C47_4272;
 
 const QUIET_MS: u64 = 8_000;
+const SWITCH_QUIET_MS: u64 = 2_000;
 const TICK_GAP_MS: u64 = 1_000;
-const SHARED_CHECK_MS: u64 = 1_000;
+const SHARED_CHECK_MS: u64 = 2_500;
+const SHARE_WALK_MAX_SEEN: usize = 512;
+const SHARE_BUDGET: Duration = Duration::from_millis(3);
+const FIND_PASS_BUDGET: Duration = Duration::from_millis(8);
+const FIND_WALK_MAX_SEEN: usize = 4_096;
+const MISS_PED_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[inline]
 fn plain_ptr(v: usize) -> bool {
@@ -49,9 +55,9 @@ fn read_node_ptrs(addr: usize, out: &mut [usize; 128]) -> usize {
     n
 }
 
-/// Lucia's or Jason's own LOD0 head.
+/// Lucia's or Jason's own LOD0 head (always 64 KiB aligned per Modmee 0.43.7 `facemesh.inc`).
 fn is_l0_head_blob(addr: usize) -> Option<HeadHeader> {
-    if (addr & 0xf) != 0 || !plain_ptr(addr) || mem::u64(addr)? != FM_SIG_L0 {
+    if (addr & 0xffff) != 0 || !plain_ptr(addr) || mem::u64(addr)? != FM_SIG_L0 {
         return None;
     }
     header_at(addr)
@@ -78,43 +84,65 @@ const OTHER_HEAD_MAX: usize = 60_000;
 /// MetaPed slot hash for the character head/face piece (`appearance + 0x20` list, `+0x1c`).
 const FACE_SLOT: u32 = 0xea24_b45e;
 
-/// Walks `roots` up to `HEAD_WALK_LEVELS` pointer hops until `match_ptr` returns `Some`.
-fn walk_roots_until<T>(
+/// Walks `roots` up to `max_levels` pointer hops until `match_ptr` returns `Some`, respecting `max_seen` and `deadline`.
+fn walk_roots_until_budgeted<T>(
     roots: &[usize],
+    max_levels: usize,
+    max_seen: usize,
+    deadline: Option<Instant>,
     readable: &impl Fn(usize) -> bool,
     mut match_ptr: impl FnMut(usize) -> Option<T>,
-) -> Option<T> {
+) -> (Option<T>, bool) {
     if roots.is_empty() {
-        return None;
+        return (None, false);
     }
     let mut seen: HashSet<usize> = HashSet::with_capacity(roots.len().max(64));
     let mut level: Vec<usize> = Vec::with_capacity(roots.len());
     for &m in roots {
         if readable(m) && seen.insert(m) {
             if let Some(hit) = match_ptr(m) {
-                return Some(hit);
+                return (Some(hit), false);
             }
             level.push(m);
         }
     }
     let mut a = [0usize; 128];
-    for _ in 0..HEAD_WALK_LEVELS {
+    let mut checks = 0usize;
+    for _ in 0..max_levels {
         let mut next = Vec::new();
         for &at in &level {
+            if let Some(dl) = deadline {
+                checks += 1;
+                if (checks & 15) == 0 && Instant::now() >= dl {
+                    return (None, true);
+                }
+            }
             let n = read_node_ptrs(at, &mut a);
             for &p in &a[..n] {
-                if seen.len() >= HEAD_WALK_MAX_SEEN || !readable(p) || !seen.insert(p) {
+                if seen.len() >= max_seen || !readable(p) || !seen.insert(p) {
                     continue;
                 }
                 if let Some(hit) = match_ptr(p) {
-                    return Some(hit);
+                    return (Some(hit), false);
                 }
                 next.push(p);
             }
         }
         level = next;
+        if level.is_empty() || seen.len() >= max_seen {
+            break;
+        }
     }
-    None
+    (None, false)
+}
+
+/// Walks `roots` up to `HEAD_WALK_LEVELS` pointer hops until `match_ptr` returns `Some`.
+fn walk_roots_until<T>(
+    roots: &[usize],
+    readable: &impl Fn(usize) -> bool,
+    match_ptr: impl FnMut(usize) -> Option<T>,
+) -> Option<T> {
+    walk_roots_until_budgeted(roots, HEAD_WALK_LEVELS, HEAD_WALK_MAX_SEEN, None, readable, match_ptr).0
 }
 
 fn make_readable() -> Option<impl Fn(usize) -> bool> {
@@ -142,13 +170,11 @@ struct PedPieces {
 }
 
 impl PedPieces {
-    fn all_roots(&self) -> Vec<usize> {
-        let mut all = Vec::with_capacity(self.cnt * 3);
+    fn lod0_roots(&self) -> Vec<usize> {
+        let mut all = Vec::with_capacity(self.cnt);
         for e in 0..self.cnt {
-            for l in 0..3usize {
-                let off = e * 80 + l * 24;
-                all.push(usize::from_le_bytes(self.raw_el[off..off + 8].try_into().unwrap()));
-            }
+            let off = e * 80;
+            all.push(usize::from_le_bytes(self.raw_el[off..off + 8].try_into().unwrap()));
         }
         all
     }
@@ -189,65 +215,81 @@ fn read_ped_pieces(ped: usize) -> Option<PedPieces> {
     Some(PedPieces { raw_el, cnt, face_roots })
 }
 
-/// Walks `ped`'s appearance piece models (starting with the `FACE_SLOT` LOD0 piece to avoid walking all 64 garments,
-/// falling back to all pieces only if needed) to find its LOD0 head vertex blob.
+/// Walks `ped`'s appearance piece models (searching only `FACE_SLOT` pieces when present, falling back to
+/// `lod0_roots()` only when `face_roots` is empty) to find its LOD0 head vertex blob.
 /// Uses `mem::is_readable` directly when running under the PengVIn host (avoiding synchronous `/proc/self/maps` stalls).
 fn find_ped_head_blob(ped: usize) -> Option<(usize, HeadHeader)> {
     let pieces = read_ped_pieces(ped)?;
     let readable = make_readable()?;
-    let check = |p: usize| (p & 0xf == 0).then(|| is_l0_head_blob(p).map(|hdr| (p, hdr))).flatten();
-    if let Some(hit) = walk_roots_until(&pieces.face_roots, &readable, check) {
-        return Some(hit);
-    }
-    if let Some(hit) = walk_roots_until(&pieces.all_roots(), &readable, check) {
-        return Some(hit);
-    }
-    // another character's head has its own vertex count, so another signature: the most detailed blob of the face piece
-    // that passes Modmee `head_box` bounds and landmark detection (rejecting beards/hair/accessories)
-    let mut best: Option<(usize, HeadHeader)> = None;
-    let _ = walk_roots_until(&pieces.face_roots, &readable, |p| {
-        if let Some(hdr) = header_at(p).filter(|h| h.count <= OTHER_HEAD_MAX && best.is_none_or(|b| h.count > b.1.count)) {
-            let pos: Option<Vec<[f64; 3]>> = read_words(p, hdr.count).map(|w| w.iter().map(|&q| fm::decode_pos(&hdr, q)).collect());
-            if pos.is_some_and(|pos| fm::is_head_box(&pos) && fm::detect_landmarks(&pos).is_some()) {
-                best = Some((p, hdr));
-            }
+    let check = |p: usize| (p & 0xffff == 0).then(|| is_l0_head_blob(p).map(|hdr| (p, hdr))).flatten();
+    if !pieces.face_roots.is_empty() {
+        let dl = Some(Instant::now() + FIND_PASS_BUDGET);
+        if let (Some(hit), _) = walk_roots_until_budgeted(&pieces.face_roots, HEAD_WALK_LEVELS, FIND_WALK_MAX_SEEN, dl, &readable, check) {
+            return Some(hit);
         }
-        None::<()>
-    });
-    best
+        // another character's head has its own vertex count, so another signature: the most detailed blob of the face piece
+        // that passes Modmee `head_box` bounds and landmark detection (rejecting beards/hair/accessories)
+        let mut best: Option<(usize, HeadHeader)> = None;
+        let dl3 = Some(Instant::now() + FIND_PASS_BUDGET);
+        let _ = walk_roots_until_budgeted(&pieces.face_roots, HEAD_WALK_LEVELS, FIND_WALK_MAX_SEEN, dl3, &readable, |p| {
+            if let Some(hdr) = header_at(p).filter(|h| h.count <= OTHER_HEAD_MAX && best.is_none_or(|b| h.count > b.1.count)) {
+                let pos: Option<Vec<[f64; 3]>> = read_words(p, hdr.count).map(|w| w.iter().map(|&q| fm::decode_pos(&hdr, q)).collect());
+                if pos.is_some_and(|pos| fm::is_head_box(&pos) && fm::detect_landmarks(&pos).is_some()) {
+                    best = Some((p, hdr));
+                }
+            }
+            None::<()>
+        });
+        return best;
+    }
+    let dl2 = Some(Instant::now() + FIND_PASS_BUDGET);
+    walk_roots_until_budgeted(&pieces.lod0_roots(), 2, FIND_WALK_MAX_SEEN, dl2, &readable, check).0
 }
 
-/// Checks whether `ped` reaches `target_head` through its `FACE_SLOT` model (or all pieces when no `FACE_SLOT` entry
-/// exists), memoizing per-root results in `root_cache` so checking all live NPCs in the pool stays sub-millisecond.
+/// Checks whether `ped` reaches `target_head` through its `FACE_SLOT` model, memoizing per-root results in
+/// `root_cache` across ticks and respecting `deadline` so checking ambient NPCs never stalls the script thread.
+/// Returns `Some(true)` if shared, `Some(false)` if proven unshared, or `None` if `deadline` expired.
 fn ped_uses_head_cached(
     ped: usize,
     target_head: usize,
     readable: &impl Fn(usize) -> bool,
-    root_cache: &mut HashMap<usize, bool>,
-) -> bool {
+    root_cache: &mut HashMap<(usize, usize), bool>,
+    deadline: Instant,
+) -> Option<bool> {
     let Some(pieces) = read_ped_pieces(ped) else {
-        return false;
+        return Some(false);
     };
-    let roots = if !pieces.face_roots.is_empty() {
-        pieces.face_roots
-    } else {
-        pieces.all_roots()
-    };
+    if pieces.face_roots.is_empty() {
+        return Some(false);
+    }
     let check = |p: usize| (p == target_head).then_some(());
-    for root in roots {
-        if let Some(&hit) = root_cache.get(&root) {
+    for root in pieces.face_roots {
+        if let Some(&hit) = root_cache.get(&(target_head, root)) {
             if hit {
-                return true;
+                return Some(true);
             }
             continue;
         }
-        let hit = walk_roots_until(&[root], readable, check).is_some();
-        root_cache.insert(root, hit);
-        if hit {
-            return true;
+        if Instant::now() >= deadline {
+            return None;
         }
+        let (found, timed_out) = walk_roots_until_budgeted(&[root], HEAD_WALK_LEVELS, SHARE_WALK_MAX_SEEN, Some(deadline), readable, check);
+        if found.is_some() {
+            if root_cache.len() >= 2048 {
+                root_cache.clear();
+            }
+            root_cache.insert((target_head, root), true);
+            return Some(true);
+        }
+        if timed_out {
+            return None;
+        }
+        if root_cache.len() >= 2048 {
+            root_cache.clear();
+        }
+        root_cache.insert((target_head, root), false);
     }
-    false
+    Some(false)
 }
 
 /// The words into the head (memory only). The renderer is told separately (`refresh`), so a renderer that is not ready
@@ -356,6 +398,10 @@ fn clear_sculpt_mesh() {
     }
 }
 
+fn clear_sculpt_mesh_blocking() {
+    *SCULPT_MESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 struct CachedHead {
     at: usize,
     hdr: HeadHeader,
@@ -425,6 +471,8 @@ struct State {
     last_player_model: u64,
     last_shared_check_ms: u64,
     shared_cache: Option<(usize, bool)>,
+    /// Persistent per-(head, face_root) memo table so checking ambient NPCs across ticks stays sub-millisecond.
+    shared_roots: HashMap<(usize, usize), bool>,
     /// Why the face sliders of the mesh do nothing, as last logged: (ped, why).
     said: Option<(usize, &'static str)>,
 }
@@ -463,8 +511,11 @@ fn head_of(st: &mut State, ped: usize) -> Option<(usize, HeadHeader)> {
             return Some((at, hdr));
         }
     }
-    if st.missed.is_some_and(|(p, a, t)| p == ped && a == arr && t.elapsed() < MISS_RETRY) {
-        return None;
+    if let Some((p, a, t)) = st.missed {
+        let wait = if a == arr { MISS_RETRY } else { MISS_PED_COOLDOWN };
+        if p == ped && t.elapsed() < wait {
+            return None;
+        }
     }
     let Some((at, hdr)) = find_ped_head_blob(ped) else {
         st.missed = Some((ped, arr, Instant::now()));
@@ -499,10 +550,21 @@ fn quiet_trigger(
     last_player_model: u64,
     player_model: u64,
     loading_or_switching: bool,
+    found_valid: bool,
 ) -> bool {
-    loading_or_switching
-        || (last_tick_ms != 0 && now.saturating_sub(last_tick_ms) > TICK_GAP_MS)
-        || (player_model != 0 && last_player_model != 0 && player_model != last_player_model)
+    if loading_or_switching {
+        return true;
+    }
+    if player_model != 0 && last_player_model != 0 && player_model != last_player_model {
+        return true;
+    }
+    let tick_gap = last_tick_ms != 0 && now.saturating_sub(last_tick_ms) > TICK_GAP_MS;
+    if tick_gap {
+        // Keep cached head scans across a transient >1 s stutter while the same character stays live and
+        // `st.found` still validates, avoiding self-reinforcing re-scan loops.
+        return !(player_model != 0 && player_model == last_player_model && found_valid);
+    }
+    false
 }
 
 fn clear_cached_scans(st: &mut State) {
@@ -510,6 +572,7 @@ fn clear_cached_scans(st: &mut State) {
     st.found = None;
     st.missed = None;
     st.shared_cache = None;
+    st.shared_roots.clear();
     st.last_shared_check_ms = 0;
 }
 
@@ -569,6 +632,14 @@ fn head_is_shared(
     if model == 0 {
         return true;
     }
+    // Modmee 0.43.7 `creator.inc:17019-17032` fast-path: an unswapped stock lead wearing their own unique
+    // LOD0 head (`FM_SIG_L0`) is never shared with ambient street NPCs — return immediately with zero crowd scan.
+    let allow_lead_clones = allow_same_lead_clones(model);
+    if allow_lead_clones && is_l0_head_blob(head).is_some() {
+        st.last_shared_check_ms = now;
+        st.shared_cache = Some((head, false));
+        return false;
+    }
     if !force_check {
         if let Some((cached_head, cached_shared)) = st.shared_cache {
             if cached_head == head && now.saturating_sub(st.last_shared_check_ms) < SHARED_CHECK_MS {
@@ -585,22 +656,39 @@ fn head_is_shared(
         copy_ped,
         parlor,
         model,
-        allow_same_lead_clones(model),
+        allow_lead_clones,
         crate::preview_copy::is_our_ped,
     );
+    let mut incomplete = false;
     let shared_with: Option<u64> = if candidates.is_empty() {
         None
     } else if let Some(readable) = make_readable() {
-        let mut root_cache: HashMap<usize, bool> = HashMap::with_capacity(candidates.len().min(64));
-        candidates
-            .into_iter()
-            .find(|&(p, _)| ped_uses_head_cached(p, head, &readable, &mut root_cache))
-            .map(|(_, m)| m)
+        let deadline = Instant::now() + SHARE_BUDGET;
+        let mut found = None;
+        for (p, m) in candidates {
+            match ped_uses_head_cached(p, head, &readable, &mut st.shared_roots, deadline) {
+                Some(true) => {
+                    found = Some(m);
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    incomplete = true;
+                    break;
+                }
+            }
+        }
+        found
     } else {
         Some(0)
     };
     let shared = shared_with.is_some();
     let was_shared = st.shared_cache;
+    // If time budget expired before scanning all NPCs, keep prior verdict if cached and re-check sooner (still throttled).
+    if incomplete && !shared {
+        st.last_shared_check_ms = now;
+        return was_shared.is_some_and(|(h, s)| h == head && s);
+    }
     st.last_shared_check_ms = now;
     st.shared_cache = Some((head, shared));
     if shared && was_shared != Some((head, true)) {
@@ -820,7 +908,9 @@ pub fn tick() {
         0
     };
     let switching = loading_or_switching(base);
-    let triggered = quiet_trigger(now, st.last_tick_ms, st.last_player_model, player_model, switching);
+    let tick_gap = st.last_tick_ms != 0 && now.saturating_sub(st.last_tick_ms) > TICK_GAP_MS;
+    let found_valid = tick_gap && st.found.is_some_and(|(_, _, at, hdr)| header_at(at) == Some(hdr));
+    let triggered = quiet_trigger(now, st.last_tick_ms, st.last_player_model, player_model, switching, found_valid);
     st.last_tick_ms = now;
     if player_model != 0 {
         st.last_player_model = player_model;
@@ -876,6 +966,44 @@ pub fn tick() {
     }
 }
 
+/// Clears cached head/sharing scans, restores any heads we sculpted, clears `SCULPT_MESH`,
+/// and sets a short quiet window so `face_mesh` cleanly re-binds to the new character's head after a PSwap switch.
+pub fn on_character_switch() {
+    clear_sculpt_mesh_blocking();
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    restore_other_heads(&mut st, None);
+    st.found = None;
+    st.missed = None;
+    st.shared_cache = None;
+    st.shared_roots.clear();
+    st.last_shared_check_ms = 0;
+    st.said = None;
+    let now = crate::preview_copy::now_ms();
+    st.quiet_until_ms = st.quiet_until_ms.max(now.saturating_add(SWITCH_QUIET_MS));
+}
+
+/// Restores all modified heads back to stock (`orig`) and clears every cached head, sharing, and sculpt state.
+pub fn full_reset() {
+    clear_sculpt_mesh_blocking();
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    restore_other_heads(&mut st, None);
+    for (at, (hdr, orig, last)) in st.ours.drain() {
+        if header_at(at) == Some(hdr)
+            && read_words(at, hdr.count).is_some_and(|now| fm::held(&now, &orig, Some(&last)) == fm::Held::Ours)
+            && put_words(at, &orig)
+        {
+            let _ = refresh(at, hdr.count);
+        }
+    }
+    st.heads.clear();
+    st.found = None;
+    st.missed = None;
+    st.shared_cache = None;
+    st.shared_roots.clear();
+    st.last_shared_check_ms = 0;
+    st.said = None;
+}
+
 pub fn unload() {
     clear_sculpt_mesh();
     if let Ok(mut st) = STATE.try_lock() {
@@ -894,14 +1022,220 @@ pub fn unload() {
 mod tests {
     use super::*;
 
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FakeBlob {
+        _buf: Vec<u8>,
+        addr: usize,
+        hdr: HeadHeader,
+    }
+
+    impl FakeBlob {
+        /// Allocates a 64 KiB-aligned synthetic head blob (`FM_SIG_L0` when `l0_sig` is true) with `words` at `+0x80`.
+        fn new(l0_sig: bool, align_offset: usize, words: &[u64]) -> Self {
+            let mut buf = vec![0u8; 0x30000];
+            let base = buf.as_ptr() as usize;
+            let aligned = (base + 0xffff) & !0xffff;
+            let off = (aligned - base) + align_offset;
+            let mut hdr_bytes = [0u8; 0x80];
+            let sig = if l0_sig { FM_SIG_L0 } else { 0x0000_0000_0000_4042 };
+            hdr_bytes[0..8].copy_from_slice(&sig.to_le_bytes());
+            // Slot 2 ends the position stream right after `words.len()` 8-byte vertices.
+            let next_off = 0x80u32 + (words.len() as u32) * 8;
+            let slot2 = ((next_off / 2) << 8) | 0x01;
+            hdr_bytes[8..12].copy_from_slice(&slot2.to_le_bytes());
+            for (k, val) in [0.0f32, 0.0, 0.0].iter().enumerate() {
+                hdr_bytes[0x60 + k * 4..0x64 + k * 4].copy_from_slice(&val.to_le_bytes());
+            }
+            hdr_bytes[0x6c..0x70].copy_from_slice(&0u32.to_le_bytes());
+            for (k, val) in [0.001f32, 0.001, 0.001].iter().enumerate() {
+                hdr_bytes[0x70 + k * 4..0x74 + k * 4].copy_from_slice(&val.to_le_bytes());
+            }
+            buf[off..off + 0x80].copy_from_slice(&hdr_bytes);
+            for (i, &w) in words.iter().enumerate() {
+                let p = off + 0x80 + i * 8;
+                buf[p..p + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            let hdr = fm::parse_header(&hdr_bytes).expect("valid synthetic head header");
+            let addr = base + off;
+            #[cfg(target_os = "linux")]
+            mem::read_snapshot_now();
+            Self { _buf: buf, addr, hdr }
+        }
+
+        fn read_words(&self) -> Vec<u64> {
+            read_words(self.addr, self.hdr.count).expect("readable synthetic blob words")
+        }
+    }
+
+    fn dummy_landmarks() -> Landmarks {
+        Landmarks {
+            tip_y: -0.1,
+            tip_z: 0.6,
+            m_z: 0.56,
+            mouth_z: 0.54,
+            pog_z: 0.50,
+            sub_z: 0.48,
+            center: [0.0, 0.0, 0.55],
+        }
+    }
+
+    fn make_cached_head(blob: &FakeBlob, orig: Vec<u64>, deformed: Vec<u64>) -> CachedHead {
+        let pos: Vec<[f64; 3]> = orig.iter().map(|&q| fm::decode_pos(&blob.hdr, q)).collect();
+        CachedHead {
+            at: blob.addr,
+            hdr: blob.hdr,
+            orig,
+            pos,
+            normals: None,
+            lm: dummy_landmarks(),
+            applied_sig: vec![1, 2, 3],
+            mine: true,
+            probe: vec![(0, deformed[0])],
+            last: deformed,
+            refresh_due: false,
+        }
+    }
+
     #[test]
     fn quiet_trigger_conditions() {
-        assert!(!quiet_trigger(1_000, 0, 0, 0x1111, false));
-        assert!(!quiet_trigger(2_000, 1_000, 0x1111, 0x1111, false));
-        assert!(quiet_trigger(2_001, 1_000, 0x1111, 0x1111, false));
-        assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x2222, false));
-        assert!(!quiet_trigger(1_100, 1_000, 0x1111, 0, false));
-        assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x1111, true));
+        assert!(!quiet_trigger(1_000, 0, 0, 0x1111, false, false));
+        assert!(!quiet_trigger(2_000, 1_000, 0x1111, 0x1111, false, false));
+        // Tick gap triggers when no valid head is cached, but NOT on a transient stutter with same model + valid head.
+        assert!(quiet_trigger(2_001, 1_000, 0x1111, 0x1111, false, false));
+        assert!(!quiet_trigger(2_001, 1_000, 0x1111, 0x1111, false, true));
+        // Loading/switching or model change still triggers even when the prior head validates.
+        assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x2222, false, true));
+        assert!(quiet_trigger(2_001, 1_000, 0x1111, 0x2222, false, true));
+        assert!(quiet_trigger(1_100, 1_000, 0x1111, 0x1111, true, true));
+        assert!(!quiet_trigger(1_100, 1_000, 0x1111, 0, false, false));
+        assert!(quiet_trigger(2_001, 1_000, 0x1111, 0, false, true));
+    }
+
+    #[test]
+    fn is_l0_head_blob_requires_64kib_alignment_while_header_at_keeps_16b() {
+        let words = [0x1111_2222_3333_4444u64; 4];
+        let aligned = FakeBlob::new(true, 0, &words);
+        assert_eq!(aligned.addr & 0xffff, 0);
+        assert_eq!(is_l0_head_blob(aligned.addr), Some(aligned.hdr));
+        assert_eq!(header_at(aligned.addr), Some(aligned.hdr));
+
+        let unaligned_16 = FakeBlob::new(true, 0x10, &words);
+        assert_eq!(unaligned_16.addr & 0xf, 0);
+        assert_ne!(unaligned_16.addr & 0xffff, 0);
+        assert_eq!(is_l0_head_blob(unaligned_16.addr), None);
+        assert_eq!(header_at(unaligned_16.addr), Some(unaligned_16.hdr));
+    }
+
+    #[test]
+    fn head_is_shared_stock_lead_fast_path_skips_crowd_scan() {
+        let words = [0x1020_3040_5060_7080u64; 4];
+        let l0_blob = FakeBlob::new(true, 0, &words);
+        let non_l0_blob = FakeBlob::new(false, 0, &words);
+
+        let mut st = State::default();
+        // Even with base=0 and force_check=true, unswapped Lucia/Jason with an L0 head returns false immediately.
+        assert!(!head_is_shared(&mut st, 0, 0x100, 0x100, 0, LUCIA_MODEL, l0_blob.addr, 5_000, true));
+        assert_eq!(st.shared_cache, Some((l0_blob.addr, false)));
+        assert_eq!(st.last_shared_check_ms, 5_000);
+        assert!(st.shared_roots.is_empty());
+
+        assert!(!head_is_shared(&mut st, 0, 0x100, 0x100, 0, JASON_MODEL, l0_blob.addr, 6_000, true));
+        assert_eq!(st.shared_cache, Some((l0_blob.addr, false)));
+        assert_eq!(st.last_shared_check_ms, 6_000);
+
+        // Zero model always returns shared (true).
+        assert!(head_is_shared(&mut st, 0, 0x100, 0x100, 0, 0, l0_blob.addr, 6_500, true));
+
+        // Non-lead model does NOT bypass via the stock-lead fast-path (honors cached shared=true verdict).
+        st.shared_cache = Some((l0_blob.addr, true));
+        st.last_shared_check_ms = 6_900;
+        assert!(head_is_shared(&mut st, 0, 0x100, 0x100, 0, 0x78b2_6fde_4636_0cd8, l0_blob.addr, 7_000, false));
+
+        // Stock lead wearing a non-L0 head blob does NOT bypass via the fast-path.
+        st.shared_cache = Some((non_l0_blob.addr, true));
+        st.last_shared_check_ms = 7_100;
+        assert!(head_is_shared(&mut st, 0, 0x100, 0x100, 0, LUCIA_MODEL, non_l0_blob.addr, 7_200, false));
+    }
+
+    #[test]
+    fn on_character_switch_restores_our_heads_clears_caches_and_sets_quiet_window() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig = vec![0x1111_0000_0000_0001u64, 0x2222_0000_0000_0002, 0x3333_0000_0000_0003, 0x4444_0000_0000_0004];
+        let deformed = vec![0xaaaa_0000_0000_0001u64, 0xbbbb_0000_0000_0002, 0xcccc_0000_0000_0003, 0xdddd_0000_0000_0004];
+        let blob = FakeBlob::new(true, 0, &deformed);
+
+        {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *st = State::default();
+            st.heads.insert(blob.addr, make_cached_head(&blob, orig.clone(), deformed.clone()));
+            st.ours.insert(blob.addr, (blob.hdr, orig.clone(), deformed.clone()));
+            st.found = Some((0x100, 0x200, blob.addr, blob.hdr));
+            st.missed = Some((0x100, 0x200, Instant::now()));
+            st.shared_cache = Some((blob.addr, false));
+            st.shared_roots.insert((blob.addr, 0x300), false);
+            st.last_shared_check_ms = 1234;
+            st.quiet_until_ms = 0;
+        }
+        publish_sculpt_mesh(LUCIA_MODEL, &[[0.0, 0.0, 0.55]], None, &dummy_landmarks(), &fp::Values::default(), &[], &[1]);
+        assert!(with_sculpt_mesh(|_, _, _, _| ()).is_some());
+
+        let before_ms = crate::preview_copy::now_ms();
+        on_character_switch();
+
+        assert_eq!(blob.read_words(), orig, "sculpted head words must be restored to stock");
+        assert!(with_sculpt_mesh(|_, _, _, _| ()).is_none(), "SCULPT_MESH must be cleared");
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.found.is_none());
+        assert!(st.missed.is_none());
+        assert!(st.shared_cache.is_none());
+        assert!(st.shared_roots.is_empty());
+        assert_eq!(st.last_shared_check_ms, 0);
+        assert!(st.ours.is_empty());
+        assert!(st.heads.get(&blob.addr).is_some_and(|h| !h.mine));
+        assert!(st.quiet_until_ms >= before_ms.saturating_add(SWITCH_QUIET_MS));
+        *st = State::default();
+    }
+
+    #[test]
+    fn full_reset_restores_all_modified_heads_and_clears_all_state() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_a = vec![0x1001u64, 0x1002, 0x1003, 0x1004];
+        let def_a = vec![0x9001u64, 0x9002, 0x9003, 0x9004];
+        let orig_b = vec![0x2001u64, 0x2002, 0x2003, 0x2004];
+        let def_b = vec![0xa001u64, 0xa002, 0xa003, 0xa004];
+        let blob_a = FakeBlob::new(true, 0, &def_a);
+        let blob_b = FakeBlob::new(true, 0, &def_b);
+
+        {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *st = State::default();
+            st.heads.insert(blob_a.addr, make_cached_head(&blob_a, orig_a.clone(), def_a.clone()));
+            st.ours.insert(blob_a.addr, (blob_a.hdr, orig_a.clone(), def_a.clone()));
+            // Simulate a second modified head surviving only in `st.ours` after a quiet-window scan clear.
+            st.ours.insert(blob_b.addr, (blob_b.hdr, orig_b.clone(), def_b.clone()));
+            st.found = Some((0x100, 0x200, blob_a.addr, blob_a.hdr));
+            st.missed = Some((0x100, 0x200, Instant::now()));
+            st.shared_cache = Some((blob_a.addr, false));
+            st.shared_roots.insert((blob_a.addr, 0x300), true);
+            st.last_shared_check_ms = 9999;
+        }
+        publish_sculpt_mesh(JASON_MODEL, &[[0.0, 0.0, 0.60]], None, &dummy_landmarks(), &fp::Values::default(), &[], &[2]);
+        assert!(with_sculpt_mesh(|_, _, _, _| ()).is_some());
+
+        full_reset();
+
+        assert_eq!(blob_a.read_words(), orig_a, "head tracked in st.heads must be restored to stock");
+        assert_eq!(blob_b.read_words(), orig_b, "head tracked only in st.ours must also be restored to stock");
+        assert!(with_sculpt_mesh(|_, _, _, _| ()).is_none(), "SCULPT_MESH must be cleared");
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.heads.is_empty());
+        assert!(st.ours.is_empty());
+        assert!(st.found.is_none());
+        assert!(st.missed.is_none());
+        assert!(st.shared_cache.is_none());
+        assert!(st.shared_roots.is_empty());
+        assert_eq!(st.last_shared_check_ms, 0);
     }
 
     #[test]

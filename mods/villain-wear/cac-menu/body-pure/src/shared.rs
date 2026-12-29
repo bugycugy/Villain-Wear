@@ -43,6 +43,8 @@ pub struct Shared {
     pub loaded_rev: u64,
     /// A chosen size below the floor shows at the floor for now: why, for the size row (published by the DLL).
     pub size_held: Option<&'static str>,
+    /// Set by `ui_reset_all()` even when `ov` is already empty so Wear actively restores all DOFs on disk and ped.
+    pub force_reset: bool,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -60,6 +62,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     let_go: Vec::new(),
     loaded_rev: 0,
     size_held: None,
+    force_reset: false,
 });
 
 /// Locks the state (a poisoned lock is taken over: the data is plain values).
@@ -137,14 +140,31 @@ pub fn ui_set_size(v: Option<f32>) -> bool {
 }
 
 /// UI: every slider and the size back to the character's own.
+/// Always clears `ov`, marks `force_reset`, pushes all base/slider ids to `moved`, and bumps `rev`
+/// while `enabled` — even when `ov` is already empty — so poisoned ped DOFs are actively restored.
 pub fn ui_reset_all() {
     let mut g = lock();
-    if !(g.enabled && g.ready) || g.ov.is_empty() {
+    if !g.enabled {
         return;
     }
-    let ids: Vec<u32> = g.ov.ctl.iter().map(|(i, _)| *i).collect();
+    let mut ids: Vec<u32> = g.ov.ctl.iter().map(|(i, _)| *i).collect();
+    for &(id, _) in &g.base {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    for id in crate::all_ids() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     g.ov = Overrides::new();
-    g.moved.extend(ids);
+    g.force_reset = true;
+    for id in ids {
+        if !g.moved.contains(&id) {
+            g.moved.push(id);
+        }
+    }
     g.rev += 1;
 }
 
@@ -177,4 +197,41 @@ pub fn slider_view(s: &Shared, kind: Kind) -> (f32, f32, f32) {
     let b = |id: u32| base_value(s, id);
     let (lo, hi) = crate::range(kind, &b);
     (crate::position(kind, &b, &s.ov), lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_reset_all_marks_force_reset_and_bumps_rev_even_when_ov_empty() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rev_before = {
+            let mut s = lock();
+            s.enabled = true;
+            s.ready = false;
+            s.ov = Overrides::new();
+            s.base = vec![(crate::SLIDERS[0].kind.ids()[0], 0.25)];
+            s.moved.clear();
+            s.force_reset = false;
+            s.rev
+        };
+        ui_reset_all();
+        {
+            let mut s = lock();
+            assert!(s.ov.is_empty());
+            assert!(s.force_reset, "force_reset must be armed even when ov was already empty");
+            assert_eq!(s.rev, rev_before + 1, "rev must bump so Wear sees a pending reset");
+            assert_eq!(s.moved.len(), crate::all_ids().len(), "all offered slider ids must be pushed to moved");
+            s.enabled = false;
+            s.force_reset = false;
+            s.moved.clear();
+            s.base.clear();
+        }
+        // Disabled state still refuses ui_reset_all.
+        let disabled_rev = lock().rev;
+        ui_reset_all();
+        assert_eq!(lock().rev, disabled_rev);
+        assert!(!lock().force_reset);
+    }
 }

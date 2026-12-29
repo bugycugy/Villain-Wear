@@ -482,33 +482,47 @@ fn char_file_name(lead: usize, key: u64) -> String {
     }
 }
 
-fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
+fn load_char_look_in(dir: Option<&std::path::Path>, lead: usize, key: u64) -> hc::LeadLook {
     let fname = char_file_name(lead, key);
-    let text = crate::beside(&fname)
+    let text = dir
+        .map(|d| d.join(&fname))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .filter(|t| t.len() < 64 * 1024);
     if let Some(t) = text {
-        let (l, bad) = hc::lead_from_text(&t);
+        let (mut l, bad) = hc::lead_from_text(&t);
         if bad > 0 {
             note_with("refused", || format!("{}: {bad} unreadable lines in {fname}", hc::lead_name(lead)));
         }
+        // Only committed `worn` hair colours survive across sessions; stale un-worn `kept` entries
+        // from older files must never desync menu preview vs world.
+        l.kept = l.worn;
         l
     } else {
         hc::LeadLook::default()
     }
 }
 
-fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
+    load_char_look_in(crate::data_dir(), lead, key)
+}
+
+fn save_char_look_in(dir: Option<&std::path::Path>, lead: usize, key: u64, l: &hc::LeadLook) {
     if key == 0 {
         return;
     }
     let fname = char_file_name(lead, key);
-    if let Some(p) = crate::beside(&fname) {
+    if let Some(p) = dir.map(|d| d.join(&fname)) {
+        // Persist only committed `worn` hair colours so transient un-worn `kept` menu edits never hit disk.
+        let synced = hc::LeadLook { kept: l.worn, worn: l.worn };
         let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, hc::lead_to_text(l)).is_ok() {
+        if std::fs::write(&tmp, hc::lead_to_text(&synced)).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
+}
+
+fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+    save_char_look_in(crate::data_dir(), lead, key, l);
 }
 
 fn load_files(st: &mut St) {
@@ -524,24 +538,29 @@ fn load_files(st: &mut St) {
     st.loaded = true;
 }
 
-fn save_files(st: &mut St, now: u64) {
+/// Persists only leads whose committed `worn` look changed since last save. Transient `kept`-only
+/// menu edits still advance `saved_rev` (letting `tick()` wake immediately without disk writes).
+/// Returns `true` when any lead's `worn` look changed and was saved.
+fn save_files(st: &mut St) -> bool {
     let (rev, leads) = {
         let g = hc::lock();
         (g.rev, g.leads)
     };
     if rev == st.saved_rev {
         st.dirty_at = None;
-        return;
+        return false;
     }
-    let at = *st.dirty_at.get_or_insert(now);
-    if now.saturating_sub(at) < 500 {
-        return;
-    }
+    let mut worn_saved = false;
     for (lead, l) in leads.iter().enumerate() {
-        save_char_look(lead, st.active_key[lead], l);
+        if l.worn != st.last_worn[lead] {
+            st.last_worn[lead] = l.worn;
+            save_char_look(lead, st.active_key[lead], l);
+            worn_saved = true;
+        }
     }
     st.saved_rev = rev;
     st.dirty_at = None;
+    worn_saved
 }
 
 /// Owner 12-12 ("the custom hair color still takes a second or two to load in"): the colour goes on this long after a
@@ -999,6 +1018,46 @@ fn probe_stock_set(base: usize, item: u32, set: u32) {
     }
 }
 
+/// Menu closed: reverts any un-worn `trial`/`kept` edits back to `worn` and resets the flicker guard
+/// so a post-close Wear redress never counts as a fight.
+pub fn on_menu_closed() {
+    hc::revert_unworn_all();
+    let mut clear_reason = false;
+    {
+        let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            let now = crate::preview_copy::now_ms();
+            clear_reason = st.ready && st.fights >= hc::FIGHTS_MAX;
+            st.worn_changed_at = now;
+            st.writes = 0;
+            st.writes_since = now;
+            st.fights = 0;
+            st.rest_until = 0;
+            for o in st.orig.values_mut() {
+                o.back = hc::Back::default();
+            }
+        }
+    }
+    if clear_reason {
+        hc::lock().reason.clear();
+    }
+}
+
+/// Called when Wear dresses the player or Protagonist Swap switches characters: resets the flicker
+/// guard window and per-hair counters so rebuilding hair objects never trips a 30 s fight reset.
+pub fn note_player_dressed() {
+    let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = guard.as_mut() {
+        let now = crate::preview_copy::now_ms();
+        st.worn_changed_at = now;
+        st.writes = 0;
+        st.writes_since = now;
+        for o in st.orig.values_mut() {
+            o.back = hc::Back::default();
+        }
+    }
+}
+
 /// Save-load teardown: drops cached twin ped pointers and per-session hair handle maps before the title frees them.
 pub fn on_save_load() {
     let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1027,6 +1086,8 @@ pub fn on_save_load() {
         st.lead_orig = [[None; hc::TARGETS]; hc::LEADS];
         st.fights = 0;
         st.rest_until = 0;
+        st.writes = 0;
+        st.writes_since = 0;
         st.last_worn = [hc::empty_spec(); hc::LEADS];
         st.worn_changed_at = 0;
         st.sig = 0;
@@ -1244,15 +1305,17 @@ pub fn tick() {
     );
     if target_keys != st.active_key || st.active_key.iter().any(|&k| k == 0) {
         let mut g = hc::lock();
-        if g.rev != st.saved_rev {
-            for (i, l) in g.leads.iter().enumerate() {
-                if st.active_key[i] != 0 {
-                    save_char_look(i, st.active_key[i], l);
-                }
+        for (i, l) in g.leads.iter().enumerate() {
+            if st.active_key[i] != 0 && l.worn != st.last_worn[i] {
+                save_char_look(i, st.active_key[i], l);
+                st.last_worn[i] = l.worn;
             }
+        }
+        if g.rev != st.saved_rev {
             st.saved_rev = g.rev;
             st.dirty_at = None;
         }
+        let mut switched = false;
         for l in 0..hc::LEADS {
             let next_k = if target_keys[l] != 0 {
                 target_keys[l]
@@ -1260,17 +1323,31 @@ pub fn tick() {
                 pswap_key(l)
             };
             if next_k != st.active_key[l] {
+                switched = true;
                 st.active_key[l] = next_k;
                 st.lead_orig[l] = [None; hc::TARGETS];
                 g.leads[l] = load_char_look(l, next_k);
                 st.last_worn[l] = g.leads[l].worn;
-                if g.edit_lead == Some(l) {
+                if g.edit_lead == Some(l) || g.trial.is_some_and(|(tl, _)| tl == l) {
                     g.trial = None;
                 }
             }
         }
+        if switched {
+            if st.ready && st.fights >= hc::FIGHTS_MAX {
+                g.reason.clear();
+            }
+            st.worn_changed_at = now;
+            st.writes = 0;
+            st.writes_since = now;
+            st.fights = 0;
+            st.rest_until = 0;
+            for o in st.orig.values_mut() {
+                o.back = hc::Back::default();
+            }
+        }
     }
-    save_files(st, now);
+    let saved_worn = save_files(st);
     // Any non-lead copy (Model Browser Kind::Stand / Create / Nearest) or a same-lead model mismatch previews
     // through cached `preview_look` without touching either lead's `active_key` or `g.leads`.
     let previewing_other_model = copy_lead.is_some()
@@ -1299,11 +1376,11 @@ pub fn tick() {
         let edit = if previewing_other_model { None } else { copy_lead };
         if g.edit_lead != edit {
             g.edit_lead = edit;
-            if previewing_other_model || edit.is_some_and(|l| g.trial.is_some_and(|(tl, _)| tl != l)) {
+            if edit.is_some_and(|l| g.trial.is_some_and(|(tl, _)| tl != l)) {
                 g.trial = None;
             }
         }
-        let mut worn_changed = false;
+        let mut worn_changed = saved_worn;
         for l in 0..hc::LEADS {
             if g.leads[l].worn != st.last_worn[l] {
                 st.last_worn[l] = g.leads[l].worn;
@@ -1600,5 +1677,76 @@ mod tests {
             false,
         );
         assert_eq!(after_load, [hc::JASON_MODEL, 0x1111_2222_3333_4444]);
+    }
+
+    #[test]
+    fn load_char_look_syncs_kept_to_worn() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-haircol-load-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: stale disk file with kept ON and worn OFF (exact Bug 4 failure mode)
+        let stale_path = dir.join(char_file_name(hc::JASON, hc::JASON_MODEL));
+        std::fs::write(
+            &stale_path,
+            "# Villain Wear hair colour\nkept haircol 0 1 300 80 70 0 45 70 85 0\n",
+        )
+        .unwrap();
+        let loaded = load_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL);
+        assert_eq!(loaded.kept, loaded.worn);
+        assert!(!loaded.kept[0].on, "stale un-worn kept must not stay enabled on load");
+
+        // Case 2: file where kept != worn (kept = purple, worn = orange) -> both sync to worn (orange)
+        std::fs::write(
+            &stale_path,
+            "# Villain Wear hair colour\nkept haircol 0 1 280 90 60 0 45 70 85 0\nworn haircol 0 1 25 85 75 0 45 70 85 10\n",
+        )
+        .unwrap();
+        let loaded = load_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL);
+        assert_eq!(loaded.kept, loaded.worn);
+        assert!(loaded.worn[0].on);
+        assert_eq!((loaded.kept[0].h, loaded.kept[0].s, loaded.kept[0].v, loaded.kept[0].streak), (25, 85, 75, 10));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_char_look_persists_only_worn() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-haircol-save-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let purple = hc::HairCol { on: true, h: 280, s: 90, v: 60, ..hc::HairCol::default() };
+        let cyan = hc::HairCol { on: true, h: 185, s: 75, v: 80, ..hc::HairCol::default() };
+
+        // Un-worn kept edit with worn OFF writes no active haircol lines
+        let unworn_only = hc::LeadLook {
+            kept: [purple, hc::HairCol::default()],
+            worn: hc::empty_spec(),
+        };
+        save_char_look_in(Some(&dir), hc::JASON, hc::JASON_MODEL, &unworn_only);
+        let text = std::fs::read_to_string(dir.join(char_file_name(hc::JASON, hc::JASON_MODEL))).unwrap();
+        let (parsed, bad) = hc::lead_from_text(&text);
+        assert_eq!(bad, 0);
+        assert_eq!(parsed, hc::LeadLook::default());
+
+        // Committed worn = cyan with differing kept = purple persists ONLY cyan in both kept and worn
+        let mixed = hc::LeadLook {
+            kept: [purple, hc::HairCol::default()],
+            worn: [cyan, hc::HairCol::default()],
+        };
+        save_char_look_in(Some(&dir), hc::LUCIA, hc::LUCIA_MODEL, &mixed);
+        let text = std::fs::read_to_string(dir.join(char_file_name(hc::LUCIA, hc::LUCIA_MODEL))).unwrap();
+        let (parsed, bad) = hc::lead_from_text(&text);
+        assert_eq!(bad, 0);
+        assert_eq!(parsed.worn[0], cyan);
+        assert_eq!(parsed.kept[0], cyan);
+        assert_eq!(parsed.kept, parsed.worn);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

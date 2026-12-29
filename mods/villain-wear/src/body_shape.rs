@@ -89,6 +89,7 @@ struct St {
     /// The ped the state below belongs to.
     ped: usize,
     model: u64,
+    raw_model: u64,
     store: usize,
     slots: Vec<(u32, u16)>,
     written: Written,
@@ -97,6 +98,7 @@ struct St {
     own: HashMap<u64, f32>,
     /// Which model the shared choices were loaded for.
     last_rev: u64,
+    force_restored_rev: u64,
     cached_ov_rev: u64,
     cached_ov: bp::Overrides,
     ids_buf: Vec<u32>,
@@ -377,10 +379,175 @@ fn blocked_uncached(base: usize) -> bool {
     false
 }
 
-// ------------------------------------------------------------------------------------------ files
+// ------------------------------------------------------------------------------------------ files & PSwap isolation
+
+#[inline]
+fn is_stock_lead(model: u64) -> bool {
+    model == cac_core::LUCIA_KEY || model == cac_core::JASON_KEY
+}
+
+/// Effective per-character key for body shape isolation: when a story lead wears another character
+/// through Protagonist Swap (and restore is off), key on that character's model instead of the lead's.
+pub(crate) fn body_key(model: u64) -> u64 {
+    if is_stock_lead(model) {
+        let lead = usize::from(model == cac_core::JASON_KEY);
+        if !crate::pswap::settings::restore() {
+            let k = crate::pswap::settings::character(lead).key;
+            if k != 0 {
+                return k;
+            }
+        }
+    }
+    model
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StockBody {
+    own: Option<f32>,
+    dofs: Vec<(u32, f32)>,
+}
+
+impl StockBody {
+    fn get(&self, id: u32) -> Option<f32> {
+        self.dofs.iter().find(|&&(i, _)| i == id).map(|&(_, v)| v)
+    }
+}
+
+fn stock_file_name(lead_model: u64) -> String {
+    format!("villain-wear-body-stock-{lead_model:016x}.txt")
+}
+
+fn encode_stock(dofs: &[(u32, f32)], own: Option<f32>) -> String {
+    let mut out = String::from("# Villain Wear verified stock lead body DOFs (captured once unswapped)\n");
+    if let Some(o) = own.filter(|o| (bp::OWN_SIZE_LO..=bp::OWN_SIZE_HI).contains(o)) {
+        out.push_str(&format!("own {o:.4}\n"));
+    }
+    let mut sorted: Vec<(u32, f32)> = dofs
+        .iter()
+        .copied()
+        .filter(|&(id, v)| bp::offered(id) && v.is_finite())
+        .collect();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+    sorted.dedup_by_key(|(id, _)| *id);
+    for (id, v) in sorted {
+        out.push_str(&format!("d {id:08x} {v:.4}\n"));
+    }
+    out
+}
+
+fn parse_stock(text: &str) -> StockBody {
+    let mut out = StockBody::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next(), w.next(), w.next()) {
+            (Some("own"), Some(v), None, _) => {
+                if let Ok(o) = v.parse::<f32>() {
+                    if (bp::OWN_SIZE_LO..=bp::OWN_SIZE_HI).contains(&o) {
+                        out.own = Some(o);
+                    }
+                }
+            }
+            (Some("d" | "c"), Some(id), Some(v), None) => {
+                if let (Ok(id), Ok(v)) = (u32::from_str_radix(id, 16), v.parse::<f32>()) {
+                    if bp::offered(id) && v.is_finite() {
+                        if let Some(slot) = out.dofs.iter_mut().find(|(i, _)| *i == id) {
+                            slot.1 = v;
+                        } else {
+                            out.dofs.push((id, v));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn load_stock_in(dir: &std::path::Path, lead_model: u64) -> Option<StockBody> {
+    if !is_stock_lead(lead_model) {
+        return None;
+    }
+    let p = dir.join(stock_file_name(lead_model));
+    let text = std::fs::read_to_string(&p).ok().filter(|t| t.len() < 64 * 1024)?;
+    let stock = parse_stock(&text);
+    (!stock.dofs.is_empty()).then_some(stock)
+}
+
+fn load_stock_file(lead_model: u64) -> Option<StockBody> {
+    crate::data_dir().and_then(|d| load_stock_in(d, lead_model))
+}
+
+/// Persists verified stock lead DOFs once; never overwrites an existing stock file.
+fn save_stock_once_in(dir: &std::path::Path, lead_model: u64, dofs: &[(u32, f32)], own: Option<f32>) -> bool {
+    if !is_stock_lead(lead_model) || dofs.is_empty() {
+        return false;
+    }
+    let p = dir.join(stock_file_name(lead_model));
+    if p.exists() {
+        return false;
+    }
+    let tmp = p.with_extension("tmp");
+    let text = encode_stock(dofs, own);
+    if std::fs::write(&tmp, text).is_ok() && !p.exists() && std::fs::rename(&tmp, &p).is_ok() {
+        note_with("stock_saved", || {
+            format!(
+                "lead={lead_model:#x} dofs={} own={}",
+                dofs.len(),
+                own.map_or("none".into(), |o| format!("{o:.4}"))
+            )
+        });
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+fn save_stock_file_once(lead_model: u64, dofs: &[(u32, f32)], own: Option<f32>) -> bool {
+    crate::data_dir().is_some_and(|d| save_stock_once_in(d, lead_model, dofs, own))
+}
+
+/// Pure gate deciding whether live DOFs on the played ped may be persisted as a lead's verified stock base.
+#[allow(clippy::too_many_arguments)]
+fn stock_capture_allowed(
+    raw_model: u64,
+    key: u64,
+    ov_empty: bool,
+    force_restore: bool,
+    had_written: bool,
+    live_items: Option<&[u32]>,
+    pswap_unswapped: bool,
+    external_swap: bool,
+) -> bool {
+    if !is_stock_lead(raw_model) || key != raw_model || !ov_empty || force_restore || had_written || external_swap {
+        return false;
+    }
+    let who = if raw_model == cac_core::JASON_KEY {
+        crate::story_body_logic::CHAR_JASON
+    } else {
+        crate::story_body_logic::CHAR_LUCIA
+    };
+    match live_items {
+        Some(items) if !items.is_empty() => !crate::story_body_logic::anothers_body(who, items, &|_| false),
+        _ => pswap_unswapped,
+    }
+}
 
 fn path_for(model: u64) -> Option<std::path::PathBuf> {
     crate::beside(&bp::file_name(model))
+}
+
+fn load_file_in(dir: &std::path::Path, model: u64) -> bp::Loaded {
+    let p = dir.join(bp::file_name(model));
+    match std::fs::read_to_string(&p) {
+        Ok(t) if t.len() < 64 * 1024 => bp::from_text(&t),
+        _ => bp::Loaded::default(),
+    }
 }
 
 fn load_file(model: u64) -> bp::Loaded {
@@ -391,8 +558,8 @@ fn load_file(model: u64) -> bp::Loaded {
     }
 }
 
-fn save_file(model: u64, ov: &bp::Overrides, own: Option<f32>) {
-    let Some(p) = path_for(model) else { return };
+fn save_file_in(dir: &std::path::Path, model: u64, ov: &bp::Overrides, own: Option<f32>) {
+    let p = dir.join(bp::file_name(model));
     let tmp = p.with_extension("tmp");
     let text = bp::to_text(ov, own);
     if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
@@ -400,6 +567,11 @@ fn save_file(model: u64, ov: &bp::Overrides, own: Option<f32>) {
     } else {
         note_with("save_failed", || format!("model={model:#x}"));
     }
+}
+
+fn save_file(model: u64, ov: &bp::Overrides, own: Option<f32>) {
+    let Some(dir) = crate::data_dir() else { return };
+    save_file_in(dir, model, ov, own);
 }
 
 // ------------------------------------------------------------------------------------------ tick
@@ -416,6 +588,8 @@ fn disable(why: &str) {
 
 static SAVED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
+static FORCE_RESTORE_PLAYER: AtomicBool = AtomicBool::new(false);
+static FORCE_RESTORE_COPY: AtomicBool = AtomicBool::new(false);
 
 /// Per-clone DOF state for same-model cutscene clones / mirrors (with animated-DOF let-go guard).
 struct CloneSt {
@@ -428,6 +602,7 @@ struct CloneSt {
 struct PlayerSt {
     ped: usize,
     model: u64,
+    raw_model: u64,
     saved_gen: u64,
     store: usize,
     slots: Vec<(u32, u16)>,
@@ -480,6 +655,13 @@ fn model_let_go_clear(model: u64, id: u32) {
         }
     }
 }
+
+fn model_let_go_clear_all(model: u64) {
+    if model == 0 {
+        return;
+    }
+    MODEL_LET_GO.lock().unwrap_or_else(|e| e.into_inner()).remove(&model);
+}
 /// The models whose body was worn (Wear) this session: their sliders are held on the played character whatever the game
 /// writes, as Modmee's `F5ModelControls::manual` (plugin.cpp:3580). A body read from the file only can be let go.
 static WORN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -518,25 +700,32 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
         return;
     }
     let Ok(mut g) = PLAYER_ST.try_lock() else { return };
-    let Some(model) = model_of(player) else { return };
+    let Some(raw_model) = model_of(player) else { return };
+    let key = body_key(raw_model);
     let saved_gen = SAVED_GEN.load(Relaxed);
-    let need_check = g.as_ref().is_none_or(|p| {
-        p.ped != player
-            || p.model != model
-            || p.saved_gen != saved_gen
-            || (now.saturating_sub(p.last_check_ms) >= 1000
-                || p.slots.first().is_none_or(|&(_, sl)| read_dof(p.store, sl).is_none()))
-    });
+    let force_restore = FORCE_RESTORE_PLAYER.load(Acquire);
+    let need_check = force_restore
+        || g.as_ref().is_none_or(|p| {
+            p.ped != player
+                || p.model != key
+                || p.raw_model != raw_model
+                || p.saved_gen != saved_gen
+                || (now.saturating_sub(p.last_check_ms) >= 1000
+                    || p.slots.first().is_none_or(|&(_, sl)| read_dof(p.store, sl).is_none()))
+        });
     if need_check {
         let Some(store) = store_of(base, player) else { return };
-        let reload = g.as_ref().is_none_or(|p| p.ped != player || p.model != model || p.saved_gen != saved_gen || p.store != store);
+        let reload = force_restore
+            || g.as_ref().is_none_or(|p| {
+                p.ped != player || p.model != key || p.raw_model != raw_model || p.saved_gen != saved_gen || p.store != store
+            });
         if reload {
             let Some(slots) = scan_slots(store) else { return };
-            // The story characters share one ped (Modmee plugin.cpp:3675-3697): on a model change on the same ped, what we
-            // wrote for the old character and the game left as we wrote it goes back to that character's base first, so
-            // it is not read as the new character's own value below.
+            // The story characters share one ped (Modmee plugin.cpp:3675-3697): on a model/character change on the same
+            // ped, what we wrote for the old character and the game left as we wrote it goes back to that character's
+            // base first, so it is not read as the new character's own value below.
             let mut old_size_unrestored = false;
-            if let Some(old) = g.as_mut().filter(|p| p.ped == player && p.model != model && !(p.written_ids.is_empty() && !p.written_size)) {
+            if let Some(old) = g.as_mut().filter(|p| p.ped == player && p.model != key && !(p.written_ids.is_empty() && !p.written_size)) {
                 let mut back = 0;
                 for &id in &old.written_ids {
                     let (Some(&(_, bv)), Some(wrote), Some(slot)) = (
@@ -566,35 +755,84 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
                         old_size_unrestored = true;
                     }
                 }
-                note_with("model_changed_on_ped", || format!("ped={player:#x} old={:#x} new={model:#x} put_back={back}", old.model));
+                note_with("model_changed_on_ped", || format!("ped={player:#x} old={:#x} new={key:#x} put_back={back}", old.model));
                 old.written_ids.clear();
                 old.written_size = false;
             }
-            let loaded = load_file(model);
-            let same_ped = g.as_ref().is_some_and(|p| p.ped == player && p.model == model && p.store == store);
-            let prev_base = if same_ped { g.as_ref().map(|p| p.base.clone()) } else { None };
+            let loaded = load_file(key);
+            let same_ped = g.as_ref().is_some_and(|p| p.ped == player && p.model == key && p.raw_model == raw_model && p.store == store);
+            let prev_base = if same_ped && !force_restore { g.as_ref().map(|p| p.base.clone()) } else { None };
             let prev_written = if same_ped { g.as_ref().map(|p| p.written_ids.clone()).unwrap_or_default() } else { Vec::new() };
             let prev_wsize = if same_ped { g.as_ref().is_some_and(|p| p.written_size) } else { false };
-            let own_size = loaded
-                .own
+            let live_dofs: Vec<(u32, f32)> = slots
+                .iter()
+                .filter_map(|&(id, s)| read_dof(store, s).map(|v| (id, v)))
+                .collect();
+            let stock = match is_stock_lead(key).then(|| load_stock_file(key)).flatten() {
+                Some(s) => Some(s),
+                None => {
+                    let lead = usize::from(raw_model == cac_core::JASON_KEY);
+                    let pswap_unswapped = crate::pswap::settings::character(lead).key == 0 || crate::pswap::settings::restore();
+                    let live_items = crate::player_wear::live_worn_items();
+                    let allowed = player != copy
+                        && stock_capture_allowed(
+                            raw_model,
+                            key,
+                            loaded.ov.is_empty(),
+                            force_restore,
+                            !prev_written.is_empty() || prev_wsize || old_size_unrestored,
+                            live_items.as_deref(),
+                            pswap_unswapped,
+                            crate::data_files::external_swap(),
+                        );
+                    if allowed && !live_dofs.is_empty() {
+                        let live_own = (!old_size_unrestored).then(|| read_own_size(player)).flatten();
+                        if save_stock_file_once(raw_model, &live_dofs, live_own) {
+                            Some(StockBody { own: live_own, dofs: live_dofs.clone() })
+                        } else {
+                            load_stock_file(raw_model)
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            let own_size = stock
+                .as_ref()
+                .and_then(|s| s.own)
+                .or(loaded.own.filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o)))
                 .or_else(|| g.as_ref().filter(|_| same_ped).and_then(|p| p.own_size))
-                .or_else(|| (!old_size_unrestored).then(|| read_own_size(player)).flatten());
-            let base_dofs = prev_base.unwrap_or_else(|| {
-                slots.iter().filter_map(|&(id, s)| read_dof(store, s).map(|v| (id, v))).collect()
-            });
+                .or_else(|| (!old_size_unrestored && !force_restore).then(|| read_own_size(player)).flatten());
+            let base_dofs = if let Some(ref s) = stock {
+                let mut dofs = s.dofs.clone();
+                for &(id, _) in &slots {
+                    if !dofs.iter().any(|&(i, _)| i == id) {
+                        dofs.push((id, 0.0));
+                    }
+                }
+                dofs
+            } else if is_stock_lead(key) && (!loaded.ov.is_empty() || force_restore) {
+                // Unverified stock lead with active sliders or reset: never treat morphed live DOFs as stock.
+                slots.iter().map(|&(id, _)| (id, 0.0)).collect()
+            } else {
+                prev_base.unwrap_or(live_dofs)
+            };
             let mut hold = bp::Hold::new();
-            hold.seed_let_go(&model_let_go_ids(model));
-            let new_choice = g.as_ref().is_none_or(|p| p.model != model || p.saved_gen != saved_gen);
+            hold.seed_let_go(&model_let_go_ids(key));
+            let new_choice = g.as_ref().is_none_or(|p| p.model != key || p.saved_gen != saved_gen);
             // control went to another ped: what we changed on each stays known with its own value
             let (mut base_dofs, mut prev_written) = (base_dofs, prev_written);
             if let Some(old) = g.as_ref().filter(|p| p.ped != player) {
                 let own = old.base.iter().filter(|(id, _)| old.written_ids.contains(id)).copied().collect();
-                other_left(old.ped, old.model, own);
+                other_left(old.ped, old.raw_model, old.model, own);
             }
-            adopt_own(&mut base_dofs, &mut prev_written, &other_taken(player, model));
+            if !force_restore {
+                adopt_own(&mut base_dofs, &mut prev_written, &other_taken(player, key));
+            }
             *g = Some(PlayerSt {
                 ped: player,
-                model,
+                model: key,
+                raw_model,
                 saved_gen,
                 store,
                 slots,
@@ -619,6 +857,61 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
         return;
     };
     let in_cutscene = crate::vise_link::cutscene_playing();
+    // Forced full restore (Body-tab Reset + Wear, full_reset, or on_character_switch):
+    // actively restore EVERY offered slot in `p.slots` back to verified stock base (or 0.0 if unverified)
+    // and restore `own_size` (or 1.0 if poisoned/missing), even when `p.ov` is empty.
+    if force_restore {
+        if !scan_slots_into(p.store, &mut p.slots) {
+            return;
+        }
+        let stock = is_stock_lead(p.model).then(|| load_stock_file(p.model)).flatten();
+        let mut restored_slots = 0usize;
+        for &(id, slot) in &p.slots {
+            if p.ov.get(id).is_some() {
+                continue;
+            }
+            let bv = if is_stock_lead(p.model) {
+                stock.as_ref().and_then(|s| s.get(id)).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if read_dof(p.store, slot).is_none_or(|cur| (cur - bv).abs() > bp::EPS) {
+                if set_param(base, p.store, id, bv) {
+                    restored_slots += 1;
+                }
+            }
+            if let Some(entry) = p.base.iter_mut().find(|(i, _)| *i == id) {
+                entry.1 = bv;
+            } else {
+                p.base.push((id, bv));
+            }
+        }
+        if p.ov.size.is_none() {
+            let target_own = stock
+                .as_ref()
+                .and_then(|s| s.own)
+                .or_else(|| p.own_size.filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o)))
+                .unwrap_or(1.0);
+            p.own_size = Some(target_own);
+            if !in_cutscene {
+                p.written_size = !write_size(player, target_own).complete;
+            } else {
+                p.written_size = true;
+            }
+        }
+        p.written_ids.retain(|id| p.ov.get(*id).is_some());
+        p.hold.reset_all();
+        model_let_go_clear_all(p.model);
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        note_with("force_restored_player", || {
+            format!(
+                "ped={player:#x} key={:#x} slots={} restored={restored_slots} verified={}",
+                p.model,
+                p.slots.len(),
+                stock.is_some()
+            )
+        });
+    }
     // Restore any previously written DOFs/size that were cleared by Reset all + Wear.
     if p.ov.size.is_none() && p.written_size && !in_cutscene {
         if let Some(own) = p.own_size {
@@ -664,7 +957,14 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
     if !scan_slots_into(p.store, &mut p.slots) {
         return;
     }
-    add_own(&mut p.base, p.slots.iter().filter_map(|&(id, s)| read_dof(p.store, s).map(|v| (id, v))), &p.written_ids);
+    add_own(
+        &mut p.base,
+        p.slots
+            .iter()
+            .filter(|&&(id, _)| p.ov.get(id).is_none())
+            .filter_map(|&(id, s)| read_dof(p.store, s).map(|v| (id, v))),
+        &p.written_ids,
+    );
     let worn = worn_now(p.model);
     if p.report_at.is_some_and(|t| now >= t) {
         p.report_at = None;
@@ -698,7 +998,7 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
     if !p.ov.ctl.is_empty() {
         if now >= p.clones_at {
             p.clones_at = now + if in_cutscene { 250 } else { 1000 };
-            let live_twins: Vec<usize> = crate::preview_copy::peds_of_model(base, p.model)
+            let live_twins: Vec<usize> = crate::preview_copy::peds_of_model(base, p.raw_model)
                 .into_iter()
                 .filter(|&twin| twin >= 0x10000 && twin != player && twin != copy && !crate::preview_copy::is_our_ped(twin))
                 .collect();
@@ -716,7 +1016,7 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
             }
         }
         for c in &mut p.clones {
-            if model_of(c.ped) != Some(p.model) {
+            if model_of(c.ped) != Some(p.raw_model) {
                 continue;
             }
             // Reuse cached `c.store` while its first slot remains readable instead of calling `store_of` every tick.
@@ -756,6 +1056,7 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
 /// body is held on them too.
 struct OtherLead {
     ped: usize,
+    raw_model: u64,
     model: u64,
     /// The controls we changed, with the value each had before.
     own: Vec<(u32, f32)>,
@@ -769,8 +1070,8 @@ struct OtherLead {
 #[derive(Default)]
 struct Others {
     peds: Vec<OtherLead>,
-    /// The saved bodies, read again when `saved_gen` moves.
-    files: Vec<(u64, bp::Loaded)>,
+    /// The saved bodies `(raw_lead_model, body_key, loaded)`, read again when `saved_gen` or `body_key` moves.
+    files: Vec<(u64, u64, bp::Loaded)>,
     saved_gen: u64,
     scan_at: u64,
     in_cutscene: bool,
@@ -783,14 +1084,15 @@ pub(crate) fn other_lead_dressed() {
     OTHER_DRESSES.fetch_add(1, Relaxed);
 }
 
-fn other_left(ped: usize, model: u64, own: Vec<(u32, f32)>) {
-    if model != cac_core::LUCIA_KEY && model != cac_core::JASON_KEY {
+fn other_left(ped: usize, raw_model: u64, model: u64, own: Vec<(u32, f32)>) {
+    if !is_stock_lead(raw_model) {
         return;
     }
     let mut o = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
     o.peds.retain(|p| p.ped != ped);
     o.peds.push(OtherLead {
         ped,
+        raw_model,
         model,
         own,
         own_size: None,
@@ -823,14 +1125,21 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
     if !open || player < 0x10000 {
         return;
     }
-    let Some(played) = model_of(player) else { return };
+    let Some(played_raw) = model_of(player) else { return };
     let mut guard = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
     let o = &mut *guard;
     let saved_gen = SAVED_GEN.load(Relaxed);
-    if o.saved_gen != saved_gen {
+    let key_changed = o.files.is_empty() || o.files.iter().any(|&(rm, k, _)| body_key(rm) != k);
+    if o.saved_gen != saved_gen || key_changed {
         o.saved_gen = saved_gen;
-        o.files = [cac_core::LUCIA_KEY, cac_core::JASON_KEY].map(|m| (m, load_file(m))).into();
+        o.files = [cac_core::LUCIA_KEY, cac_core::JASON_KEY]
+            .map(|rm| {
+                let k = body_key(rm);
+                (rm, k, load_file(k))
+            })
+            .into();
         for p in &mut o.peds {
+            p.model = body_key(p.raw_model);
             p.hold.reset_all();
         }
     }
@@ -844,19 +1153,20 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
     let dresses = OTHER_DRESSES.load(Relaxed);
     if now >= o.scan_at {
         o.scan_at = now + if in_cutscene { 250 } else { 1000 };
-        let live: Vec<(usize, u64)> = o
+        let live: Vec<(usize, u64, u64)> = o
             .files
             .iter()
-            .filter(|(m, _)| *m != played)
-            .flat_map(|(m, _)| crate::preview_copy::peds_of_model(base, *m).into_iter().map(|p| (p, *m)))
-            .filter(|&(p, _)| p >= 0x10000 && p != player && !crate::preview_copy::is_our_ped(p))
+            .filter(|(rm, _, _)| *rm != played_raw)
+            .flat_map(|&(rm, k, _)| crate::preview_copy::peds_of_model(base, rm).into_iter().map(move |p| (p, rm, k)))
+            .filter(|&(p, _, _)| p >= 0x10000 && p != player && !crate::preview_copy::is_our_ped(p))
             .collect();
-        o.peds.retain(|p| p.ped == player || live.contains(&(p.ped, p.model)));
-        for (ped, model) in live {
+        o.peds.retain(|p| p.ped == player || live.iter().any(|&(lp, rm, _)| lp == p.ped && rm == p.raw_model));
+        for (ped, raw_model, key) in live {
             if !o.peds.iter().any(|p| p.ped == ped) {
                 o.peds.push(OtherLead {
                     ped,
-                    model,
+                    raw_model,
+                    model: key,
                     own: Vec::new(),
                     own_size: None,
                     written_size: false,
@@ -868,10 +1178,10 @@ fn hold_other_leads(base: usize, player: usize, open: bool, now: u64) {
         }
     }
     for p in &mut o.peds {
-        if p.ped == player || p.model == played || model_of(p.ped) != Some(p.model) {
+        if p.ped == player || p.raw_model == played_raw || model_of(p.ped) != Some(p.raw_model) {
             continue;
         }
-        let Some((_, loaded)) = o.files.iter().find(|(m, _)| *m == p.model) else { continue };
+        let Some((_, _, loaded)) = o.files.iter().find(|(rm, _, _)| *rm == p.raw_model) else { continue };
         let ov = &loaded.ov;
         if !in_cutscene {
             if p.own_size.is_none() && !p.written_size {
@@ -1031,12 +1341,14 @@ pub fn tick() {
         hold: bp::Hold::new(),
         ped: 0,
         model: 0,
+        raw_model: 0,
         store: 0,
         slots: Vec::new(),
         written: Written::default(),
         bases: HashMap::new(),
         own: HashMap::new(),
         last_rev: 0,
+        force_restored_rev: u64::MAX,
         cached_ov_rev: u64::MAX,
         cached_ov: bp::Overrides::default(),
         ids_buf: Vec::new(),
@@ -1058,6 +1370,7 @@ pub fn tick() {
     if RELOAD_PENDING.swap(false, Relaxed) {
         st.dirty_at = None;
         st.model = 0;
+        st.raw_model = 0;
         st.ped = 0;
     }
     let base = crate::preview_copy::base();
@@ -1117,21 +1430,23 @@ pub fn tick() {
         publish_not_ready(st);
         return;
     }
-    let Some(model) = model_of(target) else {
+    let Some(raw_model) = model_of(target) else {
         publish_not_ready(st);
         return;
     };
-    // a different ped or model: forget the per-ped state; the choices follow the model, not the ped
+    let model = body_key(raw_model);
+    // a different ped or character: forget the per-ped state; the choices follow `body_key(raw_model)`, not the ped
     let Some(handle) = crate::preview_copy::active_copy(target) else {
         publish_not_ready(st);
         return;
     };
     let owner = (handle, model);
-    if target != st.ped || model != st.model || st.written.owner != owner {
+    if target != st.ped || model != st.model || raw_model != st.raw_model || st.written.owner != owner {
         if st.model != 0 && model != st.model {
             flush(st);
         }
         st.ped = target;
+        st.raw_model = raw_model;
         st.store = 0;
         st.slots.clear();
         if st.written.owner != owner {
@@ -1146,17 +1461,23 @@ pub fn tick() {
             st.model = model;
             st.manual.clear();
             let l = load_file(model);
-            if let Some(o) = l.own {
+            if let Some(o) = l.own.filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o)) {
                 st.own.entry(model).or_insert(o);
+            }
+            if is_stock_lead(model) {
+                if let Some(stock_own) = load_stock_file(model).and_then(|s| s.own) {
+                    st.own.insert(model, stock_own);
+                }
             }
             let mut g = shared::lock();
             g.ov = l.ov;
             g.moved.clear();
+            g.force_reset = false;
             g.rev += 1;
             g.loaded_rev = g.rev;
             st.last_rev = g.rev;
             drop(g);
-            note_with("character", || format!("model={model:#x} refused_lines={}", l.refused));
+            note_with("character", || format!("model={model:#x} raw={raw_model:#x} refused_lines={}", l.refused));
         }
         note_with("target", || format!("ped={target:#x} copy=true"));
     }
@@ -1174,15 +1495,28 @@ pub fn tick() {
         note_with("store", || format!("ped={target:#x} store={store:#x} body_dofs={}", st.slots.len()));
     }
     st.store = store;
-    // the character's own values, read on the copy; a control we changed on the played character may have come over with
-    // the copy, so its own value is the one read there before our first write
+    // the character's own values, read on the copy; for stock leads prefer persisted verified stock DOFs
+    // and never treat morphed DOFs as stock when no verified stock file exists yet.
     let slot_vals = |slots: &[(u32, u16)], ped_store: usize| -> Vec<(u32, f32)> { slots.iter().filter_map(|(id, s)| read_dof(ped_store, *s).map(|v| (*id, v))).collect() };
     let known = st.bases.get(&model).map_or(0, Vec::len);
     if known == 0 || st.slots.iter().any(|(id, _)| !st.bases[&model].iter().any(|(i, _)| i == id)) {
+        let stock = is_stock_lead(model).then(|| load_stock_file(model)).flatten();
+        let force_copy = FORCE_RESTORE_COPY.load(Acquire);
+        let ov_nonempty = !shared::lock().ov.is_empty();
         let seen = slot_vals(&st.slots, store);
         let base_now = st.bases.entry(model).or_default();
-        add_own(base_now, player_own_of_written(model).into_iter(), &st.written.ids);
-        add_own(base_now, seen.into_iter(), &st.written.ids);
+        if let Some(ref s) = stock {
+            add_own(base_now, s.dofs.iter().copied(), &st.written.ids);
+            add_own(base_now, st.slots.iter().map(|&(id, _)| (id, 0.0)), &st.written.ids);
+            if let Some(so) = s.own {
+                st.own.insert(model, so);
+            }
+        } else if is_stock_lead(model) && (force_copy || ov_nonempty) {
+            add_own(base_now, st.slots.iter().map(|&(id, _)| (id, 0.0)), &st.written.ids);
+        } else {
+            add_own(base_now, player_own_of_written(model).into_iter(), &st.written.ids);
+            add_own(base_now, seen.into_iter(), &st.written.ids);
+        }
         // a new person's controls can arrive a moment after their pieces (Modmee other_look.inc): read again next tick
         if base_now.is_empty() {
             publish_not_ready(st);
@@ -1212,7 +1546,7 @@ pub fn tick() {
     let base_len = st.bases.get(&model).map_or(0, Vec::len);
 
     // the choices (UI side) and what moved since the last tick
-    let (moved, rev) = {
+    let (moved, rev, force_reset_ui) = {
         let mut g = shared::lock();
         g.enabled = true;
         let model_changed = g.model != model;
@@ -1257,7 +1591,7 @@ pub fn tick() {
             st.cached_ov = g.ov.clone();
             st.cached_ov_rev = g.rev;
         }
-        (moved, g.rev)
+        (moved, g.rev, g.force_reset)
     };
     if !st.ready_logged {
         st.ready_logged = true;
@@ -1276,6 +1610,62 @@ pub fn tick() {
         st.last_rev = rev;
         st.dirty_at = Some(now);
     }
+    // Forced preview copy restore (Body-tab Reset All, Wear force_reset, full_reset, or on_character_switch):
+    // restore EVERY offered slot in `st.slots` back to verified stock base / 0.0 and restore size to verified own / 1.0.
+    let do_force_copy = FORCE_RESTORE_COPY.load(Acquire) || (force_reset_ui && rev != st.force_restored_rev);
+    if do_force_copy {
+        let stock = is_stock_lead(model).then(|| load_stock_file(model)).flatten();
+        let base_entry = st.bases.entry(model).or_default();
+        for &(id, slot) in &st.slots {
+            if st.cached_ov.get(id).is_some() {
+                continue;
+            }
+            let bv = if is_stock_lead(model) {
+                stock.as_ref().and_then(|s| s.get(id)).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if read_dof(store, slot).is_none_or(|cur| (cur - bv).abs() > bp::EPS) {
+                let _ = set_param(base, store, id, bv);
+            }
+            if let Some(e) = base_entry.iter_mut().find(|(i, _)| *i == id) {
+                e.1 = bv;
+            } else {
+                base_entry.push((id, bv));
+            }
+        }
+        let target_own = stock
+            .as_ref()
+            .and_then(|s| s.own)
+            .or_else(|| own.filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o)))
+            .unwrap_or(1.0);
+        if st.cached_ov.size.is_none() {
+            if write_size(target, target_own).complete {
+                st.written.size = false;
+            }
+            st.own.insert(model, target_own);
+        }
+        let updated_base = st.bases.get(&model).cloned().unwrap_or_default();
+        let own_sz = st.own.get(&model).copied();
+        {
+            let mut g = shared::lock();
+            if g.model == model {
+                g.base = updated_base.clone();
+                g.own_size = own_sz;
+                if let Some(b) = g.bodies.iter_mut().find(|b| b.model == model) {
+                    b.base = updated_base;
+                    b.size = own_sz;
+                }
+            }
+        }
+        st.written.ids.retain(|id| st.cached_ov.get(*id).is_some());
+        st.hold.reset_all();
+        st.let_go_logged.clear();
+        FORCE_RESTORE_COPY.store(false, Release);
+        st.force_restored_rev = rev;
+        note_with("force_restored_copy", || format!("ped={target:#x} key={model:#x} slots={}", st.slots.len()));
+    }
+    let own = st.own.get(&model).copied();
     // saved only by Wear (`wear_save`, owner 12-12); Just exit leaves the file and the next open loads it again
 
     // DOFs: wanted = our choice; any DOF we wrote to this ped whose choice is gone (including on a
@@ -1413,45 +1803,226 @@ pub fn wear_save_on(lead: u64) {
     save_worn(Some(lead));
 }
 
-fn save_worn(on: Option<u64>) {
-    let (model, own) = {
+fn save_worn_in(dir: Option<&std::path::Path>, on: Option<u64>) {
+    let (st_model, own) = {
         let mut guard = ST.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(st) = guard.as_mut() else { return };
-        st.dirty_at = None;
-        // no character read since the menu opened: nothing chosen
-        let model = if st.model == 0 { 0 } else { on.unwrap_or(st.model) };
-        (model, st.own.get(&model).copied())
+        match guard.as_mut() {
+            Some(st) => {
+                st.dirty_at = None;
+                let model = if st.model == 0 {
+                    on.map(body_key).unwrap_or(0)
+                } else {
+                    on.map(body_key).unwrap_or(st.model)
+                };
+                (model, st.own.get(&model).copied())
+            }
+            None => (on.map(body_key).unwrap_or(0), None),
+        }
+    };
+    let (ov, force_reset, shared_model) = {
+        let mut g = shared::lock();
+        let fr = g.force_reset;
+        if !fr && (st_model == 0 || g.rev == g.loaded_rev) {
+            return;
+        }
+        g.force_reset = false;
+        let ov = g.ov.clone();
+        g.loaded_rev = g.rev;
+        (ov, fr, g.model)
+    };
+    let model = if st_model != 0 {
+        st_model
+    } else if shared_model != 0 {
+        shared_model
+    } else {
+        let pm = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
+        if pm != 0 { body_key(pm) } else { 0 }
     };
     if model == 0 {
         return;
     }
-    let ov = {
-        let mut g = shared::lock();
-        if g.rev == g.loaded_rev {
-            return;
-        }
-        let ov = g.ov.clone();
-        g.loaded_rev = g.rev;
-        ov
-    };
     // Kerosene bodyshape.cpp:312 (failsafe::beforeChange): the restore point is taken before the change goes onto the
     // played character (a point is only added when it differs from the newest).
     crate::restore_points::snapshot(crate::controls::active_lead_gender());
-    save_file(model, &ov, own);
+    let save_own = if force_reset {
+        dir.and_then(|d| load_stock_in(d, model))
+            .and_then(|s| s.own)
+            .or_else(|| own.filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o)))
+    } else {
+        own
+    };
+    if let Some(d) = dir {
+        save_file_in(d, model, &ov, save_own);
+    }
     {
         let mut worn = WORN.lock().unwrap_or_else(|e| e.into_inner());
-        if !worn.contains(&model) {
+        if force_reset || ov.is_empty() {
+            worn.retain(|&m| m != model);
+        } else if !worn.contains(&model) {
             worn.push(model);
         }
     }
     MODEL_LET_GO.lock().unwrap_or_else(|e| e.into_inner()).remove(&model);
-    SAVED_GEN.fetch_add(1, Relaxed);
+    if force_reset {
+        FORCE_RESTORE_PLAYER.store(true, Release);
+        FORCE_RESTORE_COPY.store(true, Release);
+    }
+    SAVED_GEN.fetch_add(1, AcqRel);
+}
+
+fn save_worn(on: Option<u64>) {
+    save_worn_in(crate::data_dir(), on);
 }
 
 /// Menu opened: the choices are read again from the file, so a Just exit leaves nothing behind.
 /// Uses an atomic flag so the UI thread never blocks on `ST.lock()`.
 pub fn reload_on_open() {
     RELOAD_PENDING.store(true, Relaxed);
+}
+
+/// Protagonist Swap switched `lead` (0 Lucia, 1 Jason) to another character (or back to themselves):
+/// clears cached ped/model/base state for that lead, clears `PLAYER_ST`, arms force-restore and reload,
+/// and bumps `SAVED_GEN` so both live player and preview copy cleanly re-bind under the new `body_key`.
+pub fn on_character_switch(lead: usize) {
+    let lead_model = if lead == 1 { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY };
+    let new_key = body_key(lead_model);
+    let mut old_keys = vec![lead_model];
+    if new_key != 0 && !old_keys.contains(&new_key) {
+        old_keys.push(new_key);
+    }
+    if let Ok(mut guard) = ST.lock() {
+        if let Some(st) = guard.as_mut() {
+            if st.raw_model == lead_model || st.model == lead_model || st.model == new_key {
+                if st.model != 0 && !old_keys.contains(&st.model) {
+                    old_keys.push(st.model);
+                }
+                st.ped = 0;
+                st.model = 0;
+                st.raw_model = 0;
+                st.store = 0;
+                st.slots.clear();
+                st.written = Written::default();
+                st.dirty_at = None;
+                st.manual.clear();
+                st.hold.reset_all();
+                st.let_go_logged.clear();
+                st.small.reset();
+            }
+            for &k in &old_keys {
+                st.bases.remove(&k);
+                st.own.remove(&k);
+            }
+        }
+    }
+    let mut cleared_player = false;
+    if let Ok(mut pg) = PLAYER_ST.lock() {
+        if pg
+            .as_ref()
+            .is_some_and(|p| p.raw_model == lead_model || old_keys.contains(&p.model))
+        {
+            if let Some(old) = pg.take() {
+                if old.model != 0 && !old_keys.contains(&old.model) {
+                    old_keys.push(old.model);
+                }
+                cleared_player = true;
+            }
+        }
+    }
+    if let Ok(mut o) = OTHERS.lock() {
+        o.peds.retain(|p| p.raw_model != lead_model && !old_keys.contains(&p.model));
+        o.saved_gen = 0;
+    }
+    {
+        let mut lg = MODEL_LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+        for &k in &old_keys {
+            lg.remove(&k);
+        }
+    }
+    let pm = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
+    if cleared_player || pm == 0 || pm == lead_model {
+        FORCE_RESTORE_PLAYER.store(true, Release);
+    }
+    FORCE_RESTORE_COPY.store(true, Release);
+    RELOAD_PENDING.store(true, Release);
+    SAVED_GEN.fetch_add(1, AcqRel);
+}
+
+/// Full reset: directly writes empty body files (preserving verified stock `own` if sane `0.8..=1.25`,
+/// else `None`) for BOTH `lead_model` and `active_key` (if distinct & non-zero) even when `ST.model == 0`,
+/// clears shared/cached/worn/let-go state, arms live player + copy force-restore, and bumps `SAVED_GEN`.
+pub fn full_reset(lead_model: u64, active_key: u64) {
+    full_reset_in(crate::data_dir(), lead_model, active_key);
+}
+
+fn full_reset_in(dir: Option<&std::path::Path>, lead_model: u64, active_key: u64) {
+    let mut keys = Vec::with_capacity(2);
+    if lead_model != 0 {
+        keys.push(lead_model);
+    }
+    if active_key != 0 && active_key != lead_model {
+        keys.push(active_key);
+    }
+    if let Some(d) = dir {
+        let empty = bp::Overrides::new();
+        for &k in &keys {
+            let verified_own = is_stock_lead(k)
+                .then(|| load_stock_in(d, k))
+                .flatten()
+                .and_then(|s| s.own)
+                .filter(|o| (bp::CC_MIN_SIZE..=bp::CC_MAX_SIZE).contains(o));
+            save_file_in(d, k, &empty, verified_own);
+        }
+    }
+    {
+        let mut g = shared::lock();
+        g.ov = bp::Overrides::new();
+        g.moved.clear();
+        g.let_go.clear();
+        g.size_held = None;
+        g.force_reset = false;
+        g.rev += 1;
+        g.loaded_rev = g.rev;
+    }
+    if let Ok(mut guard) = ST.lock() {
+        if let Some(st) = guard.as_mut() {
+            for &k in &keys {
+                st.bases.remove(&k);
+                st.own.remove(&k);
+            }
+            st.ped = 0;
+            st.model = 0;
+            st.raw_model = 0;
+            st.store = 0;
+            st.slots.clear();
+            st.written = Written::default();
+            st.dirty_at = None;
+            st.manual.clear();
+            st.hold.reset_all();
+            st.let_go_logged.clear();
+            st.small.reset();
+        }
+    }
+    {
+        let mut worn = WORN.lock().unwrap_or_else(|e| e.into_inner());
+        worn.retain(|m| !keys.contains(m));
+    }
+    {
+        let mut lg = MODEL_LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+        for &k in &keys {
+            lg.remove(&k);
+        }
+    }
+    if let Ok(mut pg) = PLAYER_ST.lock() {
+        *pg = None;
+    }
+    if let Ok(mut o) = OTHERS.lock() {
+        o.peds.retain(|p| !keys.contains(&p.model) && !keys.contains(&p.raw_model));
+        o.saved_gen = 0;
+    }
+    FORCE_RESTORE_PLAYER.store(true, Release);
+    FORCE_RESTORE_COPY.store(true, Release);
+    RELOAD_PENDING.store(true, Release);
+    SAVED_GEN.fetch_add(1, AcqRel);
 }
 
 /// A ped laid out in plain memory for offline tests: its own matrix at +0x40, two size matrices behind +0x28 (+0x160,
@@ -1620,13 +2191,13 @@ mod tests {
     /// Control goes from a lead to the other and back: their own values come back with them, not the sliders' values.
     #[test]
     fn a_leads_own_body_is_kept_while_the_other_is_played() {
-        other_left(0x5_0000, cac_core::LUCIA_KEY, vec![(1, 0.2)]);
+        other_left(0x5_0000, cac_core::LUCIA_KEY, cac_core::LUCIA_KEY, vec![(1, 0.2)]);
         assert!(other_taken(0x6_0000, cac_core::LUCIA_KEY).is_empty());
         let (mut base, mut written) = (vec![(1, 0.8), (2, 0.4)], Vec::new());
         adopt_own(&mut base, &mut written, &other_taken(0x5_0000, cac_core::LUCIA_KEY));
         assert_eq!((base, written), (vec![(2, 0.4), (1, 0.2)], vec![1]));
         // the address now holds someone else
-        other_left(0x5_0000, cac_core::LUCIA_KEY, vec![(1, 0.2)]);
+        other_left(0x5_0000, cac_core::LUCIA_KEY, cac_core::LUCIA_KEY, vec![(1, 0.2)]);
         assert!(other_taken(0x5_0000, cac_core::JASON_KEY).is_empty());
     }
 
@@ -1635,5 +2206,201 @@ mod tests {
         assert!(left_as_written(0.5, 0.5));
         assert!(left_as_written(0.5, 0.50005));
         assert!(!left_as_written(0.3, 0.5));
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("vw-body-shape-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn body_key_isolates_swapped_leads_and_respects_restore() {
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(0, 0);
+        crate::pswap::settings::set_character(1, 0);
+        crate::pswap::settings::set_restore(false);
+
+        assert_eq!(body_key(cac_core::LUCIA_KEY), cac_core::LUCIA_KEY);
+        assert_eq!(body_key(cac_core::JASON_KEY), cac_core::JASON_KEY);
+        let npc_key: u64 = 0x1234_5678_9abc_def0;
+        assert_eq!(body_key(npc_key), npc_key);
+
+        // Swap Jason (lead 1) to roster[1] (Cal).
+        crate::pswap::settings::set_character(1, 1);
+        let cal_key = crate::pswap::settings::character(1).key;
+        assert_ne!(cal_key, 0);
+        assert_ne!(cal_key, cac_core::JASON_KEY);
+        assert_eq!(body_key(cac_core::JASON_KEY), cal_key, "swapped Jason must key on Cal");
+        assert_eq!(body_key(cac_core::LUCIA_KEY), cac_core::LUCIA_KEY, "unswapped Lucia stays Lucia");
+        assert_eq!(body_key(npc_key), npc_key, "non-lead model stays untouched");
+
+        // When restore() is on, body_key returns stock lead key.
+        crate::pswap::settings::set_restore(true);
+        assert_eq!(body_key(cac_core::JASON_KEY), cac_core::JASON_KEY);
+
+        crate::pswap::settings::restore_snapshot(&saved);
+    }
+
+    #[test]
+    fn verified_stock_file_captures_only_clean_unswapped_lead_and_never_overwrites() {
+        let dir = temp_dir("stock");
+        let dof = bp::SLIDERS[0].kind.ids()[0];
+
+        assert!(stock_capture_allowed(cac_core::JASON_KEY, cac_core::JASON_KEY, true, false, false, None, true, false));
+        assert!(!stock_capture_allowed(cac_core::JASON_KEY, 0x9999, true, false, false, None, false, false), "swapped lead refused");
+        assert!(!stock_capture_allowed(cac_core::JASON_KEY, cac_core::JASON_KEY, false, false, false, None, true, false), "non-empty overrides refused");
+        assert!(!stock_capture_allowed(cac_core::JASON_KEY, cac_core::JASON_KEY, true, true, false, None, true, false), "force_restore refused");
+        assert!(!stock_capture_allowed(0x9999, 0x9999, true, false, false, None, true, false), "non-lead refused");
+        // Lucia head on Jason ped => anothers_body == true => refused
+        assert!(!stock_capture_allowed(
+            cac_core::JASON_KEY,
+            cac_core::JASON_KEY,
+            true,
+            false,
+            false,
+            Some(&[0x144e_6ee3]),
+            true,
+            false
+        ));
+
+        assert!(save_stock_once_in(&dir, cac_core::JASON_KEY, &[(dof, 0.125)], Some(1.027)));
+        let loaded = load_stock_in(&dir, cac_core::JASON_KEY).expect("stock saved");
+        assert_eq!(loaded.own, Some(1.027));
+        assert_eq!(loaded.get(dof), Some(0.125));
+
+        // Never overwrite an existing stock file once saved.
+        assert!(!save_stock_once_in(&dir, cac_core::JASON_KEY, &[(dof, 1.4)], Some(1.20)));
+        let after = load_stock_in(&dir, cac_core::JASON_KEY).expect("stock preserved");
+        assert_eq!(after.own, Some(1.027));
+        assert_eq!(after.get(dof), Some(0.125));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    static BODY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn on_character_switch_invalidates_caches_and_triggers_reload() {
+        let _body_guard = BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(1, 0);
+        crate::pswap::settings::set_restore(false);
+
+        let gen_before = SAVED_GEN.load(Relaxed);
+        MODEL_LET_GO.lock().unwrap().insert(cac_core::JASON_KEY, vec![bp::SLIDERS[0].kind.ids()[0]]);
+        RELOAD_PENDING.store(false, Release);
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+
+        on_character_switch(1);
+
+        assert!(RELOAD_PENDING.load(Acquire));
+        assert!(FORCE_RESTORE_COPY.load(Acquire));
+        assert!(SAVED_GEN.load(Acquire) > gen_before);
+        assert!(!MODEL_LET_GO.lock().unwrap().contains_key(&cac_core::JASON_KEY));
+
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+        RELOAD_PENDING.store(false, Release);
+        crate::pswap::settings::restore_snapshot(&saved);
+    }
+
+    #[test]
+    fn full_reset_wipes_both_lead_and_active_body_files_even_when_st_model_zero() {
+        let _body_guard = BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("fullreset");
+        let cal_key: u64 = 0xabcd_1234_5678_90ef;
+        let dof = bp::SLIDERS[0].kind.ids()[0];
+
+        // Seed verified stock file for Jason (own 1.027) and dirty body files for both Jason and Cal.
+        assert!(save_stock_once_in(&dir, cac_core::JASON_KEY, &[(dof, 0.0)], Some(1.027)));
+        let mut dirty = bp::Overrides::new();
+        dirty.set(dof, Some(1.25));
+        dirty.size = Some(1.18);
+        save_file_in(&dir, cac_core::JASON_KEY, &dirty, Some(1.18));
+        save_file_in(&dir, cal_key, &dirty, Some(1.15));
+
+        WORN.lock().unwrap().extend([cac_core::JASON_KEY, cal_key]);
+        MODEL_LET_GO.lock().unwrap().insert(cal_key, vec![dof]);
+        {
+            let mut g = shared::lock();
+            g.ov = dirty.clone();
+            g.force_reset = true;
+        }
+        let gen_before = SAVED_GEN.load(Relaxed);
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+
+        full_reset_in(Some(&dir), cac_core::JASON_KEY, cal_key);
+
+        let jason_after = load_file_in(&dir, cac_core::JASON_KEY);
+        assert!(jason_after.ov.is_empty(), "lead body file must be wiped");
+        assert_eq!(jason_after.own, Some(1.027), "verified stock own preserved");
+
+        let cal_after = load_file_in(&dir, cal_key);
+        assert!(cal_after.ov.is_empty(), "active swapped character body file must be wiped");
+        assert_eq!(cal_after.own, None, "unverified swapped own cleared");
+
+        let g = shared::lock();
+        assert!(g.ov.is_empty());
+        assert!(!g.force_reset);
+        assert_eq!(g.rev, g.loaded_rev);
+        drop(g);
+
+        assert!(!WORN.lock().unwrap().contains(&cac_core::JASON_KEY));
+        assert!(!WORN.lock().unwrap().contains(&cal_key));
+        assert!(!MODEL_LET_GO.lock().unwrap().contains_key(&cal_key));
+        assert!(FORCE_RESTORE_PLAYER.load(Acquire));
+        assert!(FORCE_RESTORE_COPY.load(Acquire));
+        assert!(RELOAD_PENDING.load(Acquire));
+        assert!(SAVED_GEN.load(Acquire) > gen_before);
+
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+        RELOAD_PENDING.store(false, Release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_worn_with_force_reset_saves_empty_even_when_rev_equals_loaded_rev() {
+        let _body_guard = BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("saveworn_fr");
+        let dof = bp::SLIDERS[0].kind.ids()[0];
+        let mut dirty = bp::Overrides::new();
+        dirty.set(dof, Some(1.1));
+        save_file_in(&dir, cac_core::JASON_KEY, &dirty, None);
+
+        WORN.lock().unwrap().push(cac_core::JASON_KEY);
+        MODEL_LET_GO.lock().unwrap().insert(cac_core::JASON_KEY, vec![dof]);
+        {
+            let mut g = shared::lock();
+            g.model = cac_core::JASON_KEY;
+            g.ov = bp::Overrides::new();
+            g.loaded_rev = g.rev;
+            g.force_reset = true;
+        }
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+        let gen_before = SAVED_GEN.load(Relaxed);
+
+        save_worn_in(Some(&dir), Some(cac_core::JASON_KEY));
+
+        assert!(load_file_in(&dir, cac_core::JASON_KEY).ov.is_empty());
+        assert!(!shared::lock().force_reset);
+        assert!(FORCE_RESTORE_PLAYER.load(Acquire));
+        assert!(FORCE_RESTORE_COPY.load(Acquire));
+        assert!(!WORN.lock().unwrap().contains(&cac_core::JASON_KEY));
+        assert!(!MODEL_LET_GO.lock().unwrap().contains_key(&cac_core::JASON_KEY));
+        assert!(SAVED_GEN.load(Acquire) > gen_before);
+
+        FORCE_RESTORE_PLAYER.store(false, Release);
+        FORCE_RESTORE_COPY.store(false, Release);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

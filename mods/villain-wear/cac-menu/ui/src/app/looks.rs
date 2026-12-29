@@ -345,11 +345,6 @@ impl App {
         }
     }
 
-    /// Whether Full reset can load a look.
-    pub(crate) fn has_save_look(&self) -> bool {
-        self.save_look.is_some()
-    }
-
     /// Full reset's look is the draft (its preview dresses the outfit only: the rest changes on Wear).
     pub fn full_reset_pending(&self) -> bool {
         self.full_reset
@@ -360,9 +355,27 @@ impl App {
         std::mem::take(&mut self.full_reset)
     }
 
+    /// Active Saved Looks apply scope (`LookScope::Outfit` by default).
+    pub fn look_scope(&self) -> LookScope {
+        self.look_scope
+    }
+
+    /// Sets the Saved Looks apply scope.
+    pub fn set_look_scope(&mut self, s: LookScope) {
+        if self.look_scope != s {
+            self.look_scope = s;
+            self.dirty = true;
+        }
+    }
+
+    /// Returns a saved look applied from the Looks tab once along with its selected `LookScope`.
+    pub fn take_applied_look_scoped(&mut self) -> Option<(Appearance, LookScope)> {
+        self.applied_look.take()
+    }
+
     /// Returns a saved look applied from the Looks tab once so the host can dress it on the preview character.
     pub fn take_applied_look(&mut self) -> Option<Appearance> {
-        self.applied_look.take()
+        self.applied_look.take().map(|(a, _)| a)
     }
 
     /// The played model is not a player rig: wardrobe cards are greyed with a note (`foreign_note`).
