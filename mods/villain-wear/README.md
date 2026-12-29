@@ -24,15 +24,16 @@ Villain Wear is **self-contained** — no external files are required to use it,
 
 ## Asset Pack (Strongly Recommended)
 
-Everyone should download the companion **[villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)** pack (~209 MB). It provides three things that are not bundled in the core release:
+Everyone should download the companion **[villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)** pack (~327 MB). It provides four things that are not bundled in the core release:
 
 - **Cross-body hair remeshes (`villain-wear-meshpatch`):** Fits male/NPC hairstyles onto Lucia and female hairstyles onto Jason cleanly along the scalp. Without this pack, opposite-gender hairstyles are hidden under **Fits my body** (turning **Fits my body** off lets you try them un-remeshed, which may clip or hover on the other skull).
+- **Crossfit cross-body clothing remeshes (`villain-wear-crossfit`):** 3,325 opposite-body clothing items (1,615 female-to-male and 1,710 male-to-female across 240 remeshed drawables).
 - **Card preview pictures (`villain-wear-captures-cutout`):** Thumbnail previews for every wardrobe card (without them, cards show text names only).
 - **Style variants (`villain-wear-styles.tsv`):** Extra color and style variant chips on multi-style items.
 
 **How to install:**
-- **Windows:** Run `download-assets.bat` from the release zip, or place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, and `villain-wear-styles.tsv` inside a `villain-wear-assets` folder beside `villain-wear.dll` (or directly beside `villain-wear.dll`).
-- **Linux (PengVIn):** Place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, and `villain-wear-styles.tsv` into `<mods>/.pengvin/data/villain-wear/` (or `<mods>/villain-wear-assets/`).
+- **Windows:** Run `download-assets.bat` from the release zip, or place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, `villain-wear-crossfit`, and `villain-wear-styles.tsv` inside a `villain-wear-assets` folder beside `villain-wear.dll` (or directly beside `villain-wear.dll`).
+- **Linux (PengVIn):** Place `villain-wear-captures-cutout`, `villain-wear-meshpatch`, `villain-wear-crossfit`, and `villain-wear-styles.tsv` into `<mods>/.pengvin/data/villain-wear/` (or `<mods>/villain-wear-assets/`).
 
 ## Reporting Issues
 

@@ -76,6 +76,8 @@ mod fitness;
 mod story_body;
 mod story_body_logic;
 mod face_sculpt;
+pub(crate) mod body_mesh;
+pub(crate) mod face_swap;
 mod hair_colour;
 mod skin_tone;
 mod skin_tone_logic;

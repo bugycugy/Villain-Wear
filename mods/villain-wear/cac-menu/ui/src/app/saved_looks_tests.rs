@@ -585,14 +585,15 @@ fn dress_target_asks_with_the_chosen_look_once() {
     assert!(app.take_dress_target().is_none());
 }
 
-/// Scrolls the Looks page down until the button is inside the view (and returns its place).
+/// Scrolls the Looks page down until the button is inside the view and settled (and returns its place).
 fn look_btn_in_view(app: &mut App, a: LookAct) -> (f32, f32) {
-    for _ in 0..40 {
+    for _ in 0..60 {
         let p = app.look_btn_pos(a).expect("button laid out");
-        if p.1 < 1000.0 {
+        if p.1 < 980.0 && (app.scroll - app.scroll_target).abs() < 0.5 {
             return p;
         }
-        app.update(&Input { mouse: Some((900.0, 600.0)), wheel: 3.0, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        let wheel = if p.1 >= 980.0 { 3.0 } else { 0.0 };
+        app.update(&Input { mouse: Some((900.0, 600.0)), wheel, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
     }
     app.look_btn_pos(a).unwrap()
 }
@@ -825,5 +826,234 @@ fn full_reset_sits_above_to_wardrobe_with_and_without_saved_looks() {
                 assert!(r.bottom() <= o.y || o.bottom() <= r.y || r.right() <= o.x || o.right() <= r.x, "saved={saved}: Full reset overlaps {a:?}");
             }
         }
+    }
+}
+
+#[test]
+fn cross_fit_partial_card_hides_uncovered_variations_unless_worn() {
+    let tsv = "\
+00000081\tF\tDresses & Jumpsuits\tSummer Dress\tRed\tkerosene\n\
+00000082\tF\tDresses & Jumpsuits\tSummer Dress\tBlue\tkerosene\n\
+00000083\tM\tShirts\tPlain Tee\tBlack\tkerosene\n";
+    let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
+    let b = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Male), force_unsafe: false };
+    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Male);
+    let tick = |app: &mut App| app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.set_tab(Tab::Clothing);
+    app.choose_all_chip();
+    tick(&mut app);
+
+    // Without cross_fit, the female dress is not listed on Male.
+    assert!(app.results.iter().all(|&m| !app.models[m].items.contains(&0x82)));
+
+    // Cover only variation 0x82 (Blue) on Male; 0x81 (Red) is uncovered.
+    app.set_cross_fit(&[0x82], &[]);
+    assert!(app.dirty, "set_cross_fit triggers refresh when sets change");
+
+    // Even before rebuild/pruning runs, variant_hidden / strip_variants / variant_of skip uncovered 0x81.
+    let raw_m = app.models.iter().position(|m| m.items.contains(&0x82)).expect("dress model");
+    let raw_red = app.models[raw_m].items.iter().position(|&i| i == 0x81).unwrap();
+    let raw_blue = app.models[raw_m].items.iter().position(|&i| i == 0x82).unwrap();
+    assert!(app.variant_hidden(&app.models[raw_m], 0x81), "uncovered variation hidden");
+    assert!(!app.variant_hidden(&app.models[raw_m], 0x82), "covered variation visible");
+    let (solids, pats) = app.strip_variants(raw_m);
+    assert_eq!((solids, pats), (vec![raw_blue], Vec::new()), "strip omits uncovered variation");
+    assert_eq!(app.variant_of(raw_m), raw_blue, "default pick skips uncovered variation");
+    assert_eq!(app.random_variant(raw_m, 7), raw_blue, "random_variant skips uncovered variation");
+    let _ = raw_red;
+
+    // After rebuild, uncovered 0x81 is pruned out of the card completely (even with Show unnamed on).
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress visible on Male");
+    assert_eq!(app.card_items(card_idx), Some(&[0x82][..]), "uncovered variation pruned from card");
+    assert_eq!(app.selected_variant(card_idx).map(|(_, id, _)| id), Some(0x82));
+    app.show_unnamed = true;
+    app.refresh();
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress still visible");
+    assert_eq!(app.card_items(card_idx), Some(&[0x82][..]), "Show unnamed never exposes uncovered cross-fit variations");
+    app.show_unnamed = false;
+
+    // If the uncovered variation IS worn, it stays visible so the player can take it off.
+    app.set_look(named(0x81, None), true);
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress visible");
+    let items = app.card_items(card_idx).unwrap();
+    assert!(items.contains(&0x81) && items.contains(&0x82), "worn uncovered variation stays selectable for removal: {items:?}");
+    let dress_m = app.results[card_idx];
+    let (solids, _) = app.strip_variants(dress_m);
+    assert_eq!(solids.len(), 2, "worn uncovered + covered variations both appear in strip");
+
+    // Switching back to Female restores both variations without cross-fit pruning.
+    app.set_look(Appearance::new(), true);
+    app.set_body(Gender::Female);
+    tick(&mut app);
+    let card_idx = (0..app.result_count()).find(|&i| app.card_items(i).unwrap_or(&[]).contains(&0x82)).expect("dress on Female");
+    let mut fem_items = app.card_items(card_idx).unwrap().to_vec();
+    fem_items.sort();
+    assert_eq!(fem_items, vec![0x81, 0x82], "native body keeps all variations");
+
+    // Clearing cross_fit on Male hides the dress again.
+    app.set_body(Gender::Male);
+    app.set_cross_fit(&[], &[]);
+    tick(&mut app);
+    assert!(app.results.iter().all(|&m| !app.models[m].items.contains(&0x82)), "empty cross_fit removes opposite-gender dress");
+}
+
+#[test]
+fn random_look_skips_opposite_gender_cross_fit_clothing_but_keeps_hair_fur_and_universal() {
+    let tsv = "\
+00000091\tM\tShirts\tGents Shirt\tWhite\tkerosene\n\
+00000092\tM\tPants\tGents Jeans\tBlue\tkerosene\n\
+00000093\tM\tShoes\tGents Boots\tBlack\tkerosene\n\
+00000094\tF\tDresses & Jumpsuits\tEvening Gown\tRed\tkerosene\n\
+00000095\tF\tT-Shirts & Tops\tLadies Blouse\tPink\tkerosene\n\
+00000096\tM\tJackets & Coats\tBiker Jacket\tBlack\tkerosene\n\
+00000097\tF\tShirts\tLadies Shirt\tWhite\tkerosene\n\
+00000098\tF\tPants\tLadies Slacks\tBlack\tkerosene\n\
+00000099\tF\tShoes\tLadies Heels\tRed\tkerosene\n\
+0000009a\tU\tT-Shirts & Tops\tUnisex Tee\tGrey\tkerosene\n\
+0000009b\tM\tHairstyles\tShort Crop\t\tkerosene\n\
+0000009c\tF\tHairstyles\tLong Waves\t\tkerosene\n\
+0000009d\tM\tMasks\tFox Mask\t\tkerosene\n";
+    let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
+    let b = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Male), force_unsafe: false };
+    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Male);
+    let tick = |app: &mut App| app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.set_cross_fit(&[0x94, 0x95], &[0x96]);
+    app.set_cross_body_hair(true);
+    app.set_fur(vec![0x9d]);
+    tick(&mut app);
+
+    let model = |app: &App, item: u32| app.models.iter().position(|m| m.items.contains(&item)).expect("model");
+    let worn = HashSet::new();
+
+    // Male body: cross-fit F dress/top fit the body, but Random rejects them; native, universal, cross-body hair & fur stay eligible.
+    for id in [0x94, 0x95] {
+        let m = model(&app, id);
+        assert!(app.fits(m), "{id:x} fits Male via cross_fit");
+        assert!(!app.random_pick_ok(m, &worn), "Random must not pick opposite-gender cross-fit clothing {id:x}");
+    }
+    for id in [0x91, 0x92, 0x93, 0x9a, 0x9b, 0x9c, 0x9d] {
+        assert!(app.random_pick_ok(model(&app, id), &worn), "Random keeps native/universal/hair/fur item {id:x}");
+    }
+    for seed in 1u64..=50 {
+        app.set_look(Appearance::new(), true);
+        app.random_look_with_seed(seed * 7919);
+        let picked: Vec<u32> = app.view.committed.outfit.pieces().iter().map(|p| p.item).collect();
+        assert!(!picked.contains(&0x94) && !picked.contains(&0x95), "seed {seed}: Male Random Look picked cross-fit F clothing: {picked:x?}");
+    }
+
+    // Female body: cross-fit M jacket fits the body, but Random rejects it; native, universal, cross-body hair & fur stay eligible.
+    app.set_body(Gender::Female);
+    tick(&mut app);
+    let m_jacket = model(&app, 0x96);
+    assert!(app.fits(m_jacket), "jacket fits Female via cross_fit");
+    assert!(!app.random_pick_ok(m_jacket, &worn), "Random must not pick opposite-gender cross-fit jacket on Female");
+    for id in [0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d] {
+        assert!(app.random_pick_ok(model(&app, id), &worn), "Female Random keeps native/universal/hair/fur item {id:x}");
+    }
+    for seed in 1u64..=50 {
+        app.set_look(Appearance::new(), true);
+        app.random_look_with_seed(seed * 7919);
+        let picked: Vec<u32> = app.view.committed.outfit.pieces().iter().map(|p| p.item).collect();
+        assert!(!picked.contains(&0x96), "seed {seed}: Female Random Look picked cross-fit M jacket: {picked:x?}");
+    }
+}
+
+#[test]
+fn studio_bar_buttons_queue_camera_presets_and_cycle_lighting_setting() {
+    use cac_core::camera::{FramingPreset, StudioLighting};
+    use cac_core::menu_settings as ms;
+    use crate::viewport::StudioBarAction;
+
+    ms::install(ms::Values::default());
+    let mut app = make_app(false);
+    let click_bar = |app: &mut App, act: StudioBarAction| {
+        app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        let pos = app.studio_bar_btn_pos(act).unwrap_or_else(|| panic!("{act:?} laid out"));
+        app.update(&Input { mouse: Some(pos), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+        app.update(&Input { mouse: Some(pos), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    };
+
+    for (act, want) in [
+        (StudioBarAction::Camera(FramingPreset::FullBody, false), (FramingPreset::FullBody, false)),
+        (StudioBarAction::Camera(FramingPreset::Face, false), (FramingPreset::Face, false)),
+        (StudioBarAction::Camera(FramingPreset::FullBody, true), (FramingPreset::FullBody, true)),
+        (StudioBarAction::Camera(FramingPreset::Lower, false), (FramingPreset::Lower, false)),
+    ] {
+        click_bar(&mut app, act);
+        assert_eq!(app.take_studio_camera_ask(), Some(want), "{act:?} queues camera ask");
+        assert!(app.take_studio_camera_ask().is_none(), "one-shot camera ask drained");
+    }
+
+    let (_, ver0) = ms::snapshot();
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::NeutralStudio);
+    click_bar(&mut app, StudioBarAction::LightingNext);
+    let (vals1, ver1) = ms::snapshot();
+    assert!(ver1 > ver0, "lighting next marks menu_settings dirty");
+    assert_eq!(vals1.get(ms::STUDIO_LIGHTING) as u8, StudioLighting::GoldenHour as u8);
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::GoldenHour);
+
+    click_bar(&mut app, StudioBarAction::LightingPrev);
+    click_bar(&mut app, StudioBarAction::LightingPrev);
+    let (vals2, ver2) = ms::snapshot();
+    assert!(ver2 > ver1);
+    assert_eq!(vals2.get(ms::STUDIO_LIGHTING) as u8, StudioLighting::DaylightNoon as u8);
+    assert_eq!(app.studio_bar_state().lighting, StudioLighting::DaylightNoon);
+    ms::install(ms::Values::default());
+}
+
+#[test]
+fn looks_copy_and_paste_code_buttons_queue_actions_empty_and_non_empty() {
+    let mut app = make_app(false);
+    app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0001)]));
+    app.set_tab(Tab::Looks);
+
+    // Empty saved looks: Copy code and Paste code are still reachable and one-shot.
+    press_scrolled(&mut app, LookAct::CopyCode);
+    let copied = app.take_copy_code().expect("empty Looks copies live appearance");
+    assert_eq!(copied.1.outfit.pieces(), &[Piece::new(0x1111_0001)]);
+    assert!(app.take_copy_code().is_none());
+    press_scrolled(&mut app, LookAct::PasteCode);
+    assert!(app.take_paste_code());
+    assert!(!app.take_paste_code());
+
+    // Non-empty saved looks: Copy code uses the selected saved look.
+    app.set_saved_looks(Gender::Female, vec![("A".into(), named(0x1111_0001, None)), ("B".into(), named(0x1111_0002, None))]);
+    app.look_sel = 1;
+    press_scrolled(&mut app, LookAct::CopyCode);
+    let copied = app.take_copy_code().expect("selected look copied");
+    assert_eq!(copied.0, "B");
+    assert_eq!(copied.1.outfit.pieces(), &[Piece::new(0x1111_0002)]);
+    assert!(app.take_copy_code().is_none());
+    press_scrolled(&mut app, LookAct::PasteCode);
+    assert!(app.take_paste_code());
+    assert!(!app.take_paste_code());
+}
+
+#[test]
+fn capture_live_appearance_records_active_garment_dyes() {
+    use cac_body_pure::garment_rgb as gd;
+
+    let _body_guard = crate::GLOBAL_BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = make_app(false);
+    app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0001), Piece::new(0x2222_0001)]));
+    let model = cac_core::LUCIA_KEY;
+    {
+        let mut g = gd::lock();
+        g.model = model;
+        g.pieces.clear();
+        g.saved_entries.clear();
+    }
+    gd::apply_look_dyes(model, &[(0x1111_0001, 0x0012_3456), (0x9999_0001, 0x00AA_BBCC)]);
+    app.set_tab(Tab::Looks);
+    press(&mut app, LookAct::New);
+    let (_, saved) = app.take_saved_dirty().expect("new look saved");
+    assert_eq!(saved[0].1.garment_dyes, vec![(0x1111_0001, [0x12, 0x34, 0x56])]);
+    {
+        let mut g = gd::lock();
+        g.saved_entries.clear();
+        g.pending_look_dyes = None;
     }
 }

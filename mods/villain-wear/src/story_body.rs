@@ -165,12 +165,21 @@ fn apply_repair_keeps_with(
     want: &[(u32, u32)],
     slot_fn: &dyn Fn(u32) -> Option<u32>,
 ) -> Vec<(u32, u32)> {
+    let lead_idx = usize::from(who == sl::CHAR_JASON);
     let kind_of = |i: u32| {
         let cat = crate::catalog_category(i);
         sl::repair_keeps::kind_for_slot_and_cat(slot_fn(i), cat.as_deref())
     };
     let is_shop = |i: u32| crate::player_wear::in_catalog(i);
-    let is_donor = |i: u32| sl::anothers_body(who, &[i], &|_| false);
+    let is_donor = |i: u32| {
+        !crate::face_swap::is_active_face_item(lead_idx, i)
+            && !crate::body_mesh::is_active_body_item(lead_idx, i)
+            && sl::anothers_body(
+                who,
+                &crate::body_mesh::beneath_ids(lead_idx, &crate::face_swap::beneath_ids(lead_idx, &[i])),
+                &|_| false,
+            )
+    };
     let kept = sl::repair_keeps::with_his_own(who, worn, saved, want, slot_fn, &kind_of, &is_shop, &is_donor);
     if kept.worn > 0 || kept.saved > 0 {
         crate::log(&format!(
@@ -207,27 +216,42 @@ fn plan_live(lead: Option<(u32, usize)>, row: &[(u32, u32)], slots: &[(u32, u32)
     };
     let swapped = lead.is_some_and(|(_, idx)| lead_intentionally_swapped(idx)) || crate::data_files::external_swap();
     if !swapped {
-        if let Some((who, _)) = lead {
-            if sl::both_leads_with(who, row, &slot_fn) {
-                let rebuilt = sl::own_from_both_with(who, row, &slot_fn);
+        if let Some((who, idx)) = lead {
+            let beneath_row = crate::body_mesh::beneath(idx, &crate::face_swap::beneath(idx, row));
+            if sl::both_leads_with(who, &beneath_row, &slot_fn) {
+                let rebuilt = sl::own_from_both_with(who, &beneath_row, &slot_fn);
                 if !rebuilt.is_empty() {
-                    let saved = stored_base(who).unwrap_or_default();
+                    let saved_raw = stored_base(who).unwrap_or_default();
+                    let saved = crate::body_mesh::beneath(idx, &crate::face_swap::beneath(idx, &saved_raw));
                     let valid_saved: &[(u32, u32)] = if sl::own_with(who, &saved, &slot_fn) { &saved } else { &[] };
-                    let final_row = apply_repair_keeps_with(who, row, valid_saved, &rebuilt, &slot_fn);
+                    let mut final_row = apply_repair_keeps_with(who, &beneath_row, valid_saved, &rebuilt, &slot_fn);
+                    crate::face_swap::overlay_face(idx, &mut final_row);
+                    crate::body_mesh::overlay_body_mesh(idx, &mut final_row);
                     return Some(RepairPlan::Replace(final_row, "both_leads"));
                 }
             }
-        }
-        if let Some(who) = sl::who_of_with(row, &slot_fn) {
-            let add = sl::missing_anatomy_with(who, row, &slot_fn);
-            if !add.is_empty() {
-                return Some(RepairPlan::Add(add));
+            if let Some(who_h) = sl::who_of_with(&beneath_row, &slot_fn) {
+                let add = sl::missing_anatomy_with(who_h, &beneath_row, &slot_fn);
+                if !add.is_empty() {
+                    return Some(RepairPlan::Add(add));
+                }
             }
-        }
-        if let Some(who) = lead.map(|(w, _)| w).or_else(|| sl::who_headless_with(row, &slot_fn)) {
-            let add = sl::missing_head_with(who, row, &slot_fn);
-            if !add.is_empty() {
-                return Some(RepairPlan::Add(add));
+            let add_head = sl::missing_head_with(who, &beneath_row, &slot_fn);
+            if !add_head.is_empty() {
+                return Some(RepairPlan::Add(add_head));
+            }
+        } else {
+            if let Some(who) = sl::who_of_with(row, &slot_fn) {
+                let add = sl::missing_anatomy_with(who, row, &slot_fn);
+                if !add.is_empty() {
+                    return Some(RepairPlan::Add(add));
+                }
+            }
+            if let Some(who) = sl::who_headless_with(row, &slot_fn) {
+                let add = sl::missing_head_with(who, row, &slot_fn);
+                if !add.is_empty() {
+                    return Some(RepairPlan::Add(add));
+                }
             }
         }
     }
@@ -328,11 +352,12 @@ fn other_record_tick(st: &mut St, now: u64) {
         return;
     };
     let slot_fn = |i: u32| sl::part_slot(i).or_else(|| pl::known_slot(i)).or_else(|| crate::pswap::registry::slot_of(i));
-    let damage = if sl::both_leads_with(who, &body, &slot_fn) {
+    let beneath_body = crate::body_mesh::beneath(other, &crate::face_swap::beneath(other, &body));
+    let damage = if sl::both_leads_with(who, &beneath_body, &slot_fn) {
         Some("both_leads")
-    } else if sl::hollow_with(who, &body, &slot_fn) {
+    } else if sl::hollow_with(who, &beneath_body, &slot_fn) {
         Some("hollow")
-    } else if !sl::missing_head_with(who, &body, &slot_fn).is_empty() {
+    } else if !sl::missing_head_with(who, &beneath_body, &slot_fn).is_empty() {
         Some("headless")
     } else {
         None

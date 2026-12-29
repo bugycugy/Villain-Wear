@@ -1222,7 +1222,14 @@ impl App {
         let plate_kind = if crate::models::is_unwearable_card(model) {
             atlas.map_or(Plate::Medallion, |a| a.plate_for(pic_items, pic_shown, model.base.is_some()))
         } else {
-            match crate::capture_cache::picture_in(pic_items, pic_shown, self.strip_for == Some(m)) {
+            let fallback = self.cross_fit_capture_fallback(model);
+            let pic = crate::capture_cache::picture_in_with_fallback(pic_items, pic_shown, self.strip_for == Some(m), fallback)
+                .or_else(|| {
+                    let fb = fallback?;
+                    let orig = self.pruned_items(m)?;
+                    crate::capture_cache::picture_any_on(orig, fb)
+                });
+            match pic {
                 Some(p) => Plate::Icon(p),
                 None => atlas.map_or(Plate::Medallion, |a| a.plate_for(pic_items, pic_shown, model.base.is_some())),
             }
@@ -1591,13 +1598,38 @@ impl App {
         g.circle(if on { r.right() - 20.0 } else { r.x + 20.0 }, cy, 14.0, if on { GRAPHITE } else { MIST });
     }
 
+    fn draw_char_subtabs(&self, g: &mut Gfx, rects: [Rect; 2]) {
+        for (sub, r) in CharacterSubTab::ALL.into_iter().zip(rects) {
+            let sel = self.char_sub_tab == sub;
+            let hov = self.hit == Hit::Ctl(Ctl::CharSubTab(sub));
+            g.rrect(r, RADIUS, if sel { CHAMPAGNE } else if hov { STEEL_HI } else { STEEL });
+            if sel {
+                g.stroke(r, RADIUS, 1.5, CHAMPAGNE_HI);
+            }
+            g.text_in(
+                sub.label(),
+                r,
+                T_BODY - 2.0,
+                Weight::Semibold,
+                if sel { GRAPHITE } else { IVORY },
+                Align::Center,
+            );
+            self.focus_ring(g, Ctl::CharSubTab(sub), r, RADIUS);
+        }
+    }
+
     fn draw_character(&self, g: &mut Gfx) {
+        if self.char_sub_tab == CharacterSubTab::FaceSwap {
+            self.draw_face_swap(g);
+            return;
+        }
         use crate::backend::{FrameWork, HookState};
         let p = self.geo.panel;
         let c = &self.controls;
         self.header(g, "Character", &format!("Which look {} wears, and who decides", self.who().0));
         g.clip(self.geo.grid);
         let l = self.char_layout(p);
+        self.draw_char_subtabs(g, l.subtabs);
         // hook state: a refused batch changed nothing, and the screen says so
         if let Some(r) = l.banner {
             let (tone, text) = match &c.hooks {
@@ -1723,6 +1755,305 @@ impl App {
         self.page_scrollbar(g);
     }
 
+    fn draw_face_swap(&self, g: &mut Gfx) {
+        use cac_core::faces::{FaceFilter, FaceResidency, FaceSource};
+        let geo = &self.geo;
+        let state = &self.face_swap_state;
+        let who = self.who().0;
+        self.header(g, "Character", &format!("Swap {who}'s face with adult story or ambient faces"));
+
+        let ctl_rect = |target: Ctl| geo.ctl.iter().find(|(c, _)| *c == target).map(|(_, r)| *r);
+        if let (Some(r0), Some(r1)) = (ctl_rect(Ctl::CharSubTab(CharacterSubTab::Overview)), ctl_rect(Ctl::CharSubTab(CharacterSubTab::FaceSwap))) {
+            self.draw_char_subtabs(g, [r0, r1]);
+        }
+
+        // Active face status readout line
+        if let Some(sr) = geo.face_status {
+            let lbl = "ACTIVE FACE";
+            let lbl_w = g.text_w(lbl, T_CAPTION, Weight::Semibold);
+            g.text_in(lbl, Rect::new(sr.x, sr.y, lbl_w + 6.0, sr.h), T_CAPTION, Weight::Semibold, MIST_DIM, Align::Left);
+            let (badge_txt, badge_bg, badge_fg) = if state.loading {
+                ("Loading", CHAMPAGNE.faded(0.22), CHAMPAGNE_HI)
+            } else if state.active_head.is_some() {
+                ("Swapped", CHAMPAGNE.faded(0.22), CHAMPAGNE_HI)
+            } else {
+                ("Stock", STEEL, MIST)
+            };
+            let bw = g.text_w(badge_txt, T_CAPTION - 2.0, Weight::Semibold) + 20.0;
+            let br = Rect::new(sr.right() - bw, sr.y + 2.0, bw, 26.0);
+            g.rrect(br, 13.0, badge_bg);
+            g.text_in(badge_txt, br, T_CAPTION - 2.0, Weight::Semibold, badge_fg, Align::Center);
+
+            let mut nx = sr.x + lbl_w + 14.0;
+            if state.loading {
+                self.spinner(g, nx + 9.0, sr.y + sr.h / 2.0, 8.0, CHAMPAGNE);
+                nx += 24.0;
+            }
+            let active_label = if state.loading {
+                "Loading face...".to_string()
+            } else if let Some(name) = &state.active_name {
+                name.clone()
+            } else {
+                format!("Stock {who}")
+            };
+            let nw = (br.x - 10.0 - nx).max(40.0);
+            g.text_in(
+                &active_label,
+                Rect::new(nx, sr.y, nw, sr.h),
+                T_BODY - 1.0,
+                Weight::Semibold,
+                if state.loading { CHAMPAGNE_HI } else { IVORY },
+                Align::Left,
+            );
+        }
+
+        // Auto-match skin toggle pill & Copy Nearest NPC action button
+        if let Some(r) = ctl_rect(Ctl::FaceAutoSkin) {
+            let on = state.auto_skin_match;
+            let hov = self.hit == Hit::Ctl(Ctl::FaceAutoSkin);
+            g.rrect(r, RADIUS, if on { CHAMPAGNE.faded(0.18) } else if hov { STEEL_HI } else { STEEL });
+            if on {
+                g.stroke(r, RADIUS, 1.5, CHAMPAGNE.faded(0.75));
+                icon(g, Icon::Check, r.x + 22.0, r.y + r.h / 2.0, 16.0, CHAMPAGNE);
+            } else {
+                g.ring(r.x + 22.0, r.y + r.h / 2.0, 7.0, 1.5, MIST_DIM);
+            }
+            g.text_in("Auto-match skin", Rect::new(r.x + 40.0, r.y, r.w - 48.0, r.h), T_CAPTION + 2.0, Weight::Semibold, if on { IVORY } else { MIST }, Align::Left);
+            self.focus_ring(g, Ctl::FaceAutoSkin, r, RADIUS);
+        }
+        if let Some(r) = ctl_rect(Ctl::FaceCopyNpc) {
+            let blocked = state.blocked_reason.is_some();
+            let hov = self.hit == Hit::Ctl(Ctl::FaceCopyNpc);
+            let bg = if blocked { STEEL.faded(0.5) } else if hov { STEEL_HI } else { STEEL };
+            let fg = if blocked { MIST_DIM } else { IVORY };
+            g.rrect(r, RADIUS, bg);
+            icon(g, Icon::Face, r.x + 24.0, r.y + r.h / 2.0, 20.0, fg);
+            g.text_in("Copy Nearest NPC", Rect::new(r.x + 44.0, r.y, r.w - 52.0, r.h), T_CAPTION + 2.0, Weight::Semibold, fg, Align::Left);
+            self.focus_ring(g, Ctl::FaceCopyNpc, r, RADIUS);
+        }
+
+        // Blocked banner
+        if let (Some(r), Some(reason)) = (geo.face_blocked, state.blocked_reason.as_deref()) {
+            g.rrect(r, RADIUS, WARNING.faded(0.12));
+            g.stroke(r, RADIUS, 1.5, WARNING.faded(0.55));
+            icon(g, Icon::Lock, r.x + 30.0, r.y + r.h / 2.0, 24.0, WARNING);
+            g.paragraph(reason, Rect::new(r.x + 62.0, r.y + 10.0, r.w - 78.0, r.h - 18.0), T_BODY - 2.0, Weight::Regular, IVORY, 3);
+        }
+
+        // Search bar
+        if let Some(sr) = ctl_rect(Ctl::FaceSearch) {
+            let focused = self.face_search_focus;
+            let hov = self.hit == Hit::Ctl(Ctl::FaceSearch);
+            g.rrect(sr, RADIUS, if hov || focused { STEEL_HI } else { STEEL });
+            if focused {
+                g.stroke(sr, RADIUS, 2.5, CHAMPAGNE);
+            } else {
+                self.focus_ring(g, Ctl::FaceSearch, sr, RADIUS);
+            }
+            icon(g, Icon::Search, sr.x + 30.0, sr.y + sr.h / 2.0, 24.0, if focused { CHAMPAGNE } else { MIST });
+            let tr = Rect::new(sr.x + 56.0, sr.y, sr.w - 110.0, sr.h);
+            if self.face_search.is_empty() {
+                g.text_in("Search faces or hex hash", tr, T_BODY, Weight::Regular, MIST_DIM, Align::Left);
+            } else {
+                g.text_in(&self.face_search, tr, T_BODY, Weight::Regular, IVORY, Align::Left);
+            }
+            if let Some(xr) = geo.face_search_x {
+                let xhov = self.hit == Hit::FaceSearchX;
+                if xhov {
+                    g.circle(xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 15.0, STEEL_HI.mix(CHAMPAGNE, 0.25));
+                }
+                icon(g, Icon::Close, xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 16.0, if xhov { IVORY } else { MIST });
+            }
+            if focused {
+                self.clock_drawn.set(true);
+            }
+            if focused && (self.now / 530) % 2 == 0 {
+                let w = if self.face_search.is_empty() { 0.0 } else { g.text_w(&self.face_search, T_BODY, Weight::Regular).min(tr.w) };
+                g.rrect(Rect::new(tr.x + w + 2.0, sr.y + (sr.h - 28.0) / 2.0, 2.0, 28.0), 1.0, CHAMPAGNE);
+            }
+            if !focused && self.face_search.is_empty() {
+                self.keycap(g, sr.right() - 50.0, sr.y + (sr.h - 30.0) / 2.0, "/");
+            }
+        }
+
+        // Filter pills (All | Story | Ambient) + live match count
+        for (f, label) in [(FaceFilter::All, "All"), (FaceFilter::Story, "Story"), (FaceFilter::Ambient, "Ambient")] {
+            let Some(r) = ctl_rect(Ctl::FaceFilter(f)) else { continue };
+            let sel = self.face_filter == f;
+            let hov = self.hit == Hit::Ctl(Ctl::FaceFilter(f));
+            g.rrect(r, r.h / 2.0, if sel { CHAMPAGNE } else if hov { STEEL_HI } else { STEEL });
+            g.text_in(label, r, T_BODY - 2.0, Weight::Semibold, if sel { GRAPHITE } else { IVORY }, Align::Center);
+            self.focus_ring(g, Ctl::FaceFilter(f), r, r.h / 2.0);
+        }
+        if let Some(cr) = geo.face_count {
+            let gender_word = if self.body == cac_core::Gender::Male { "male" } else { "female" };
+            let n = self.face_filtered.len();
+            let count_txt = if n == 1 {
+                format!("1 {gender_word} face")
+            } else {
+                format!("{} {gender_word} faces", group(n))
+            };
+            g.text_in(&count_txt, cr, T_CAPTION + 2.0, Weight::Regular, MIST_DIM, Align::Right);
+        }
+
+        // Scrollable face card grid
+        let blocked = state.blocked_reason.is_some();
+        let fade = if blocked { 0.55 } else { 1.0 };
+        g.clip(Rect::new(geo.grid.x - 6.0, geo.grid.y - 6.0, geo.grid.w + 12.0, geo.grid.h + 12.0));
+        for &(card_idx, r0) in &geo.face_cards {
+            let t = self.face_hover_t(card_idx);
+            let r = Rect::new(r0.x, r0.y - 2.0 * t, r0.w, r0.h);
+            let pad_focused = self.device == Device::Pad && self.ctl_focus == Some(Ctl::FaceCard(card_idx));
+            if t > 0.02 {
+                g.shadow(r, RADIUS, 18.0, 6.0, Color::rgba(0, (110.0 * t) as u8));
+            }
+            if card_idx == 0 {
+                // Pinned Card 0: Stock Face
+                let active = state.active_head.is_none();
+                g.rrect(r, RADIUS, STEEL.mix(STEEL_HI, t).faded(fade));
+                if active {
+                    g.rrect(Rect::new(r.x, r.y + 10.0, 5.0, r.h - 20.0), 2.5, CHAMPAGNE);
+                    g.stroke(r, RADIUS, 1.8, CHAMPAGNE.faded(0.85 * fade));
+                } else if t > 0.02 {
+                    g.stroke(r, RADIUS, 1.5, CHAMPAGNE.faded(0.45 * t));
+                } else {
+                    g.stroke(r, RADIUS, 1.2, STEEL_HI.faded(0.8 * fade));
+                }
+                if pad_focused {
+                    g.stroke(r.inset(-4.0), RADIUS + 4.0, 3.0, IVORY);
+                }
+                let (mcx, mcy) = (r.x + 40.0, r.y + 40.0);
+                g.circle(mcx, mcy, 22.0, CHAMPAGNE.faded(0.22 * fade));
+                g.ring(mcx, mcy, 22.0, 1.5, CHAMPAGNE.faded(0.65 * fade));
+                icon(g, Icon::Character, mcx, mcy, 22.0, CHAMPAGNE_HI.faded(fade));
+                if active {
+                    let (cx, cy) = (r.right() - 22.0, r.y + 22.0);
+                    g.circle(cx, cy, 11.0, CHAMPAGNE);
+                    icon(g, Icon::Check, cx, cy, 12.0, GRAPHITE);
+                }
+                g.paragraph("Stock Face", Rect::new(r.x + 76.0, r.y + 16.0, r.w - 114.0, 50.0), T_BODY - 2.0, Weight::Semibold, IVORY.faded(fade), 2);
+                g.text_in(&format!("Original {who}"), Rect::new(r.x + 14.0, r.y + 72.0, r.w - 28.0, 22.0), T_CAPTION - 2.0, Weight::Regular, MIST_DIM.faded(fade), Align::Left);
+                let bw = g.text_w("Original", T_CAPTION - 2.0, Weight::Semibold) + 18.0;
+                let br = Rect::new(r.x + 14.0, r.y + 102.0, bw, 26.0);
+                g.rrect(br, 13.0, CHAMPAGNE.faded(0.20 * fade));
+                g.text_in("Original", br, T_CAPTION - 2.0, Weight::Semibold, CHAMPAGNE_HI.faded(fade), Align::Center);
+            } else if let Some(entry) = self.face_result_entry(card_idx - 1) {
+                let previewing = self.face_preview_sent == Some(entry.head_hash);
+                let loading = state.loading && state.active_head == Some(entry.head_hash);
+                let active = state.active_head == Some(entry.head_hash) && !previewing;
+                g.rrect(r, RADIUS, STEEL.mix(STEEL_HI, t).faded(fade));
+                if previewing || loading {
+                    g.rrect(r, RADIUS, CHAMPAGNE.faded(0.10));
+                }
+                if active {
+                    g.rrect(Rect::new(r.x, r.y + 10.0, 5.0, r.h - 20.0), 2.5, CHAMPAGNE);
+                    g.stroke(r, RADIUS, 1.8, CHAMPAGNE.faded(0.85 * fade));
+                } else if t > 0.02 {
+                    g.stroke(r, RADIUS, 1.5, CHAMPAGNE.faded(0.45 * t));
+                } else {
+                    g.stroke(r, RADIUS, 1.2, STEEL_HI.faded(0.8 * fade));
+                }
+                if previewing || loading {
+                    let pulse = if loading { 0.55 + 0.45 * ((self.anim_now() as f32 / 300.0).sin() * 0.5 + 0.5) } else { 1.0 };
+                    g.dashed(r.inset(1.0), RADIUS, 2.2, 8.0, 6.0, (self.anim_now() as f32 / 45.0) % 14.0, CHAMPAGNE.faded(pulse));
+                }
+                if pad_focused {
+                    g.stroke(r.inset(-4.0), RADIUS + 4.0, 3.0, IVORY);
+                }
+
+                let skin_col = entry
+                    .rgb
+                    .map(|[cr, cg, cb]| Color::rgb(((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32)))
+                    .unwrap_or(STEEL_HI);
+                let thumb_box = Rect::new(r.x + 14.0, r.y + 14.0, 52.0, 52.0);
+                let thumb_img = crate::capture_cache::picture(entry.head_hash)
+                    .map(|p| p.img)
+                    .or_else(|| self.thumbs.as_deref().and_then(|a| a.card(entry.head_hash)));
+                if let Some(img) = thumb_img {
+                    cover_in(g, img.view(), thumb_box, 10.0, Color::rgb(0xFFFFFF).faded(fade));
+                    g.stroke(thumb_box, 10.0, 1.2, Color::rgba(0xFFFFFF, (55.0 * fade) as u8));
+                } else {
+                    let (mcx, mcy) = (r.x + 40.0, r.y + 40.0);
+                    g.circle(mcx, mcy, 22.0, skin_col.faded(fade));
+                    g.ring(mcx, mcy, 22.0, 1.5, Color::rgba(0xFFFFFF, (75.0 * fade) as u8));
+                    let light = 0.299 * skin_col.r as f32 + 0.587 * skin_col.g as f32 + 0.114 * skin_col.b as f32 > 150.0;
+                    icon(g, Icon::Face, mcx, mcy, 20.0, (if light { GRAPHITE } else { IVORY }).faded(0.85 * fade));
+                }
+
+                if loading {
+                    self.spinner(g, r.right() - 22.0, r.y + 22.0, 8.0, CHAMPAGNE);
+                } else if active {
+                    let (cx, cy) = (r.right() - 22.0, r.y + 22.0);
+                    g.circle(cx, cy, 11.0, CHAMPAGNE);
+                    icon(g, Icon::Check, cx, cy, 12.0, GRAPHITE);
+                }
+
+                g.paragraph(&entry.name, Rect::new(r.x + 76.0, r.y + 16.0, r.w - 114.0, 50.0), T_BODY - 2.0, Weight::Semibold, IVORY.faded(fade), 2);
+                let sub = if previewing {
+                    "Previewing...".to_string()
+                } else {
+                    format!("{:08X}", entry.head_hash)
+                };
+                g.text_in(
+                    &sub,
+                    Rect::new(r.x + 14.0, r.y + 72.0, r.w - 28.0, 22.0),
+                    T_CAPTION - 2.0,
+                    Weight::Regular,
+                    if previewing { CHAMPAGNE_HI } else { MIST_DIM.faded(fade) },
+                    Align::Left,
+                );
+
+                // Source & residency badges + circular skin-tone RGB swatch dot
+                let (src_lbl, src_bg, src_fg) = match entry.source {
+                    FaceSource::Story => ("Story", CHAMPAGNE.faded(0.20 * fade), CHAMPAGNE_HI.faded(fade)),
+                    FaceSource::Ambient => ("Ambient", STEEL_HI.faded(0.85 * fade), MIST.faded(fade)),
+                };
+                let (res_lbl, res_bg, res_fg) = match entry.residency {
+                    FaceResidency::Base => ("Instant", SUCCESS.faded(0.20 * fade), SUCCESS.faded(fade)),
+                    FaceResidency::Pack => ("Pack", WARNING.faded(0.20 * fade), WARNING.faded(fade)),
+                };
+                let bw1 = g.text_w(src_lbl, T_CAPTION - 2.0, Weight::Semibold) + 18.0;
+                let br1 = Rect::new(r.x + 14.0, r.y + 102.0, bw1, 26.0);
+                g.rrect(br1, 13.0, src_bg);
+                g.text_in(src_lbl, br1, T_CAPTION - 2.0, Weight::Semibold, src_fg, Align::Center);
+
+                let bw2 = g.text_w(res_lbl, T_CAPTION - 2.0, Weight::Semibold) + 18.0;
+                let br2 = Rect::new(br1.right() + 6.0, r.y + 102.0, bw2, 26.0);
+                g.rrect(br2, 13.0, res_bg);
+                g.text_in(res_lbl, br2, T_CAPTION - 2.0, Weight::Semibold, res_fg, Align::Center);
+
+                if entry.rgb.is_some() {
+                    let (dx, dy) = (r.right() - 24.0, r.y + 115.0);
+                    g.circle(dx, dy, 8.5, skin_col.faded(fade));
+                    g.ring(dx, dy, 8.5, 1.2, Color::rgba(0xFFFFFF, (95.0 * fade) as u8));
+                }
+            }
+        }
+        if self.face_filtered.is_empty() && !self.face_search.is_empty() {
+            let msg = format!("No faces match \"{}\"", self.face_search);
+            let y = geo.grid.y + FACE_CARD_H + 24.0 - self.scroll;
+            g.text_in(&msg, Rect::new(geo.grid.x, y, geo.grid.w, 32.0), T_BODY, Weight::Regular, MIST_DIM, Align::Center);
+        }
+        g.unclip();
+
+        // Scrollbar + top/bottom edge fades when scrollable
+        if geo.content_h > geo.grid.h {
+            let max = geo.content_h - geo.grid.h;
+            let fr = Rect::new(geo.grid.x - 6.0, 0.0, geo.grid.w + 12.0, 24.0);
+            if self.scroll > 0.5 {
+                g.rrect_grad(Rect::new(fr.x, geo.grid.y - 6.0, fr.w, fr.h), 0.0, SLATE.with_alpha(235), SLATE.with_alpha(0));
+            }
+            if self.scroll < max - 0.5 {
+                g.rrect_grad(Rect::new(fr.x, geo.grid.bottom() + 6.0 - fr.h, fr.w, fr.h), 0.0, SLATE.with_alpha(0), SLATE.with_alpha(235));
+            }
+            let track = Rect::new(geo.grid.right() + 6.0, geo.grid.y, 12.0, geo.grid.h);
+            g.rrect(track, 6.0, STEEL.faded(0.5));
+            let th = (geo.grid.h / geo.content_h * track.h).max(36.0);
+            let ty = track.y + (self.scroll / max).clamp(0.0, 1.0) * (track.h - th);
+            g.rrect(Rect::new(track.x, ty, 12.0, th), 6.0, MIST);
+        }
+    }
+
     /// Who the menu edits (owner 12-11): Me / Nearest NPC / Create NPC, the action buttons and one status line.
     fn draw_target_block(&self, g: &mut Gfx, l: &crate::app::CharLayout) {
         use crate::target_select as ts;
@@ -1838,7 +2169,15 @@ impl App {
                     self.focus_ring(g, Ctl::LookBtn(LookAct::PhotoSpot), *r, RADIUS);
                 }
             }
-            for (a, label) in [(LookAct::Export, "Export"), (LookAct::Import, "Import"), (LookAct::BugReport, "Bug report"), (LookAct::FullReset, "Full reset"), (LookAct::Wardrobe, "To wardrobe")] {
+            for (a, label) in [
+                (LookAct::Export, "Export"),
+                (LookAct::Import, "Import"),
+                (LookAct::BugReport, "Bug report"),
+                (LookAct::FullReset, "Full reset"),
+                (LookAct::Wardrobe, "To wardrobe"),
+                (LookAct::CopyCode, "Copy code"),
+                (LookAct::PasteCode, "Paste code"),
+            ] {
                 if let Some((_, r)) = self.geo.look_btns.iter().find(|(b, _)| *b == a) {
                     let ic = if a == LookAct::FullReset { Icon::Reset } else { Icon::Looks };
                     self.button(g, *r, label, ic, true, self.hit == Hit::Ctl(Ctl::LookBtn(a)), false);
@@ -1921,6 +2260,8 @@ impl App {
                 LookAct::Rename => self.button(g, *r, "Rename", Icon::Looks, true, hover, self.rename.is_some()),
                 LookAct::DressTarget => self.button(g, *r, "Dress target", Icon::Looks, self.saved.get(self.look_sel).is_some(), hover, false),
                 LookAct::Wardrobe => self.button(g, *r, "To wardrobe", Icon::Save, true, hover, self.ward_open),
+                LookAct::CopyCode => self.button(g, *r, "Copy code", Icon::Looks, true, hover, false),
+                LookAct::PasteCode => self.button(g, *r, "Paste code", Icon::Looks, true, hover, false),
                 LookAct::FullReset => {
                     self.button(g, *r, "Full reset", Icon::Reset, true, hover, false);
                     g.stroke(*r, RADIUS, 1.5, WARNING.faded(0.7));

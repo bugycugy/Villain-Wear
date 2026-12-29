@@ -2,11 +2,12 @@
 //! later), a studio over it, and the `Backend` the prototype runs on. Nothing here touches a real game.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use cac_core::faces::{FaceCatalog, FaceEntry, FaceResidency, FaceSource, BASE_VAR};
 use cac_core::{Appearance, Catalog, Game, GameError, Gender, Outfit, Piece, SaveGate, SaveWait, Studio, TryOnInput};
 
-use crate::backend::{Backend, CommitInfo, Controls, ControlsApi, FrameWork, HookState, View, WardrobeMode, LOOKS};
+use crate::backend::{Backend, CommitInfo, Controls, ControlsApi, FaceSwapState, FrameWork, HookState, View, WardrobeMode, LOOKS};
 
 /// Simulated frame length.
 const TICK_MS: u32 = 16;
@@ -139,11 +140,111 @@ impl ControlsApi for MockControls {
     }
 }
 
+/// In-memory Face Swap backend state for the prototype and headless UI tests.
+#[derive(Debug)]
+pub struct MockFaceSwap {
+    pub catalog: Option<Arc<FaceCatalog>>,
+    pub committed_head: Option<u32>,
+    pub preview_head: Option<u32>,
+    pub copied_npc_name: Option<String>,
+    pub loading: bool,
+    pub auto_skin_match: bool,
+    pub blocked_reason: Option<String>,
+    pub nearest_npc_result: Result<(u32, String), String>,
+    pub preview_calls: Vec<Option<u32>>,
+    pub select_calls: Vec<u32>,
+    pub restore_calls: usize,
+    pub copy_npc_calls: usize,
+    pub auto_skin_calls: Vec<bool>,
+}
+
+impl MockFaceSwap {
+    pub fn new() -> Self {
+        let catalog = Arc::new(Self::default_catalog());
+        Self {
+            catalog: Some(catalog),
+            committed_head: None,
+            preview_head: None,
+            copied_npc_name: None,
+            loading: false,
+            auto_skin_match: true,
+            blocked_reason: None,
+            nearest_npc_result: Ok((0x5D78_8B20, "Beach Woman 01".to_string())),
+            preview_calls: Vec::new(),
+            select_calls: Vec::new(),
+            restore_calls: 0,
+            copy_npc_calls: 0,
+            auto_skin_calls: Vec::new(),
+        }
+    }
+
+    pub fn default_catalog() -> FaceCatalog {
+        let entry = |head_hash: u32, name: &str, gender: Gender, source: FaceSource, residency: FaceResidency, owner: u64, brightness: u8, rgb: [u8; 3]| FaceEntry {
+            head_hash,
+            head_var: BASE_VAR,
+            name: name.to_string(),
+            gender,
+            source,
+            residency,
+            owner_model_key: owner,
+            face_part: None,
+            teeth: None,
+            skintone: None,
+            brightness: Some(brightness),
+            rgb: Some(rgb),
+            preview_key: format!("face:{head_hash:08x}"),
+        };
+        FaceCatalog::from_entries(vec![
+            entry(0x5D78_8B10, "Mandy", Gender::Female, FaceSource::Story, FaceResidency::Pack, 0x1111_0001, 184, [0xD8, 0xA9, 0x8A]),
+            entry(0x5D78_8B11, "Vicki", Gender::Female, FaceSource::Story, FaceResidency::Pack, 0x1111_0002, 198, [0xE4, 0xBC, 0x9E]),
+            entry(0x5D78_8B12, "Rosa", Gender::Female, FaceSource::Story, FaceResidency::Pack, 0x1111_0003, 152, [0xB9, 0x84, 0x62]),
+            entry(0x5D78_8B13, "Elena", Gender::Female, FaceSource::Story, FaceResidency::Base, 0, 176, [0xCE, 0x9D, 0x7D]),
+            entry(0x5D78_8B20, "Beach Woman 01", Gender::Female, FaceSource::Ambient, FaceResidency::Base, 0, 170, [0xC9, 0x97, 0x76]),
+            entry(0x5D78_8B21, "Club Guest 02", Gender::Female, FaceSource::Ambient, FaceResidency::Base, 0, 134, [0x9E, 0x6C, 0x4E]),
+            entry(0x5D78_8B22, "Downtown Runner 03", Gender::Female, FaceSource::Ambient, FaceResidency::Base, 0, 206, [0xEC, 0xC6, 0xAC]),
+            entry(0x5D78_8B23, "Ocean Drive 04", Gender::Female, FaceSource::Ambient, FaceResidency::Base, 0, 160, [0xBF, 0x8B, 0x6B]),
+            entry(0x6E89_9C10, "Raul", Gender::Male, FaceSource::Story, FaceResidency::Pack, 0x2222_0001, 148, [0xB3, 0x7E, 0x5D]),
+            entry(0x6E89_9C11, "Brian", Gender::Male, FaceSource::Story, FaceResidency::Pack, 0x2222_0002, 188, [0xDC, 0xB0, 0x91]),
+            entry(0x6E89_9C12, "Cal", Gender::Male, FaceSource::Story, FaceResidency::Pack, 0x2222_0003, 166, [0xC6, 0x94, 0x74]),
+            entry(0x6E89_9C13, "Marco", Gender::Male, FaceSource::Story, FaceResidency::Base, 0, 172, [0xCB, 0x9A, 0x79]),
+            entry(0x6E89_9C20, "Ambient Male 01", Gender::Male, FaceSource::Ambient, FaceResidency::Base, 0, 150, [0xC1, 0x90, 0x70]),
+            entry(0x6E89_9C21, "Lifeguard 02", Gender::Male, FaceSource::Ambient, FaceResidency::Base, 0, 180, [0xD4, 0xA4, 0x84]),
+            entry(0x6E89_9C22, "Dock Worker 03", Gender::Male, FaceSource::Ambient, FaceResidency::Base, 0, 128, [0x95, 0x64, 0x47]),
+        ])
+    }
+
+    pub fn state(&self) -> FaceSwapState {
+        let active_head = self.preview_head.or(self.committed_head);
+        let active_name = active_head.map(|h| {
+            self.catalog
+                .as_deref()
+                .and_then(|c| c.by_head(h))
+                .map(|e| e.name.clone())
+                .or_else(|| self.copied_npc_name.clone())
+                .unwrap_or_else(|| format!("Face {h:08X}"))
+        });
+        FaceSwapState {
+            active_head,
+            active_name,
+            loading: self.loading,
+            auto_skin_match: self.auto_skin_match,
+            blocked_reason: self.blocked_reason.clone(),
+        }
+    }
+}
+
+impl Default for MockFaceSwap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct MockBackend {
     controls: Box<dyn ControlsApi>,
     catalog: Arc<Catalog>,
     studio: Studio,
     game: MockGame,
+    face_swap: Arc<Mutex<MockFaceSwap>>,
     now_ms: u64,
     acc_ms: u32,
 }
@@ -168,6 +269,7 @@ impl MockBackend {
             studio: Studio::new(catalog.clone(), look),
             game: MockGame::new(pieces, body),
             catalog,
+            face_swap: Arc::new(Mutex::new(MockFaceSwap::new())),
             now_ms: 0,
             acc_ms: 0,
         }
@@ -177,6 +279,17 @@ impl MockBackend {
     pub fn with_controls(mut self, controls: Box<dyn ControlsApi>) -> MockBackend {
         self.controls = controls;
         self
+    }
+
+    /// Supplies a shared `MockFaceSwap` handle for headless tests.
+    pub fn with_face_swap(mut self, face_swap: Arc<Mutex<MockFaceSwap>>) -> MockBackend {
+        self.face_swap = face_swap;
+        self
+    }
+
+    /// Shared handle to this mock backend's in-memory Face Swap state.
+    pub fn face_swap_handle(&self) -> Arc<Mutex<MockFaceSwap>> {
+        self.face_swap.clone()
     }
 
     pub fn game_mut(&mut self) -> &mut MockGame {
@@ -236,5 +349,58 @@ impl Backend for MockBackend {
             self.game.clock += 1;
             self.studio.frame(&mut self.game, self.now_ms);
         }
+    }
+
+    fn face_catalog(&self) -> Option<Arc<FaceCatalog>> {
+        self.face_swap.lock().unwrap().catalog.clone()
+    }
+
+    fn face_swap_state(&self) -> FaceSwapState {
+        self.face_swap.lock().unwrap().state()
+    }
+
+    fn preview_face(&mut self, head_hash: Option<u32>) {
+        let mut fs = self.face_swap.lock().unwrap();
+        fs.preview_calls.push(head_hash);
+        fs.preview_head = head_hash;
+    }
+
+    fn select_face(&mut self, head_hash: u32) {
+        let mut fs = self.face_swap.lock().unwrap();
+        fs.select_calls.push(head_hash);
+        fs.committed_head = Some(head_hash);
+        fs.preview_head = None;
+        fs.copied_npc_name = None;
+    }
+
+    fn restore_stock_face(&mut self) {
+        let mut fs = self.face_swap.lock().unwrap();
+        fs.restore_calls += 1;
+        fs.committed_head = None;
+        fs.preview_head = None;
+        fs.copied_npc_name = None;
+    }
+
+    fn copy_nearest_npc_face(&mut self) -> Result<String, String> {
+        let mut fs = self.face_swap.lock().unwrap();
+        fs.copy_npc_calls += 1;
+        if let Some(reason) = &fs.blocked_reason {
+            return Err(reason.clone());
+        }
+        match fs.nearest_npc_result.clone() {
+            Ok((head, name)) => {
+                fs.committed_head = Some(head);
+                fs.preview_head = None;
+                fs.copied_npc_name = Some(name.clone());
+                Ok(format!("Copied face from {name}"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set_face_auto_skin(&mut self, on: bool) {
+        let mut fs = self.face_swap.lock().unwrap();
+        fs.auto_skin_calls.push(on);
+        fs.auto_skin_match = on;
     }
 }

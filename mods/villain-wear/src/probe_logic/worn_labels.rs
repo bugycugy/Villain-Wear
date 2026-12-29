@@ -48,8 +48,20 @@ pub const MODEL_ANATOMY_SLOTS: [u32; 32] = [
 ];
 
 /// Returns `true` if `item`'s known engine slot (`COPY_SLOTS` or `people_slots::learned_slot`)
-/// is a character-model anatomy slot (`MODEL_ANATOMY_SLOTS`).
+/// is a character-model anatomy slot (`MODEL_ANATOMY_SLOTS`), excluding wearable catalog items
+/// (such as Coveralls/Unitards, Rompers, Leggings, Bike Shorts, Racerback Tops, and Nails that
+/// share `fullbody`, `basetops`, `basebottoms`, or `fingernails` engine slots).
 pub fn is_model_anatomy_piece(item: u32) -> bool {
+    let card = crate::add_items_logic::base_card_of(item);
+    if crate::add_items_logic::is_garment_item(item)
+        || crate::catalog().is_some_and(|c| {
+            c.get(item)
+                .or_else(|| (card != item).then(|| c.get(card)).flatten())
+                .is_some_and(|it| it.category != PEOPLES_PIECES)
+        })
+    {
+        return false;
+    }
     let slot = COPY_SLOTS
         .try_lock()
         .ok()

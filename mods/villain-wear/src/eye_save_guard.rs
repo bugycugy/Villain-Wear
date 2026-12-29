@@ -9,7 +9,7 @@
 //! Shared by both PengVIn (Linux) and Windows builds. The hook runs on the game's save thread:
 //! zero mutexes, zero heap allocations, and zero logging inside `save_outfits_hook`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::add_items_logic as al;
 
@@ -24,9 +24,32 @@ pub(crate) const PROLOGUE_SAVE_OUTFITS: [u8; 19] = [
 ];
 
 const LUCIA_ID: u32 = 0xd058_819f;
-const LUCIA_OWN_EYE: u32 = 0x9b09_8d4e;
-const JASON_OWN_EYE: u32 = 0x9035_5d25;
-const BASE_VAR: u32 = 0x44e2_1c90;
+const JASON_ID: u32 = 0x072b_3ff4;
+const LUCIA_OWN_HEAD: u32 = cac_core::faces::LUCIA_HEAD;
+const JASON_OWN_HEAD: u32 = cac_core::faces::JASON_HEAD;
+const LUCIA_OWN_EYE: u32 = cac_core::faces::LUCIA_FACE;
+const JASON_OWN_EYE: u32 = cac_core::faces::JASON_FACE;
+const LUCIA_OWN_TEETH: u32 = cac_core::faces::LUCIA_TEETH;
+const JASON_OWN_TEETH: u32 = cac_core::faces::JASON_TEETH;
+const BASE_VAR: u32 = cac_core::faces::BASE_VAR;
+
+/// Lock-free active non-stock swapped face pieces per lead (`0` = Lucia, `1` = Jason; `0` = none).
+/// Read on the game's save thread inside `clean_save_copy` with zero mutexes and zero allocations.
+pub(crate) static SWAPPED_HEAD: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+pub(crate) static SWAPPED_FACE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+pub(crate) static SWAPPED_TEETH: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Publishes active non-stock Face Swap hashes for lead `who` (`0` = Lucia, `1` = Jason).
+/// Pass `0` for any unswapped piece.
+pub(crate) fn set_swapped_face(who: usize, head: u32, face: u32, teeth: u32) {
+    if who >= 2 {
+        return;
+    }
+    let (stock_head, stock_face, stock_teeth) = cac_core::faces::stock_lead_face(who == 0);
+    SWAPPED_HEAD[who].store(if head == stock_head { 0 } else { head }, Release);
+    SWAPPED_FACE[who].store(if face == stock_face { 0 } else { face }, Release);
+    SWAPPED_TEETH[who].store(if teeth == stock_teeth { 0 } else { teeth }, Release);
+}
 
 /// Modmee 0.43.7 `core/own_eyes.hpp` synthetic eye ID range (`FIRST + slot * STEP`, 64 slots).
 const MODMEE_EYE_FIRST: u32 = 0x4d4a_4501;
@@ -82,19 +105,47 @@ unsafe fn read_unaligned_at<T: Copy>(at: usize) -> T {
     unsafe { std::ptr::read_unaligned(at as *const T) }
 }
 
-/// Replaces every synthetic eye in `list[..n]` with `(stock_eye, BASE_VAR)` once, deduplicating if
-/// `stock_eye` is already present. Returns the new length (`<= n`).
-fn hide_eyes(list: &mut [Pair], n: usize, stock_eye: u32) -> usize {
-    let mut has_own = list[..n].iter().any(|p| p.h == stock_eye);
+/// Replaces every synthetic eye and any active non-stock swapped head/face/teeth in `list[..n]`
+/// with the protagonist's stock `(item, BASE_VAR)` once each, deduplicating if already present.
+/// Returns the new length (`<= n`). Zero allocations, zero locks.
+#[allow(clippy::too_many_arguments)]
+fn scrub_outfit_pairs(
+    list: &mut [Pair],
+    n: usize,
+    stock_eye: u32,
+    swapped_head: u32,
+    stock_head: u32,
+    swapped_face: u32,
+    stock_face: u32,
+    swapped_teeth: u32,
+    stock_teeth: u32,
+) -> usize {
+    let mut has_own_eye = list[..n].iter().any(|p| p.h == stock_eye);
+    let mut has_own_head = stock_head != 0 && list[..n].iter().any(|p| p.h == stock_head);
+    let mut has_own_teeth = stock_teeth != 0 && list[..n].iter().any(|p| p.h == stock_teeth);
     let mut w = 0usize;
     for i in 0..n {
         let mut x = list[i];
-        if is_synthetic_eye(x.h) {
-            if has_own {
+        if is_synthetic_eye(x.h) || (swapped_face != 0 && x.h == swapped_face) {
+            if has_own_eye {
                 continue;
             }
-            has_own = true;
-            x.h = stock_eye;
+            has_own_eye = true;
+            x.h = if stock_face != 0 { stock_face } else { stock_eye };
+            x.v = BASE_VAR;
+        } else if swapped_head != 0 && x.h == swapped_head {
+            if has_own_head {
+                continue;
+            }
+            has_own_head = true;
+            x.h = stock_head;
+            x.v = BASE_VAR;
+        } else if swapped_teeth != 0 && x.h == swapped_teeth {
+            if has_own_teeth {
+                continue;
+            }
+            has_own_teeth = true;
+            x.h = stock_teeth;
             x.v = BASE_VAR;
         }
         list[w] = x;
@@ -104,7 +155,8 @@ fn hide_eyes(list: &mut [Pair], n: usize, stock_eye: u32) -> usize {
 }
 
 /// Walks the game's private save copy at `self_ptr` (1.0.2.1 layout from Modmee `core/own_eyes_save.hpp`),
-/// rewriting any synthetic eye piece back to the character's stock eye. Stack-only, lock-free, no allocation.
+/// rewriting any synthetic eye piece and any active non-stock swapped head/face/teeth back to the
+/// protagonist's stock piece. Stack-only, lock-free, no allocation.
 unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
     let mut out = Cleaned::default();
     if !sane(self_ptr, 8) {
@@ -131,6 +183,25 @@ unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
             continue;
         }
         let stock_eye = if who == LUCIA_ID { LUCIA_OWN_EYE } else { JASON_OWN_EYE };
+        let (swapped_head, stock_head, swapped_face, stock_face, swapped_teeth, stock_teeth) = match who {
+            LUCIA_ID => (
+                SWAPPED_HEAD[0].load(Acquire),
+                LUCIA_OWN_HEAD,
+                SWAPPED_FACE[0].load(Acquire),
+                LUCIA_OWN_EYE,
+                SWAPPED_TEETH[0].load(Acquire),
+                LUCIA_OWN_TEETH,
+            ),
+            JASON_ID => (
+                SWAPPED_HEAD[1].load(Acquire),
+                JASON_OWN_HEAD,
+                SWAPPED_FACE[1].load(Acquire),
+                JASON_OWN_EYE,
+                SWAPPED_TEETH[1].load(Acquire),
+                JASON_OWN_TEETH,
+            ),
+            _ => (0, 0, 0, 0, 0, 0),
+        };
         for k in 0..outfits {
             let Some(outfit) = (k as usize).checked_mul(OUTFIT_STRIDE).and_then(|o| outfit0.checked_add(o)) else {
                 out.odd = true;
@@ -151,14 +222,28 @@ unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
             unsafe { std::ptr::copy_nonoverlapping(pairs as *const Pair, buf.as_mut_ptr(), n) };
             let mut found = 0u32;
             for p in &buf[..n] {
-                if is_synthetic_eye(p.h) {
+                if is_synthetic_eye(p.h)
+                    || (swapped_head != 0 && p.h == swapped_head)
+                    || (swapped_face != 0 && p.h == swapped_face)
+                    || (swapped_teeth != 0 && p.h == swapped_teeth)
+                {
                     found += 1;
                 }
             }
             if found == 0 {
                 continue;
             }
-            let new_n = hide_eyes(&mut buf, n, stock_eye);
+            let new_n = scrub_outfit_pairs(
+                &mut buf,
+                n,
+                stock_eye,
+                swapped_head,
+                stock_head,
+                swapped_face,
+                stock_face,
+                swapped_teeth,
+                stock_teeth,
+            );
             unsafe {
                 std::ptr::copy_nonoverlapping(buf.as_ptr(), pairs as *mut Pair, new_n);
                 std::ptr::write_unaligned((outfit + 0x0c) as *mut u32, new_n as u32);
@@ -509,5 +594,65 @@ mod tests {
         assert_eq!(cleaned.outfits, 0);
         assert_eq!(cleaned.ours, 0);
         assert_eq!(pairs[0].h, 0xfffb_00c0, "corrupt outfits must never be mutated");
+    }
+
+    #[test]
+    fn clean_save_copy_scrubs_swapped_head_face_and_teeth_to_stock_and_dedups() {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        const MANDY_HEAD: u32 = 0x5d78_8b10;
+        const MANDY_FACE: u32 = 0x9342_c964;
+        const MANDY_TEETH: u32 = 0x7777_8888;
+        const NPC_HEAD_M: u32 = 0x0014_ef91;
+        set_swapped_face(0, MANDY_HEAD, MANDY_FACE, MANDY_TEETH);
+        set_swapped_face(1, NPC_HEAD_M, 0, 0);
+
+        let mut lucia_pairs = Box::new([
+            Pair { h: 0x492e_ee75, v: BASE_VAR },
+            Pair { h: MANDY_HEAD, v: 0x1111_2222 },
+            Pair { h: MANDY_FACE, v: 0x3333_4444 },
+            Pair { h: MANDY_TEETH, v: 0x5555_6666 },
+        ]);
+        let mut jason_pairs = Box::new([
+            Pair { h: JASON_OWN_HEAD, v: BASE_VAR },
+            Pair { h: NPC_HEAD_M, v: BASE_VAR },
+            Pair { h: 0xfffb_00c0, v: BASE_VAR },
+        ]);
+        let mut lucia_outfits = Box::new([make_outfit(&mut *lucia_pairs, 4, 4)]);
+        let mut jason_outfits = Box::new([make_outfit(&mut *jason_pairs, 3, 3)]);
+        let mut records = Box::new([
+            make_record(LUCIA_ID, &mut *lucia_outfits),
+            make_record(JASON_ID, &mut *jason_outfits),
+        ]);
+        let save = Box::new(FakeSave {
+            pad0: [0; 0x10],
+            records: records.as_mut_ptr() as usize,
+            count: records.len() as u16,
+            pad1: [0; 6],
+        });
+
+        let cleaned = unsafe { clean_save_copy(&*save as *const FakeSave as usize) };
+        set_swapped_face(0, 0, 0, 0);
+        set_swapped_face(1, 0, 0, 0);
+
+        assert!(!cleaned.odd);
+        assert_eq!(cleaned.outfits, 2);
+        assert_eq!(cleaned.ours, 5);
+        assert_eq!(lucia_outfits[0].count, 4);
+        assert_eq!(
+            *lucia_pairs,
+            [
+                Pair { h: 0x492e_ee75, v: BASE_VAR },
+                Pair { h: LUCIA_OWN_HEAD, v: BASE_VAR },
+                Pair { h: LUCIA_OWN_EYE, v: BASE_VAR },
+                Pair { h: LUCIA_OWN_TEETH, v: BASE_VAR },
+            ]
+        );
+        // Jason already had JASON_OWN_HEAD -> NPC_HEAD_M deduplicated out, synthetic eye scrubbed to stock.
+        assert_eq!(jason_outfits[0].count, 2);
+        assert_eq!(
+            &jason_pairs[..2],
+            &[Pair { h: JASON_OWN_HEAD, v: BASE_VAR }, Pair { h: JASON_OWN_EYE, v: BASE_VAR }]
+        );
     }
 }

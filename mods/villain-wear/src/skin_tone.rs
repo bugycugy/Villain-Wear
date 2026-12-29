@@ -115,12 +115,13 @@ fn site_is(base: usize, rva: usize, want: &[u8]) -> bool {
     let mut b = [0u8; 32];
     debug_assert!(want.len() <= b.len());
     let slice = &mut b[..want.len()];
-    crate::mem::bytes(base + rva, slice) && slice == want
+    crate::hook::original_bytes(base + rva, slice) && slice == want
 }
 
 fn sort_site_ok(base: usize) -> bool {
     let mut b = [0u8; SORT_PROLOGUE.len()];
-    crate::mem::bytes(base + RVA_SORT, &mut b) && crate::hook::call_site_ok(&b, &SORT_PROLOGUE)
+    (crate::hook::original_bytes(base + RVA_SORT, &mut b) && b == SORT_PROLOGUE)
+        || (crate::mem::bytes(base + RVA_SORT, &mut b) && crate::hook::call_site_ok(&b, &SORT_PROLOGUE))
 }
 
 // ---------------------------------------------------------------------------------------------- the game's table
@@ -904,6 +905,13 @@ const MATCH_MS: u64 = 500;
 static RELOAD: AtomicBool = AtomicBool::new(false);
 /// The menu was opened: set up our presets and the hook now, so the first tone picked applies without a pause.
 static PREPARE: AtomicBool = AtomicBool::new(false);
+/// Set by `notify_face_swap()` so `match_leads()` re-runs immediately on the next tick without waiting 500 ms.
+static FACE_SWAP_NOTIFY: AtomicBool = AtomicBool::new(false);
+
+/// Wakes `skin_tone::tick()` so `match_leads()` recomputes and rebuilds skin match immediately on the next frame.
+pub fn notify_face_swap() {
+    FACE_SWAP_NOTIFY.store(true, Release);
+}
 
 fn model_of(ped: usize) -> Option<u64> {
     crate::mem::u64(rd(ped + PED_RECORD)? + REC_MODEL_KEY).filter(|k| *k != 0)
@@ -919,10 +927,12 @@ fn read_file(model: u64) -> (sk::Values, usize) {
 const HEAD_SLOTS: [u32; 3] = [0x378A_D10C, 0xC43C_D230, 0x6132_6BC9];
 
 /// Works out the skin match of each lead from what they wear now (`target`: the ped edited or played, before another of
-/// the same model). Match sliders set by hand win (`want_of`).
+/// the same model). Match sliders set by hand win (`want_of`). Active Face Swaps supply their catalog brightness hint
+/// and drive body-follows-head automatically when `face_swap::is_auto_skin_match()` is enabled.
 fn match_leads(base: usize, st: &mut St, target: usize) {
     let peds = crate::preview_copy::live_peds_with_models(base);
-    for model in [cac_core::LUCIA_KEY, cac_core::JASON_KEY] {
+    let auto_skin_match = crate::face_swap::is_auto_skin_match();
+    for (lead_idx, model) in [(0usize, cac_core::LUCIA_KEY), (1usize, cac_core::JASON_KEY)] {
         let of_model = || peds.iter().filter(|p| p.1 == model).map(|p| p.0);
         let Some(ped) = of_model().find(|p| *p == target).or_else(|| of_model().next()) else { continue };
         let values = *st.wanted.entry(model).or_insert_with(|| read_file(model).0);
@@ -934,12 +944,39 @@ fn match_leads(base: usize, st: &mut St, target: usize) {
         if head == 0 || upper.is_none() {
             continue; // between two outfits, or not a body this can tell: what it was stays
         }
-        let Some(looks) = crate::pswap::wears::looks_with(head) else { continue };
-        let seen = vec![head, upper.unwrap_or(0), lower.unwrap_or(0), values.direction() as u32, values.gain() as u32, looks.len() as u32];
+        let active_fs = crate::face_swap::active_for(lead_idx);
+        let fs_on_head = active_fs.as_ref().is_some_and(|s| s.head.0 == head);
+        let hint = active_fs.as_ref().filter(|s| s.head.0 == head).and_then(|s| s.brightness);
+        let looks = match crate::pswap::wears::looks_with(head) {
+            Some(l) => l,
+            None if hint.is_some() => Vec::new(),
+            None => continue,
+        };
+        let (to_body, gain) = if fs_on_head {
+            if auto_skin_match {
+                // Body follows head (`to_body = false`) unless the user explicitly selected head-follows-body (dir == 2).
+                let g = if values.gain() > 0 { values.gain() } else { 100 };
+                (values.direction() == 2, g)
+            } else {
+                (values.direction() == 2, 0)
+            }
+        } else {
+            (values.direction() == 2, values.gain())
+        };
+        let seen = vec![
+            head,
+            upper.unwrap_or(0),
+            lower.unwrap_or(0),
+            u32::from(to_body),
+            gain as u32,
+            looks.len() as u32,
+            u32::from(hint.unwrap_or(0)),
+            u32::from(auto_skin_match),
+        ];
         if st.matched.get(&model).is_some_and(|m| m.0 == seen) {
             continue;
         }
-        let z = crate::skin_match_logic::amounts(&items, head, &looks, values.direction() == 2, values.gain());
+        let z = crate::skin_match_logic::amounts_with_hint(&items, head, hint, &looks, to_body, gain);
         if st.matched.get(&model).map_or([0; 3], |m| m.1) != z {
             note("match", &format!("model {model:#x} head {head:08x} torso {:08x} legs {:08x}: head {:+}, upper body {:+}, lower body {:+}", seen[1], seen[2], z[0], z[1], z[2]));
             st.dirty_at = Some(crate::preview_copy::now_ms());
@@ -1107,8 +1144,7 @@ fn install(base: usize) -> Result<(), String> {
         return Ok(());
     }
     let entry = base + RVA_SORT;
-    let mut live = [0u8; SORT_PROLOGUE.len()];
-    if !crate::mem::bytes(entry, &mut live) || !crate::hook::call_site_ok(&live, &SORT_PROLOGUE) {
+    if !sort_site_ok(base) {
         return Err("the skin sorter is not what this build expects (unknown entry bytes)".into());
     }
     register(base)?;
@@ -1119,6 +1155,9 @@ fn install(base: usize) -> Result<(), String> {
         HOOKED.store(true, Release);
         note("hook", &format!("in place at {entry:#x} (in the host's detour chain)"));
         return Ok(());
+    }
+    if crate::hook::host_has_detours() {
+        return Err(format!("skin_sorter_hook: detour chain refused at {entry:#x}; leaving entry untouched"));
     }
     let (patch, chained) = crate::hook::hook_entry_chainable(entry, &SORT_PROLOGUE, sorter_entered, "skin_sorter_hook")?;
     match crate::hook::write_live(std::slice::from_ref(&patch)) {
@@ -1357,7 +1396,12 @@ pub fn tick() {
         return;
     }
     let now = crate::preview_copy::now_ms();
-    if now < st.next_at {
+    let fs_woke = FACE_SWAP_NOTIFY.swap(false, AcqRel);
+    if fs_woke {
+        st.match_at = 0;
+        st.busy_until = 0;
+        st.dirty_at = Some(now);
+    } else if now < st.next_at {
         drop(guard);
         wet_tick(base);
         return;

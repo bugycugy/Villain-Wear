@@ -33,8 +33,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "recolor_fur", "recolor_fur_hold_ms", "recolor_fur_index", "recolor_fur_items", "recolor_fur_zones",
     "recolor_item", "recolor_layer", "recolor_rgba", "recolor_test", "restore_key", "save_key", "script_host",
     "script_host_skip", "section_cam", "section_cam_key", "shop_cam_log", "show_fur_tab", "show_garment_studio", "skin_tone",
-    "story_body_repair", "story_jason_moves", "story_lucia_moves", "story_swap_places", "strand_zones",
-    "studio_adapter", "studio_key", "studio_lights", "studio_pad", "studio_portrait", "studio_ui", "takeover_cycle_s",
+    "story_body_repair", "story_clean_npc", "story_jason_moves", "story_lucia_moves", "story_swap_places", "strand_zones",
+    "studio_adapter", "studio_key", "studio_lighting", "studio_lights", "studio_pad", "studio_portrait", "studio_ui", "takeover_cycle_s",
     "takeover_items", "test_suite", "test_suite_delay_s", "texture_override", "tint_test", "tint_test_value",
     "tint_test_view", "truekeys_compat", "walk_style", "world_freeze", "world_freeze_time_scale",
 ];

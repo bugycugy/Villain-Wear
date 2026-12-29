@@ -1045,6 +1045,9 @@ pub fn parlor_cover_known() -> bool {
 mod tests {
     #[test]
     fn hair_from_another_character_asks_for_its_pack_with_the_menu_closed() {
+        let _fg = crate::face_swap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bg = crate::body_mesh::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::take_needed();
         const KARIMS_HAIR: u32 = 0x7b48_6ede;
         assert!(super::any_loading(&[KARIMS_HAIR]), "not in: it is waited for");
         super::note_needed([KARIMS_HAIR, 1, KARIMS_HAIR]);

@@ -129,7 +129,11 @@ fn draw_buttons(g: &mut Gfx, r: Rect, shown: &str) {
         g.rrect(b, RADIUS, STEEL_HI);
         g.text_in(label, b, T_SECTION, Weight::Semibold, CHAMPAGNE, Align::Center);
     }
-    g.text_in(shown, Rect::new(m.right(), m.y, VAL_W, m.h), T_BODY, Weight::Semibold, IVORY, Align::Center);
+    let font = [T_BODY, T_CAPTION + 1.0, T_CAPTION - 1.0, T_CAPTION - 2.5]
+        .into_iter()
+        .find(|&sz| g.text_w(shown, sz, Weight::Semibold) <= VAL_W - 4.0)
+        .unwrap_or(T_CAPTION - 2.5);
+    g.text_in(shown, Rect::new(m.right(), m.y, VAL_W, m.h), font, Weight::Semibold, IVORY, Align::Center);
 }
 
 /// One key's row: its label and help, then the key on a button; while it waits for a new key, how to answer.
@@ -175,12 +179,15 @@ pub fn stepper_click(r: Rect, x: f32, y: f32) -> Option<i32> {
     }
 }
 
-/// The options the Character tab shows, in order: Keep Wear look first, then Swap places and each lead's fighting moves
-/// while the built-in Protagonist Swap runs, then Keep It On and Match Body.
+/// The options the Character tab shows, in order: Keep Wear look first, then the built-in Protagonist Swap's
+/// Story options (Swap places, each lead's fighting moves, Clean story NPC) while it runs, then Keep It On and Match Body.
 pub fn character_options() -> Vec<usize> {
     let story = ms::lock().story;
     let mut out = vec![ms::KEEP_WEAR_LOOK];
-    out.extend((0..DEFS.len()).filter(|i| *i != ms::KEEP_WEAR_LOOK && ms::is_character_option(*i) && (story || !ms::is_story(*i))));
+    if story {
+        out.extend((0..DEFS.len()).filter(|i| ms::is_story(*i)));
+    }
+    out.extend((0..DEFS.len()).filter(|i| *i != ms::KEEP_WEAR_LOOK && ms::is_character_option(*i) && !ms::is_story(*i)));
     out
 }
 
@@ -480,8 +487,9 @@ mod tests {
         assert_eq!(character_options(), vec![ms::KEEP_WEAR_LOOK, ms::KEEP_IT_ON, ms::MATCH_BODY]);
         ms::show_story(true, [0, 2]);
         assert!(has());
+        assert!(character_options().contains(&ms::STORY_CLEAN_NPC));
         assert!(ms::snapshot().0.on(ms::STORY_SWAP_PLACES));
-        assert_eq!(character_options().len(), 6);
+        assert_eq!(character_options().len(), 7);
         for i in character_options() {
             assert!(!SettingsPanel::new().rows().contains(&Row::Opt(i)), "option {i} is not on the Settings page");
         }

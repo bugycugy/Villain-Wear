@@ -135,6 +135,60 @@ pub fn import(catalog: &Catalog) -> (Vec<(String, Appearance, Option<Gender>)>, 
     (out, notes)
 }
 
+/// Encodes a look into a compact 1-line `VW1:...` clipboard share code.
+/// Add-on pieces and add-on tone files are strictly stripped (never embedded in share codes).
+pub fn export_share_code(name: &str, look: &Appearance, female: Option<bool>) -> cac_core::share_code::EncodedShareCode {
+    let who = match female {
+        Some(true) => Who::Lucia,
+        Some(false) => Who::Jason,
+        None => Who::Person,
+    };
+    let c = Character { name: name.to_string(), who, female, look: look.clone(), addon: Vec::new() };
+    let encoded = cac_core::share_code::encode_share_code(&c, is_addon_piece);
+    log(&format!(
+        "characters: share code encoded for '{}' ({} chars, stripped_addons={})",
+        name,
+        encoded.code.len(),
+        encoded.stripped_addons
+    ));
+    encoded
+}
+
+/// Decoded character look from a 1-line `VW1:...` clipboard share code.
+#[derive(Clone, Debug)]
+pub struct ImportedShareCode {
+    pub name: String,
+    pub look: Appearance,
+    pub lead: Option<Gender>,
+    pub skipped: usize,
+    pub dropped: usize,
+}
+
+/// Decodes a 1-line `VW1:...` clipboard share code against `catalog`.
+/// Never calls `file_addon_lines` (share codes forbid add-on blocks).
+pub fn import_share_code(code: &str, catalog: &Catalog) -> Result<ImportedShareCode, String> {
+    let imported = cac_core::share_code::decode_share_code(code, |i| catalog.get(i).is_some())
+        .map_err(|e| e.to_string())?;
+    let lead = imported.character.lead();
+    let skipped = imported.skipped.len();
+    let dropped = imported.dropped;
+    log(&format!(
+        "characters: share code decoded '{}' for {:?} ({} pieces, {} missing pieces skipped, {} lines dropped)",
+        imported.character.name,
+        lead,
+        imported.character.look.outfit.len(),
+        skipped,
+        dropped
+    ));
+    Ok(ImportedShareCode {
+        name: imported.character.name,
+        look: imported.character.look,
+        lead,
+        skipped,
+        dropped,
+    })
+}
+
 /// The game's tint palettes for the Fur tab's zone colours: villain-wear-fur-palette.tsv beside the DLL (built
 /// locally by tools/furmat/tint_palettes.py --menu from the user's own files). Missing or unreadable: empty table.
 pub fn fur_palettes() -> cac_core::fur_palette::PaletteTable {
@@ -225,5 +279,38 @@ fn file_addon_lines(file: &str, lines: &[String]) {
     }
     if added > 0 {
         log(&format!("characters: {file}: {added} add-on tone lines filed (none replaced)"));
+    }
+}
+
+#[cfg(test)]
+mod share_code_tests {
+    use super::*;
+    use cac_core::{Outfit, Piece};
+
+    #[test]
+    fn share_code_round_trips_strips_addons_and_reports_unknown_pieces() {
+        let cat = Catalog::from_tsv("11110001\tF\tShirts\tTee\tBlack\tkerosene\n").unwrap();
+        let mut look = Appearance::new();
+        look.outfit = Outfit::from_pieces([
+            Piece { item: 0x1111_0001, pack: 0x44e2_1c90 },
+            Piece { item: 0x9999_0001, pack: 0x44e2_1c90 },
+            // Synthetic added/garment pieces must be stripped by `is_addon_piece`.
+            Piece { item: crate::add_items_logic::ADDED_FIRST, pack: 0x44e2_1c90 },
+            Piece { item: crate::add_items_logic::GARMENT_FIRST, pack: 0x44e2_1c90 },
+        ]);
+        look.garment_dyes.push((0x1111_0001, [0x22, 0x88, 0xcc]));
+
+        let enc = export_share_code("Beach Day", &look, Some(true));
+        assert!(enc.stripped_addons, "added/addon piece stripped");
+        assert!(enc.code.starts_with(cac_core::share_code::PREFIX));
+
+        let dec = import_share_code(&enc.code, &cat).expect("valid code imports");
+        assert_eq!(dec.name, "Beach Day");
+        assert_eq!(dec.lead, Some(Gender::Female));
+        assert_eq!(dec.skipped, 1, "unknown catalog piece reported as skipped");
+        assert_eq!(dec.look.outfit.pieces(), &[Piece { item: 0x1111_0001, pack: 0x44e2_1c90 }]);
+        assert_eq!(dec.look.garment_dyes, vec![(0x1111_0001, [0x22, 0x88, 0xcc])]);
+
+        assert!(import_share_code("not a share code", &cat).is_err());
     }
 }

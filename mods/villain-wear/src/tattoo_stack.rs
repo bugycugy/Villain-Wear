@@ -19,6 +19,8 @@ static STACKED: AtomicU64 = AtomicU64::new(0);
 static UNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 static PATCH: Mutex<Option<Patch>> = Mutex::new(None);
+static LINK: Mutex<Option<u64>> = Mutex::new(None);
+static TAKES_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 struct BusyGuard;
 impl Drop for BusyGuard {
@@ -64,21 +66,39 @@ pub fn place_early(game: usize) {
         return crate::log("tattoo stack: not the title build this knows, one tattoo per place");
     }
     BASE.store(game, Release);
-    let placed = hook::hook_entry_skippable(game + RVA_TAKES, &TAKES_PROLOGUE, takes_asked, "tattoo stack: places taken")
-        .and_then(|p| hook::write_live(std::slice::from_ref(&p)).map(|_| p).map_err(|e| e.reason.to_string()));
-    match placed {
-        Ok(p) => {
-            if let Ok(mut g) = PATCH.lock() {
-                *g = Some(p);
+    if hook::host_has_detours() {
+        match hook::join_chain_skippable(game + RVA_TAKES, &TAKES_PROLOGUE, takes_asked, &TAKES_ORIGINAL) {
+            Ok(h) => {
+                if let Ok(mut g) = LINK.lock() {
+                    *g = Some(h);
+                }
+                crate::log("tattoo stack: ready, combined tattoos stay on together");
             }
-            crate::log("tattoo stack: ready, combined tattoos stay on together");
+            Err(e) => crate::log(&format!("tattoo stack: hook not placed ({e}), one tattoo per place")),
         }
-        Err(e) => crate::log(&format!("tattoo stack: hook not placed ({e}), one tattoo per place")),
+    } else {
+        let placed = hook::hook_entry_skippable(game + RVA_TAKES, &TAKES_PROLOGUE, takes_asked, "tattoo stack: places taken")
+            .and_then(|p| hook::write_live(std::slice::from_ref(&p)).map(|_| p).map_err(|e| e.reason.to_string()));
+        match placed {
+            Ok(p) => {
+                if let Ok(mut g) = PATCH.lock() {
+                    *g = Some(p);
+                }
+                crate::log("tattoo stack: ready, combined tattoos stay on together");
+            }
+            Err(e) => crate::log(&format!("tattoo stack: hook not placed ({e}), one tattoo per place")),
+        }
     }
 }
 
 pub fn unload() {
     UNLOADING.store(true, Release);
+    if let Ok(mut g) = LINK.try_lock() {
+        if let Some(h) = g.take() {
+            let _ = hook::leave_chain(h);
+            crate::log(&format!("tattoo stack: out after {} tattoos resolved", STACKED.load(Relaxed)));
+        }
+    }
     if let Ok(mut g) = PATCH.try_lock() {
         if g.as_ref().is_some_and(|p| hook::write_live(&[hook::undo(p)]).is_ok()) {
             *g = None;

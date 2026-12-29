@@ -227,6 +227,9 @@ impl EntryHook {
                 Err(why) => crate::log(&format!("{what}: not at the routine's end: {why}")),
             }
         }
+        if crate::hook::host_has_detours() {
+            return Err(format!("{what}: detour chain refused ({alone}); leaving {entry:#x} untouched for other mods"));
+        }
         let (patch, chained) = crate::hook::hook_entry_after_chainable(entry, site.bytes, after, what)?;
         write_one(&patch)?;
         let onto = if chained { "chained onto existing detour; " } else { "" };
@@ -498,7 +501,7 @@ impl HlState {
             }
         }
         for e in &self.fr {
-            if e.f != 0 && e.lift != 0.0 && (e.z - z).abs() < 1e-4 {
+            if e.f != 0 && e.lift != 0.0 && (e.z - z).abs() < 2.5e-2 {
                 return e.lift;
             }
         }
@@ -1375,13 +1378,18 @@ fn hip_lift_now(st: &mut St, target: usize, copy: usize, player: usize, size: f3
         st.trim = cf::FeetTrim::default();
         st.trim_ped = target;
     }
-    // a stride or a run lifts both feet: only a body standing still is measured, otherwise the trim holds
+    // a stride or a run lifts both feet: only a body standing still is measured, otherwise the trim holds.
+    // Only allow FeetTrim to push lower than `model` on genuinely small bodies (`size < 0.85`) when either stock ankle
+    // height was measured or the feet are clearly floating (> 6 cm above nominal), so unmeasured boot soles at slight
+    // short scales (e.g. 0.95x) never get driven into the ground. Upward recovery when sunk in the ground always runs.
+    let measured = st.ankles.contains_key(&st.model);
     let ankle = st.ankles.get(&st.model).copied().unwrap_or(cf::HIP_ANKLE_M);
     let over = (size < 0.999 && crate::cam_frame::stands_still(h))
         .then(|| crate::cam_frame::feet_over_ground(h))
         .flatten()
         .map(|o| o - ankle * shown + cf::HIP_ANKLE_M * size);
-    model + st.trim.step(size, model, 0.96, over)
+    let allow_lower = size < 0.85 && (measured || over.is_some_and(|h| h - cf::HIP_ANKLE_M * size > 0.06));
+    model + st.trim.step_with(size, model, 0.96, over, allow_lower)
 }
 
 /// Builds a binding of `values` onto the skeleton (Modmee fs_bind). Returns the set and how many listed bones this
@@ -2443,7 +2451,8 @@ pub fn tick() {
     }
     let values = if face_on { fvalues } else { fp::Values::default() };
     let jv = if jig_on { jvalues } else { jg::Values([0.0, 0.0, 0.5, 0.5]) };
-    let rev = frev ^ (jrev << 21) ^ (cf_rev << 42) ^ (body_size.to_bits() as u64);
+    let fswap_gen = crate::face_swap::FACE_SWAP_GEN.load(Relaxed);
+    let rev = frev ^ (jrev << 21) ^ (cf_rev << 42) ^ (body_size.to_bits() as u64) ^ fswap_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if rev != st.last_rev {
         st.last_rev = rev;
         if frev != floaded || jrev != jloaded {

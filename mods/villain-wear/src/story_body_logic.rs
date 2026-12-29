@@ -137,13 +137,28 @@ pub fn lucias_brows_or_lashes(item: u32) -> bool {
 /// Saves exist in which another character's outfit holds Lucia's brows and lashes (hairs across the cheeks). Each of
 /// `LUCIAS_FACE` on a head not hers gives way to what belongs there: what `pieces` has in that slot besides, then what
 /// the player chose (`chosen`), then what the first of `looks` with the same head wears there, which may be nothing.
-/// Jason's stock look is always the last of them. A head none of them has: left as it is. True when `pieces` changed.
-pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[Vec<(u32, u32)>], slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+/// Jason's stock look is always the last of them. A head none of them has: left as it is.
+/// When `lucia_active_head` is `Some(head)` (Lucia's deliberate same-sex Face Swap), `LUCIAS_FACE` is preserved.
+/// True when `pieces` changed.
+pub fn right_face_with_swap(
+    pieces: &mut Vec<(u32, u32)>,
+    chosen: &[(u32, u32)],
+    looks: &[Vec<(u32, u32)>],
+    slot: &dyn Fn(u32) -> Option<u32>,
+    lucia_active_head: Option<u32>,
+) -> bool {
     if !pieces.iter().any(|p| lucias_brows_or_lashes(p.0)) {
         return false;
     }
     let is_head = |i: u32| slot(i).is_some_and(|s| HEAD_SLOTS.contains(&s));
-    let Some(head) = pieces.iter().map(|p| p.0).find(|&i| is_head(i)).filter(|&h| h != LUCIAS_HEAD) else { return false };
+    let Some(head) = pieces
+        .iter()
+        .map(|p| p.0)
+        .find(|&i| is_head(i))
+        .filter(|&h| h != LUCIAS_HEAD && Some(h) != lucia_active_head)
+    else {
+        return false;
+    };
     let stock: Vec<(u32, u32)> = JASON.iter().map(|p| (p.item, p.variant)).collect();
     // a look that has her brows too says nothing about the right ones
     let own = looks.iter().chain([&stock]).find(|l| l.iter().any(|p| p.0 == head) && !l.iter().any(|p| lucias_brows_or_lashes(p.0)));
@@ -165,6 +180,11 @@ pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[
         }
     }
     *pieces != before
+}
+
+/// [`right_face_with_swap`] with no active same-sex Face Swap override.
+pub fn right_face(pieces: &mut Vec<(u32, u32)>, chosen: &[(u32, u32)], looks: &[Vec<(u32, u32)>], slot: &dyn Fn(u32) -> Option<u32>) -> bool {
+    right_face_with_swap(pieces, chosen, looks, slot, None)
 }
 
 fn is_child(item: u32) -> bool {
@@ -274,11 +294,16 @@ fn part_at(parts: &[Part], want: Place) -> Option<u32> {
 }
 
 /// Whether a row of lead `who` holds somebody else's body: another head, or eyes, torso, legs, brows or lashes of the
-/// other lead, or `others_eyes`. A piece that is only absent does not count (`missing_anatomy` puts those back).
+/// other lead, or `others_eyes`. Deliberate active Face Swap and Body-Mesh Swap pieces for `who` are mapped back to
+/// `who`'s stock anatomy via `face_swap::beneath_ids` / `body_mesh::beneath_ids` first so a swapped lead is never
+/// mistaken for a corrupted/mixed body.
+/// A piece that is only absent does not count (`missing_anatomy` puts those back).
 pub fn anothers_body(who: u32, items: &[u32], others_eyes: &dyn Fn(u32) -> bool) -> bool {
     let (Some(own), Some(other)) = (table(who), table(if who == CHAR_LUCIA { CHAR_JASON } else { CHAR_LUCIA })) else { return false };
+    let lead_idx = usize::from(who == CHAR_JASON);
+    let normalized = crate::body_mesh::beneath_ids(lead_idx, &crate::face_swap::beneath_ids(lead_idx, items));
     let part = |parts: &[Part], i: u32| parts.iter().any(|p| p.item == i && matches!(p.place, Place::Face | Place::Head | Place::Upper | Place::Lower));
-    items.iter().any(|&i| {
+    normalized.iter().any(|&i| {
         !part(own, i) && (part(other, i) || place(i) == Place::Head || (who == CHAR_JASON && lucias_brows_or_lashes(i)) || others_eyes(i))
     })
 }
@@ -397,10 +422,13 @@ fn own_eye(who: u32, item: u32, var: u32) -> bool {
 }
 
 /// True when `items` holds `who`'s complete stock anatomy (own eyes, head, torso, legs) and nothing of the other lead
-/// (port of Modmee 0.43.7 `story_body::own`, GPL-3.0-or-later).
+/// (port of Modmee 0.43.7 `story_body::own`, GPL-3.0-or-later). Active deliberate Body-Mesh Swap upper/lower pieces
+/// for `who` are normalized via `body_mesh::beneath` so intentional torso/leg swaps validate cleanly.
 pub fn own_with(who: u32, items: &[(u32, u32)], live_slot: &dyn Fn(u32) -> Option<u32>) -> bool {
     let Some(parts) = table(who) else { return false };
-    let s = inspect_with(items, live_slot);
+    let lead_idx = usize::from(who == CHAR_JASON);
+    let normalized = crate::body_mesh::beneath(lead_idx, items);
+    let s = inspect_with(&normalized, live_slot);
     !s.mixed(who)
         && s.f.is_some_and(|(f, v)| own_eye(who, f, v))
         && s.h == part_at(parts, Place::Head).map(|i| (i, BASE))
@@ -982,7 +1010,46 @@ mod tests {
         let mut unknown = on(&[(0xC0, BASE)]);
         assert!(!right_face(&mut unknown, &[], &[own.clone()], &slot), "nothing known of that head");
         let mut lucia = on(&[(LUCIAS_HEAD, BASE)]);
-        assert!(!right_face(&mut lucia, &[], &[own], &slot));
+        assert!(!right_face(&mut lucia, &[], &[own.clone()], &slot));
+
+        // Lucia wearing an active same-sex Face Swap keeps her brows & lashes (`LUCIAS_FACE`).
+        let mut lucia_swapped = on(&RONNYS[..1]);
+        let before_swap = lucia_swapped.clone();
+        assert!(!right_face_with_swap(&mut lucia_swapped, &[], &[own, RONNYS.to_vec()], &slot, Some(0xA0)));
+        assert_eq!(lucia_swapped, before_swap, "LUCIAS_FACE preserved on Lucia's active Face Swap head");
+    }
+
+    #[test]
+    fn anothers_body_treats_active_face_swap_as_healthy_own_body() {
+        let _g = crate::face_swap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = crate::probe_logic::TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lucia: Vec<u32> = fresh_outfit(CHAR_LUCIA).iter().map(|p| p.0).collect();
+        // Use HEADS[1] (not HEADS[0]) so parallel tests checking HEADS[0] never observe our temporary swap.
+        let mandy_head = HEADS[1];
+        let mandy_face = 0x9342_c964u32;
+        let spec = cac_core::faces::FaceSwapSpec {
+            owner_model: 0x1122_3344_5566_7788,
+            head: (mandy_head, BASE),
+            face_part: Some((mandy_face, BASE)),
+            teeth: None,
+            name: "Mandy".into(),
+            brightness: Some(150),
+        };
+        for item in &mut lucia {
+            if *item == LUCIAS_HEAD {
+                *item = mandy_head;
+            } else if *item == 0x9b09_8d4e {
+                *item = mandy_face;
+            }
+        }
+        let others_eyes = |i: u32| i == mandy_face;
+        // Without an active Face Swap, Mandy's head+face on Lucia looks like another's body.
+        crate::face_swap::set_committed(0, None);
+        assert!(anothers_body(CHAR_LUCIA, &lucia, &others_eyes));
+        // With Mandy set as Lucia's deliberate Face Swap, beneath_ids maps them back to Lucia's stock head+face.
+        crate::face_swap::set_committed(0, Some(spec));
+        assert!(!anothers_body(CHAR_LUCIA, &lucia, &others_eyes));
+        crate::face_swap::set_committed(0, None);
     }
 
     #[test]
@@ -1261,5 +1328,33 @@ mod tests {
         assert!(!e.should_repair(Some(&row), 1_010));
         e.refund_try();
         assert!(e.should_repair(Some(&row), 1_010), "refunded try fires immediately without burning an attempt");
+    }
+
+    #[test]
+    fn active_body_mesh_swap_is_exempt_in_own_with_and_anothers_body() {
+        let _g = crate::body_mesh::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = crate::probe_logic::TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CAL_UPPER: u32 = 0x7333_67a8;
+        const CAL_LOWER: u32 = 0x53a7_5c53;
+        const JASON_UPPER: u32 = 0xb9ba_b173;
+        const JASON_LOWER: u32 = 0x2578_9079;
+
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Upper, Some((CAL_UPPER, 0x78b2_6fde_4636_0cd8)));
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Lower, Some((CAL_LOWER, 0x78b2_6fde_4636_0cd8)));
+
+        let mut row = fresh_outfit(CHAR_JASON);
+        for p in &mut row {
+            if p.0 == JASON_UPPER {
+                p.0 = CAL_UPPER;
+            } else if p.0 == JASON_LOWER {
+                p.0 = CAL_LOWER;
+            }
+        }
+        assert!(own_with(CHAR_JASON, &row, &|_| None), "deliberate body-mesh swap passes own_with");
+        let ids: Vec<u32> = row.iter().map(|p| p.0).collect();
+        assert!(!anothers_body(CHAR_JASON, &ids, &|_| false), "deliberate body-mesh swap is not anothers_body");
+
+        crate::body_mesh::reset_stock(1);
+        assert!(!own_with(CHAR_JASON, &row, &|_| None), "after reset, foreign upper/lower fails own_with");
     }
 }

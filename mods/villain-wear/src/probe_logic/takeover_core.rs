@@ -261,6 +261,21 @@ impl Takeover {
         // extension-managed body layers covered by clothing are left out of what is drawn; base keeps them
         let (shown, hidden) = hide_covered(&c.look, &mut |i| self.known_cat(i));
         c.look = shown;
+        // Active Face Swap & Body-Mesh Swap for a lead on their own body: replace ONLY their respective slots.
+        if !self.parlor_target {
+            if let Some(who) = crate::face_swap::lead_of_model(self.target_key) {
+                if crate::face_swap::lead_on_own_body(who) {
+                    let mut scratch_vars = Vec::new();
+                    crate::face_swap::overlay_face_ids(who, &mut c.look, &mut scratch_vars);
+                }
+            }
+            if let Some(who) = crate::body_mesh::lead_of_model(self.target_key) {
+                if crate::body_mesh::lead_on_own_body(who) {
+                    let mut scratch_vars = Vec::new();
+                    crate::body_mesh::overlay_body_mesh_ids(who, &mut c.look, &mut scratch_vars);
+                }
+            }
+        }
         c.stripped.extend(hidden);
         c.stripped.sort_unstable();
         c
@@ -352,15 +367,44 @@ impl Takeover {
     /// outfit's and the base's own variants.
     pub(super) fn post_vars_for(&self, look: &[u32], item: Option<u32>) -> Vec<(u32, u32)> {
         let preview = self.pick_style.filter(|(i, _)| Some(*i) == item);
+        let mut base = self.look_vars(item);
+        if !self.parlor_target {
+            if let Some(who) = crate::face_swap::lead_of_model(self.target_key) {
+                if crate::face_swap::lead_on_own_body(who) {
+                    if let Some(spec) = crate::face_swap::active_for_nonblocking(who) {
+                        if spec.head.1 != 0 && look.contains(&spec.head.0) {
+                            base.insert(0, spec.head);
+                        }
+                        if let Some(f) = spec.face_part.filter(|(h, v)| *v != 0 && look.contains(h)) {
+                            base.insert(0, f);
+                        }
+                        if let Some(t) = spec.teeth.filter(|(h, v)| *v != 0 && look.contains(h)) {
+                            base.insert(0, t);
+                        }
+                    }
+                }
+            }
+            if let Some(who) = crate::body_mesh::lead_of_model(self.target_key) {
+                if crate::body_mesh::lead_on_own_body(who) {
+                    let sel = crate::body_mesh::active_for_nonblocking(who);
+                    if let Some((u, _)) = sel.upper.filter(|(h, _)| look.contains(h)) {
+                        base.insert(0, (u, cac_body_pure::body_mesh::BASE_VAR));
+                    }
+                    if let Some((l, _)) = sel.lower.filter(|(h, _)| look.contains(h)) {
+                        base.insert(0, (l, cac_body_pure::body_mesh::BASE_VAR));
+                    }
+                }
+            }
+        }
         if let Some(resolve) = &self.headwear_hair {
-            return look_style_vars_for(look, preview, &self.look_vars(item), &mut |i| self.known_cat(i), resolve.as_ref());
+            return look_style_vars_for(look, preview, &base, &mut |i| self.known_cat(i), resolve.as_ref());
         }
         let none = |_: u32| false;
         let hat: &dyn Fn(u32) -> bool = match &self.hat_hair {
             Some(f) => f.as_ref(),
             None => &none,
         };
-        look_style_vars(look, preview, &self.look_vars(item), &mut |i| self.known_cat(i), hat)
+        look_style_vars(look, preview, &base, &mut |i| self.known_cat(i), hat)
     }
 
     /// The variants Wear dresses the player with: the base's own (styles, kept outfits) and the hat's hair, for
@@ -551,17 +595,40 @@ impl Takeover {
                         || crate::add_items_logic::is_eye_child(item)
                         || matches!(item, 0x9035_5d25 | 0x9b09_8d4e)
                 };
+                // Wearable catalog clothing/accessories/nails/tattoos that occupy shared engine slots
+                // (`fullbody`, `basetops`, `basebottoms`, `fingernails`) are NEVER character-model anatomy:
+                // they must be replaced cleanly when applying another Saved Look and never stripped from a look.
+                let is_catalog_wearable = |item: u32| -> bool {
+                    if crate::add_items_logic::is_garment_item(item) {
+                        return true;
+                    }
+                    let card = crate::add_items_logic::base_card_of(item);
+                    self.catalog
+                        .as_ref()
+                        .and_then(|f| f(item).or_else(|| (card != item).then(|| f(card)).flatten()))
+                        .is_some_and(|c| c != PEOPLES_PIECES)
+                };
+                let is_active_face_piece = |item: u32| {
+                    crate::face_swap::lead_of_model(self.target_key)
+                        .is_some_and(|w| crate::face_swap::is_active_face_item_nonblocking(w, item))
+                };
+                let is_active_body_piece = |item: u32| {
+                    crate::body_mesh::lead_of_model(self.target_key)
+                        .is_some_and(|w| crate::body_mesh::is_active_body_item_nonblocking(w, item))
+                };
                 let mut items: Vec<u32> = Vec::with_capacity(raw_items.len());
                 for i in raw_items {
                     if i == 0 || (0xB0D1_0001..=0xB0D1_0003).contains(&i) {
                         continue;
                     }
                     let is_eye = is_eye_piece(i);
-                    let is_model_slot = slot_of(i).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s));
+                    let wearable = is_catalog_wearable(i);
+                    let allowed_own = own.contains(&i) || is_active_face_piece(i) || is_active_body_piece(i);
+                    let is_model_slot = !wearable && slot_of(i).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s));
                     let is_uncatalogued_anatomy = self.catalog.is_some()
                         && self.known_cat(i).is_none()
                         && !is_eye;
-                    let is_story_body = crate::story_body_logic::is_anatomy(i) && !is_eye;
+                    let is_story_body = !wearable && crate::story_body_logic::is_anatomy(i) && !is_eye;
                     let is_known_character_eye = matches!(i, 0x9035_5d25 | 0x9b09_8d4e)
                         || !own.is_empty()
                         || crate::catalog().is_some()
@@ -572,24 +639,25 @@ impl Takeover {
                         && self.catalog.is_some()
                         && self.known_cat(i).is_none()
                         && !crate::add_items_logic::is_eye_child(i)
-                        && !own.contains(&i)
+                        && !allowed_own
                         && !self.baseline.contains(&i)
                         && is_known_character_eye;
                     if is_foreign_eye {
                         continue;
                     }
-                    // the dressed model's own head and body (the look was saved on this model) go on; another model's never
-                    if (is_model_slot || is_uncatalogued_anatomy || is_story_body) && !own.contains(&i) {
+                    // the dressed model's own head and body (or active Face Swap pieces) go on; another model's never
+                    if (is_model_slot || is_uncatalogued_anatomy || is_story_body) && !allowed_own {
                         continue;
                     }
                     if !items.contains(&i) {
                         items.push(i);
                     }
                 }
-                // the look brings this model's own head and body: the copy's (another variation of it) come off
+                // the look brings this model's own head and body (or active Face/Body-Mesh Swap): old head/body come off
                 let whole = items.iter().any(|&i| {
                     let is_eye = is_eye_piece(i);
-                    own.contains(&i)
+                    (own.contains(&i) || is_active_face_piece(i) || is_active_body_piece(i))
+                        && !is_catalog_wearable(i)
                         && (slot_of(i).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s))
                             || (self.catalog.is_some() && self.known_cat(i).is_none() && !is_eye)
                             || (crate::story_body_logic::is_anatomy(i) && !is_eye))
@@ -610,9 +678,10 @@ impl Takeover {
                         continue;
                     }
                     let is_eye = is_eye_piece(b);
-                    let is_model_anatomy = slot_of(b).is_some_and(|slot| MODEL_ANATOMY_SLOTS.contains(&slot))
-                        || (self.catalog.is_some() && self.known_cat(b).is_none() && !is_eye)
-                        || (crate::story_body_logic::is_anatomy(b) && !is_eye);
+                    let is_model_anatomy = !is_catalog_wearable(b)
+                        && (slot_of(b).is_some_and(|slot| MODEL_ANATOMY_SLOTS.contains(&slot))
+                            || (self.catalog.is_some() && self.known_cat(b).is_none() && !is_eye)
+                            || (crate::story_body_logic::is_anatomy(b) && !is_eye));
                     let preserve_groom = (is_eye && !look_has_eye)
                         || (is_hair_piece(b) && !look_has_hair)
                         || (is_beard_piece(b) && !look_has_beard);
@@ -620,7 +689,13 @@ impl Takeover {
                         continue;
                     }
                     // (also a lead's own body, or one of the same place, under another character's whole one)
-                    let replaced = || own.contains(&b) || crate::story_body_logic::is_anatomy(b) || slot_of(b).is_some_and(|s| items.iter().any(|&i| slot_of(i) == Some(s)));
+                    let replaced = || {
+                        own.contains(&b)
+                            || crate::story_body_logic::is_anatomy(b)
+                            || crate::face_swap::is_last_cleared_item_nonblocking(b)
+                            || crate::body_mesh::is_last_cleared_item_nonblocking(b)
+                            || slot_of(b).is_some_and(|s| items.iter().any(|&i| slot_of(i) == Some(s)))
+                    };
                     if whole && is_model_anatomy && replaced() {
                         continue;
                     }
@@ -842,6 +917,11 @@ impl Takeover {
                     if x == item {
                         return true;
                     }
+                    if crate::body_mesh::lead_of_model(self.target_key)
+                        .is_some_and(|w| crate::body_mesh::is_active_body_item_nonblocking(w, x))
+                    {
+                        return true;
+                    }
                     if item_slot.is_some() && slot_of(x) == item_slot {
                         c.replaced.push(x);
                         return false;
@@ -1043,6 +1123,185 @@ mod apply_look_tests {
         assert!(t.baseline().contains(&EYE_CHILD));
         assert!(t.baseline().contains(&JASON_HEAD));
         assert!(t.baseline().contains(&LOOK_SHIRT));
+
+        // 4. Wearable catalog clothing in shared `fullbody`/`basetops`/`basebottoms`/`fingernails` slots
+        //    (e.g. Hazmat Suit `0xfe635241` in `0xAC82_AD6B` fullbody) must be replaced cleanly on ApplyLook
+        //    rather than combined with the incoming look, and must NOT be stripped when present in an incoming look.
+        const FULLBODY_SLOT: u32 = 0xAC82_AD6B;
+        const BASETOPS_SLOT: u32 = 0x3459_6CE1;
+        const HAZMAT: u32 = 0xFE63_5241;
+        const RACERBACK: u32 = 0xF8EA_E5FA;
+        const BOXERS: u32 = 0x6A65_DF4B;
+        set_copy_slots(vec![
+            (JASON_HEAD, HEAD_SLOT),
+            (JASON_TORSO, UPPER_SLOT),
+            (JASON_LEGS, LOWER_SLOT),
+            (JASON_EYES, EYE_SLOT),
+            (HAZMAT, FULLBODY_SLOT),
+            (RACERBACK, BASETOPS_SLOT),
+        ]);
+        t.set_catalog(Box::new(|i| match i {
+            CUR_SHIRT | LOOK_SHIRT => Some("Shirts".into()),
+            HAZMAT => Some("Coveralls & Unitards".into()),
+            RACERBACK => Some("Bras & Bikini Tops".into()),
+            BOXERS => Some("Underwear".into()),
+            _ => None,
+        }));
+        t.baseline = vec![JASON_HEAD, JASON_TORSO, JASON_LEGS, JASON_EYES, HAZMAT, RACERBACK];
+        push_apply_look(vec![BOXERS], Vec::new(), vec![JASON_HEAD, JASON_TORSO, JASON_LEGS, JASON_EYES]);
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&BOXERS));
+        assert!(!t.baseline().contains(&HAZMAT), "fullbody catalog suit must NOT stay combined on ApplyLook");
+        assert!(!t.baseline().contains(&RACERBACK), "basetops catalog top must NOT stay combined on ApplyLook");
+        assert!(t.baseline().contains(&JASON_HEAD) && t.baseline().contains(&JASON_TORSO));
+
+        // Incoming look containing HAZMAT (whose fullbody slot is already known) must NOT have HAZMAT stripped.
+        push_apply_look(vec![HAZMAT], Vec::new(), vec![JASON_HEAD, JASON_TORSO, JASON_LEGS, JASON_EYES]);
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&HAZMAT), "fullbody catalog suit in saved look must NOT be stripped");
+        assert!(!t.baseline().contains(&BOXERS));
+
+        set_copy_slots(Vec::new());
+    }
+
+    #[test]
+    fn apply_look_whitelists_active_face_swap_and_restores_stock_when_cleared() {
+        let _fg = crate::face_swap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const HEAD_SLOT: u32 = 0x378A_D10C;
+        const UPPER_SLOT: u32 = 0x3817_131D;
+        const LOWER_SLOT: u32 = 0x4492_5BFD;
+        const EYE_SLOT: u32 = 0xEA24_B45E;
+
+        const LUCIA_HEAD: u32 = cac_core::faces::LUCIA_HEAD;
+        const LUCIA_EYES: u32 = cac_core::faces::LUCIA_FACE;
+        const LUCIA_TORSO: u32 = 0x492e_ee75;
+        const LUCIA_LEGS: u32 = 0x07d2_7af3;
+        const MANDY_HEAD: u32 = 0x5d78_8b10;
+        const MANDY_FACE: u32 = 0x9342_c964;
+        const SHIRT: u32 = 0xD020;
+
+        let spec = cac_core::faces::FaceSwapSpec {
+            owner_model: 0x1122_3344_5566_7788,
+            head: (MANDY_HEAD, cac_core::faces::BASE_VAR),
+            face_part: Some((MANDY_FACE, cac_core::faces::BASE_VAR)),
+            teeth: None,
+            name: "Mandy".into(),
+            brightness: Some(150),
+        };
+        crate::face_swap::set_committed(0, Some(spec));
+
+        set_copy_slots(vec![
+            (LUCIA_HEAD, HEAD_SLOT),
+            (MANDY_HEAD, HEAD_SLOT),
+            (LUCIA_TORSO, UPPER_SLOT),
+            (LUCIA_LEGS, LOWER_SLOT),
+            (LUCIA_EYES, EYE_SLOT),
+            (MANDY_FACE, EYE_SLOT),
+        ]);
+        let mut t = Takeover::new(Vec::new(), 5, 5);
+        t.target = Some((0x1000, 1));
+        t.target_key = cac_core::LUCIA_KEY;
+        t.baseline = vec![LUCIA_HEAD, LUCIA_TORSO, LUCIA_LEGS, LUCIA_EYES];
+        t.start = t.baseline.clone();
+        t.set_catalog(Box::new(|i| (i == SHIRT).then(|| "Shirts".into())));
+        let mut noop = |_: &str, _: &[(&str, String)]| {};
+
+        if let Ok(mut q) = APPLIED_LOOKS.lock() {
+            q.clear();
+        }
+        let lucia_own = vec![LUCIA_HEAD, LUCIA_TORSO, LUCIA_LEGS, LUCIA_EYES];
+        // Saved look with active Face Swap: Mandy's head + face pass filter and replace Lucia's stock head/eyes.
+        push_apply_look(
+            vec![MANDY_HEAD, MANDY_FACE, LUCIA_TORSO, LUCIA_LEGS, SHIRT],
+            Vec::new(),
+            lucia_own.clone(),
+        );
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&MANDY_HEAD));
+        assert!(t.baseline().contains(&MANDY_FACE));
+        assert!(!t.baseline().contains(&LUCIA_HEAD));
+        assert!(!t.baseline().contains(&LUCIA_EYES));
+        assert!(t.baseline().contains(&SHIRT));
+
+        // Now clear Face Swap and apply a stock saved look -> Lucia's stock head/eyes replace Mandy's cleanly.
+        crate::face_swap::set_committed(0, None);
+        push_apply_look(
+            vec![LUCIA_HEAD, LUCIA_EYES, LUCIA_TORSO, LUCIA_LEGS, SHIRT],
+            Vec::new(),
+            lucia_own,
+        );
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&LUCIA_HEAD));
+        assert!(t.baseline().contains(&LUCIA_EYES));
+        assert!(!t.baseline().contains(&MANDY_HEAD));
+        assert!(!t.baseline().contains(&MANDY_FACE));
+
+        set_copy_slots(Vec::new());
+    }
+
+    #[test]
+    fn apply_look_whitelists_active_body_mesh_swap_and_restores_stock_when_cleared() {
+        let _bg = crate::body_mesh::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const HEAD_SLOT: u32 = 0x378A_D10C;
+        const UPPER_SLOT: u32 = 0x3817_131D;
+        const LOWER_SLOT: u32 = 0x4492_5BFD;
+        const EYE_SLOT: u32 = 0xEA24_B45E;
+
+        const JASON_HEAD: u32 = 0x1ffa_54dc;
+        const JASON_EYES: u32 = 0x9035_5d25;
+        const JASON_UPPER: u32 = 0xb9ba_b173;
+        const JASON_LOWER: u32 = 0x2578_9079;
+        const CAL_UPPER: u32 = 0x7333_67a8;
+        const CAL_LOWER: u32 = 0x53a7_5c53;
+        const SHIRT: u32 = 0xD030;
+
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Upper, Some((CAL_UPPER, 0x78b2_6fde_4636_0cd8)));
+        crate::body_mesh::set_slot(1, cac_body_pure::body_mesh::BodyMeshSlot::Lower, Some((CAL_LOWER, 0x78b2_6fde_4636_0cd8)));
+
+        set_copy_slots(vec![
+            (JASON_HEAD, HEAD_SLOT),
+            (JASON_EYES, EYE_SLOT),
+            (JASON_UPPER, UPPER_SLOT),
+            (JASON_LOWER, LOWER_SLOT),
+            (CAL_UPPER, UPPER_SLOT),
+            (CAL_LOWER, LOWER_SLOT),
+        ]);
+        let mut t = Takeover::new(Vec::new(), 5, 5);
+        t.target = Some((0x1000, 1));
+        t.target_key = cac_core::JASON_KEY;
+        t.baseline = vec![JASON_HEAD, JASON_UPPER, JASON_LOWER, JASON_EYES];
+        t.start = t.baseline.clone();
+        t.set_catalog(Box::new(|i| (i == SHIRT).then(|| "Shirts".into())));
+        let mut noop = |_: &str, _: &[(&str, String)]| {};
+
+        if let Ok(mut q) = APPLIED_LOOKS.lock() {
+            q.clear();
+        }
+        let jason_own = vec![JASON_HEAD, JASON_UPPER, JASON_LOWER, JASON_EYES];
+        push_apply_look(vec![JASON_HEAD, JASON_EYES, CAL_UPPER, CAL_LOWER, SHIRT], Vec::new(), jason_own.clone());
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&CAL_UPPER));
+        assert!(t.baseline().contains(&CAL_LOWER));
+        assert!(!t.baseline().contains(&JASON_UPPER));
+        assert!(!t.baseline().contains(&JASON_LOWER));
+        assert!(t.baseline().contains(&SHIRT));
+
+        // Reset Body-Mesh Swap -> stock ApplyLook replaces Cal torso/legs cleanly back to Jason's stock.
+        crate::body_mesh::reset_stock(1);
+        push_apply_look(vec![JASON_HEAD, JASON_EYES, JASON_UPPER, JASON_LOWER, SHIRT], Vec::new(), jason_own);
+        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        assert!(t.baseline().contains(&JASON_UPPER));
+        assert!(t.baseline().contains(&JASON_LOWER));
+        assert!(!t.baseline().contains(&CAL_UPPER));
+        assert!(!t.baseline().contains(&CAL_LOWER));
 
         set_copy_slots(Vec::new());
     }

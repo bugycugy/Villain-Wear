@@ -136,6 +136,8 @@ impl App {
         let c = self.geo.centre;
         let cam_top = if self.camera_widget_shown && self.cam_live() {
             camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min)
+        } else if let Some(l) = self.studio_bar_layout() {
+            l.bar.y
         } else {
             c.bottom()
         };

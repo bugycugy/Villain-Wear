@@ -94,7 +94,9 @@ pub(super) static CROSSFIT_ITEMS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex:
 
 /// A fur item or one a crossfit apply put on: marked when not shown, never auto-dropped.
 pub(super) fn is_fur_or_crossfit(item: u32) -> bool {
-    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok()) || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
+    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok())
+        || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
+        || edited_body().is_some_and(|g| crate::add_items::has_crossfit_for(item, g == cac_core::Gender::Female))
 }
 
 pub(super) fn note_crossfit(item: u32) {
@@ -176,6 +178,23 @@ pub(super) fn fur_misfit(item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> F
             note_crossfit(item);
             Some(item)
         }
+    }
+}
+
+/// Rescues an opposite-rig catalog pick rejected by `fit(mtype, item)` when a bidirectional crossfit remesh covers it
+/// for the edited body (`add_items::has_crossfit_for`). Same pattern as `fur_misfit`.
+pub(super) fn crossfit_misfit(item: u32, mtype: u8, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<u32> {
+    let female = match edited_body() {
+        Some(cac_core::Gender::Female) => true,
+        Some(cac_core::Gender::Male) => false,
+        _ => body_of_mtype(mtype) == 2,
+    };
+    if crate::add_items::has_crossfit_for(item, female) {
+        log("takeover_crossfit_rescue", &[("item", format!("{item:08x}")), ("body", if female { "female" } else { "male" }.into())]);
+        note_crossfit(item);
+        Some(item)
+    } else {
+        None
     }
 }
 

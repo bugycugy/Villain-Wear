@@ -142,6 +142,10 @@ mod story_body;
 mod story_body_logic;
 #[path = "../../src/face_sculpt.rs"]
 mod face_sculpt;
+#[path = "../../src/body_mesh.rs"]
+pub(crate) mod body_mesh;
+#[path = "../../src/face_swap.rs"]
+pub(crate) mod face_swap;
 #[path = "../../src/face_mesh.rs"]
 mod face_mesh;
 #[path = "../../src/hair_colour.rs"]

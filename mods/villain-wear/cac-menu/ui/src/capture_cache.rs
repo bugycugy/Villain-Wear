@@ -1162,10 +1162,25 @@ pub fn outfit_body() -> u64 {
     if o != 0 { o } else { body() }
 }
 
+/// The other protagonist's model key (`JASON_KEY` <-> `LUCIA_KEY`), for cross-fit card fallback when no capture exists
+/// under the active body key. Returns `None` for any NPC, swapped, or unknown body key so non-lead models never
+/// cross-contaminate.
+pub fn opposite_lead(body: u64) -> Option<u64> {
+    match body {
+        cac_core::models::JASON_KEY => Some(cac_core::models::LUCIA_KEY),
+        cac_core::models::LUCIA_KEY => Some(cac_core::models::JASON_KEY),
+        _ => None,
+    }
+}
+
+fn is_character_outfit(item: u32) -> bool {
+    cac_core::outfits::is_outfit(item) && cac_core::mat_override::preset_of(item).is_none()
+}
+
 /// Capture body key for `item`: per-character synthetic outfit IDs key under `outfit_body()` so swapped characters
 /// never collide with the lead's outfits; shared Fur suit presets (`mat_override::SUIT_PRESETS`) key under `body()`.
 pub fn key_body(item: u32) -> u64 {
-    if cac_core::outfits::is_outfit(item) && cac_core::mat_override::preset_of(item).is_none() {
+    if is_character_outfit(item) {
         outfit_body()
     } else {
         body()
@@ -1182,30 +1197,30 @@ pub fn picture(item: u32) -> Option<Picture> {
     installed()?.picture_for((item, 0, b))
 }
 
-/// For the card drawer: notes the card as on screen (and, for the open card, its other variations as wanted) and
-/// returns the capture of the shown variation, if there is one. Cheap when no cache is installed.
 /// Whether any item of a card has a game capture on the loaded body; `None` before the captures are installed or the
 /// body is known (nothing is decided then).
 pub fn has_capture(items: &[u32]) -> Option<bool> {
+    has_capture_with_fallback(items, None)
+}
+
+/// Like `has_capture`, also accepting a capture under `fallback_body` (e.g. the opposite lead for cross-fit cards)
+/// when non-zero and distinct from the active body. Per-character outfit items never fall back across characters.
+pub fn has_capture_with_fallback(items: &[u32], fallback_body: Option<u64>) -> Option<bool> {
     let c = installed()?;
     let b = items.first().map_or_else(body, |&i| key_body(i));
     if b == 0 {
         return None;
     }
+    let fb = fallback_body.filter(|&k| k != 0 && k != b);
     Some(items.iter().any(|&i| {
         let kb = key_body(i);
-        kb != 0 && c.has_ok((i, 0, kb))
+        (kb != 0 && c.has_ok((i, 0, kb))) || (!is_character_outfit(i) && fb.is_some_and(|f| c.has_ok((i, 0, f))))
     }))
 }
 
-pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
-    let c = installed()?;
-    #[cfg(any(test, feature = "testkit"))]
-    note_drawn(items, shown, strip);
-    #[cfg(not(any(test, feature = "testkit")))]
-    let _ = strip;
+fn lookup_in(c: &CaptureCache, items: &[u32], shown: usize, body_of: impl Fn(u32) -> u64) -> Option<Picture> {
     let at = |i: u32| {
-        let b = key_body(i);
+        let b = body_of(i);
         (b != 0).then(|| c.picture_for((i, 0, b))).flatten()
     };
     // 12-11 owner: capture takes one picture per card (its lead, items[0]); a sibling colour has none of its own,
@@ -1221,6 +1236,42 @@ pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
         }
     }
     items.iter().copied().filter(|&i| i != shown_item && i != first_item).find_map(at)
+}
+
+/// For the card drawer: notes the card as on screen (and, for the open card, its other variations as wanted) and
+/// returns the capture of the shown variation, if there is one. Cheap when no cache is installed.
+pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
+    picture_in_with_fallback(items, shown, strip, None)
+}
+
+/// Like `picture_in`, falling back to `fallback_body` (e.g. the opposite lead for cross-fit cards) when no capture
+/// exists under the active body key. Returns `None` when the active body is unknown (`0`), and never falls back for
+/// per-character outfit items.
+pub fn picture_in_with_fallback(items: &[u32], shown: usize, strip: bool, fallback_body: Option<u64>) -> Option<Picture> {
+    let c = installed()?;
+    #[cfg(any(test, feature = "testkit"))]
+    note_drawn(items, shown, strip);
+    #[cfg(not(any(test, feature = "testkit")))]
+    let _ = strip;
+    if let Some(p) = lookup_in(&c, items, shown, key_body) {
+        return Some(p);
+    }
+    let cur = body();
+    if cur == 0 {
+        return None;
+    }
+    let fb = fallback_body.filter(|&k| k != 0 && k != cur)?;
+    lookup_in(&c, items, shown, |i| if is_character_outfit(i) { 0 } else { fb })
+}
+
+/// Looks up any displayable capture among `items` under `body_key` without recording capture demand.
+/// Used when a cross-fit card's lead variation was pruned so the card can still reuse its native lead's cutout.
+pub fn picture_any_on(items: &[u32], body_key: u64) -> Option<Picture> {
+    if body_key == 0 || body() == 0 {
+        return None;
+    }
+    let c = installed()?;
+    items.iter().copied().find_map(|i| (!is_character_outfit(i)).then(|| c.picture_for((i, 0, body_key))).flatten())
 }
 
 #[cfg(test)]

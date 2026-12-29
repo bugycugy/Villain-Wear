@@ -60,6 +60,9 @@ mod nat {
     pub const GET_ACTIVE_PERSCHAR_OUTFIT_HASH: u64 = 0x191B_F9A5_3177_25A0;
     pub const SET_PERSCHAR_OUTFIT: u64 = 0x12E2_F421_D207_632D;
     pub const GET_HANDLE_OF_PERSCHAR_OUTFIT: u64 = 0x0E21_C276_1D0F_B0EB;
+    // Story NPC decal / overlay clearing (matching `preview_copy.rs`).
+    pub const CLEAR_PED_DECORATIONS: u64 = 0x2B12_5D88_CA7D_6825;
+    pub const CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE: u64 = 0x778E_AF02_CB3E_EEEB;
 }
 
 /// Game routines (game_scarlett_master.exe 1.0.2.1, PE stamp 0x6AF783D4, SizeOfImage 0x0B06D000); the first 16 bytes
@@ -70,6 +73,9 @@ const S_RESIDENT: Site = Site { rva: pl::FN_RESIDENT, bytes: [0x56, 0x57, 0x48, 
 const S_RECORD_OF: Site = Site { rva: 0x0277_8940, bytes: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x28, 0x48, 0x89, 0xca, 0x48] };
 const S_EQUIP: Site = Site { rva: pl::FN_EQUIP, bytes: [0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb4, 0x24, 0xd8, 0x00] };
 const S_OUTFIT_REQUEST: Site = Site { rva: 0x0279_93D0, bytes: [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00, 0x89, 0xce, 0x48, 0x8d] };
+/// Resolves `CPed*` -> `CPedDamageSet*` and removes decals directly (same byte-checked sites as `preview_copy.rs`).
+const S_GET_PED_DMG_SET: Site = Site { rva: 0x0093_8FD0, bytes: [0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x30, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00, 0xe8] };
+const S_REMOVE_PED_DECAL: Site = Site { rva: 0x0093_A7A0, bytes: [0x56, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0x14, 0x14, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x1b] };
 /// Model record -> the hash its looks are filed under (look key bytes 4..8 carry it).
 const RECORD_FILED: usize = 0x21c;
 /// Outfit record -> the stamp DirectEquipItem checks against its 4th argument (Kerosene looks.cpp, protag-swap token).
@@ -101,6 +107,40 @@ static ON: AtomicBool = AtomicBool::new(false);
 static ASK_RESTORE: AtomicBool = AtomicBool::new(false);
 static ASK_WEAR: AtomicBool = AtomicBool::new(false);
 static ASK_STAND_DOWN: AtomicBool = AtomicBool::new(false);
+/// Queued by `pswap::wears::dress_player` when `clean_story_npc()` is ON; drained on the script thread.
+static CLEAN_DECALS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Schedules a script-thread non-MetaPed decoration/overlay/decal sweep for `Clean Story NPC`.
+pub fn request_clean_story_npc_decals() {
+    CLEAN_DECALS_PENDING.store(true, Release);
+}
+
+/// Clears non-MetaPed decorations, overlay damage zones, and `CPedDamageSet` decals on `h` / `ptr` (script thread only).
+fn clear_story_npc_decals(h: H, ptr: usize) {
+    if (h.0 | h.1) != 0 && crate::preview_copy::exists(h) {
+        let _ = invoke(nat::CLEAR_PED_DECORATIONS, &[h.0, h.1]);
+        for zone in [17u64, 15, 16] {
+            let _ = invoke(nat::CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE, &[h.0, h.1, zone]);
+        }
+    }
+    let b = base();
+    if b != 0 && ptr >= 0x1_0000 && site_ok(b, &S_GET_PED_DMG_SET) && site_ok(b, &S_REMOVE_PED_DECAL) {
+        let get_dmg: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(b + S_GET_PED_DMG_SET.rva) };
+        let rem_decal: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(b + S_REMOVE_PED_DECAL.rva) };
+        if let Ok(dmg) = crate::guard::guarded(|| get_dmg(ptr)) {
+            if dmg >= 0x1_0000 {
+                let n = crate::mem::u32(dmg + 0x1414).unwrap_or(0).min(256);
+                for i in (0..n as usize).rev() {
+                    if let Some(id) = crate::mem::u16(dmg + 0x1418 + i * 2) {
+                        if crate::guard::guarded(|| rem_decal(dmg, u32::from(id))).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 /// The played model as last read (the menu's line).
 static PLAYED: AtomicU64 = AtomicU64::new(0);
 /// Status lines for the menu: (text, good).
@@ -399,6 +439,8 @@ pub fn on_save_load() {
     ASK_RESTORE.store(false, Release);
     ASK_WEAR.store(false, Release);
     ASK_STAND_DOWN.store(false, Release);
+    CLEAN_DECALS_PENDING.store(false, Release);
+    crate::body_mesh::on_save_load();
     if let Ok(mut w) = WORN_OVER.lock() {
         *w = None;
     }
@@ -703,7 +745,23 @@ fn wearing(cfg: &Config, l: &Live, lead: Lead) -> bool {
 
 /// Script thread (VISE tick), every tick.
 pub fn tick() {
-    if (!ON.load(Acquire) && !OVER_ONLY.load(Acquire)) || !crate::vise_link::attached() {
+    if !crate::vise_link::attached() {
+        return;
+    }
+    crate::body_mesh::tick();
+    if CLEAN_DECALS_PENDING.swap(false, AcqRel) && crate::pswap::settings::clean_story_npc() {
+        let b = base();
+        let me = player();
+        if let Some(h) = me {
+            let ptr = if b != 0 { rd(b + pl::PLAYER_PED_PTR).unwrap_or(0) } else { 0 };
+            clear_story_npc_decals(h, ptr);
+        }
+        if let Some(copy_h) = crate::preview_copy::target().filter(|&c| Some(c) != me && crate::preview_copy::exists(c)) {
+            let copy_ptr = crate::preview_copy::COPY_PED.load(Acquire);
+            clear_story_npc_decals(copy_h, copy_ptr);
+        }
+    }
+    if !ON.load(Acquire) && !OVER_ONLY.load(Acquire) {
         return;
     }
     let now = now_ms();
@@ -786,7 +844,13 @@ pub fn tick() {
     // the look paused while nothing had been undone (owner 12-20 run: five in a minute with the fur suit on)
     let over_watching = OVER_ONLY.load(Acquire) && l.watch[i].watching;
     if wearing(cfg, l, lead) && now >= l.hold_until[i] && !over_watching {
-        let expect = l.file.leads[i].expect.clone();
+        let clean_npc = crate::pswap::settings::clean_story_npc();
+        let expect = al::filter_expect_clean(&l.file.leads[i].expect, clean_npc, |item| {
+            me.worn
+                .as_deref()
+                .and_then(|w| w.iter().find(|&&(id, _)| id == item).map(|&(_, c)| c))
+                .or_else(|| pl::known_slot(item))
+        });
         let showing = worn_items.as_ref().map(|w| {
             // the look's pieces not known yet: Lucia in her own body is "not showing"
             if expect.is_empty() { !al::wears_own_body(lead, w) } else { al::showing(&expect, w) }
@@ -1232,10 +1296,22 @@ fn finish(cfg: &Config, l: &mut Live, j: Job, samples: Vec<Vec<(u32, u32)>>, now
     match j.kind {
         Kind::Wear { first } => {
             let own_hair = l.file.leads[i].own_hair;
-            let learned = al::learn(&j.before, &samples, own_hair);
+            let clean_npc = crate::pswap::settings::clean_story_npc();
+            let learned = al::learn_for_clean(&j.before, &samples, own_hair, clean_npc);
+            if clean_npc {
+                clear_story_npc_decals(j.handle, j.ped);
+            }
             let st = l.file.for_spec(lead, &spec_text);
             if !learned.expect.is_empty() {
                 st.expect = learned.expect.clone();
+            }
+            if clean_npc {
+                st.expect = al::filter_expect_clean(&st.expect, true, |item| {
+                    last.iter()
+                        .find(|&&(id, _)| id == item)
+                        .map(|&(_, c)| c)
+                        .or_else(|| pl::known_slot(item))
+                });
             }
             let mut brought = st.brought.clone();
             brought.extend(learned.brought.iter().copied());
@@ -1307,6 +1383,10 @@ fn finish(cfg: &Config, l: &mut Live, j: Job, samples: Vec<Vec<(u32, u32)>>, now
             None
         }
         Kind::Copy => {
+            if crate::pswap::settings::clean_story_npc() {
+                let copy_h = crate::preview_copy::target().unwrap_or((0, 0));
+                clear_story_npc_decals(copy_h, j.ped);
+            }
             let expect = l.file.leads[i].expect.clone();
             emit("appearance_copy", &[("lead", lead.name().into()), ("done", "true".into()), ("shows", al::showing(&expect, &worn_items).to_string())]);
             None

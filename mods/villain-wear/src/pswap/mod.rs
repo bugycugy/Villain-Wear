@@ -9,7 +9,7 @@
 #![allow(non_snake_case, static_mut_refs, clippy::all)]
 
 pub(crate) mod hook;
-mod menu;
+pub(crate) mod menu;
 pub(crate) mod mem;
 pub(crate) mod profile;
 pub(crate) mod registry;

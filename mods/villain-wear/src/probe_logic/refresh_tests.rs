@@ -558,3 +558,84 @@ fn changing_characters_drops_pinned_pick_and_pending_keep_while_recreating_same_
     t.command(TakeoverCmd::Rebase, None, &mut noop);
     assert_eq!(t.pinned, None, "Rebase drops any waiting pick");
 }
+
+#[test]
+fn crossfit_items_are_rescued_from_misfit_and_exempted_from_direct_equip() {
+    use crate::add_items_logic::{self as al, CrossfitRig, FurKind, LiveCrossfit, PlannedCrossfit};
+    let _g = lock();
+    const MALE_JACKET: u32 = 0x7700_0001;
+    const PENDING_TOP: u32 = 0x7700_0002;
+    const UNCOVERED: u32 = 0x7700_0003;
+    const CF_CHILD: u32 = al::CROSSFIT_FIRST + 77;
+
+    let prev_body = EDITED_BODY.swap(2, std::sync::atomic::Ordering::Relaxed); // Female
+    let prev_planned = al::PLANNED_CROSSFIT.read().unwrap().clone();
+    let prev_live = al::LIVE_CROSSFIT.read().unwrap().clone();
+
+    al::set_planned_crossfit(vec![
+        PlannedCrossfit { item: MALE_JACKET, rig: CrossfitRig::Female, kind: FurKind::Owns },
+        PlannedCrossfit { item: PENDING_TOP, rig: CrossfitRig::Female, kind: FurKind::Owns },
+    ]);
+    al::LIVE_CROSSFIT.write().unwrap().push(LiveCrossfit { item: MALE_JACKET, rig: CrossfitRig::Female, id: CF_CHILD });
+
+    let calls = Rc::new(RefCell::new(Calls {
+        wearing: vec![HEAD, TOP, SHOES],
+        kids: vec![(MALE_JACKET, CF_CHILD)],
+        ..Calls::default()
+    }));
+    let mut t = Takeover::new(vec![HAT], 60, 5);
+    let (mut link, mut game) = (Link(calls.clone()), G(calls.clone()));
+    let mut lines: Vec<String> = Vec::new();
+    let mut fit = |_: u8, it: u32| -> FitAnswer {
+        if matches!(it, MALE_JACKET | PENDING_TOP | UNCOVERED) {
+            Ok(Some(false))
+        } else {
+            Ok(Some(true))
+        }
+    };
+    let mut step_once = |t: &mut Takeover, lines: &mut Vec<String>, ms: u64| {
+        let s = StandIn { ped: 0x1000, ent: 1, mtype: 1, worn: Some(calls.borrow().wearing.clone()), base: Some(vec![HEAD, TOP, SHOES]) };
+        let mut log = |ev: &str, kv: &[(&str, String)]| {
+            let tail: Vec<String> = kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            lines.push(format!("{ev} {}", tail.join(" ")));
+        };
+        t.step(ms, 0x2000, Some(&s), &mut fit, &mut game, &mut link, &mut log);
+    };
+
+    // Initial base dress (whole collection).
+    step_once(&mut t, &mut lines, 0);
+    step_once(&mut t, &mut lines, 100);
+    let posts_after_base = calls.borrow().posts.len();
+    assert!(posts_after_base >= 1);
+
+    // 1) Materialized crossfit item: fit() says false -> rescued, and dress_mode blocks DirectEquipItem (uses collection).
+    t.adopt_styled(Some((1, MALE_JACKET)), 0);
+    step_once(&mut t, &mut lines, 200);
+    step_once(&mut t, &mut lines, 300);
+    assert!(calls.borrow().equips.is_empty(), "crossfit twin must never use DirectEquipItem: {lines:#?}");
+    assert!(calls.borrow().posts.len() > posts_after_base, "crossfit twin must dress via whole collection: {lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_crossfit_rescue ") && l.contains("item=77000001")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_dress_mode ") && l.contains("dress_mode=collection") && l.contains("reason=crossfit_item")), "{lines:#?}");
+
+    // 2) Pending (unmaterialized) planned crossfit item: also rescued and exempted from DirectEquipItem.
+    let posts_before_pending = calls.borrow().posts.len();
+    t.adopt_styled(Some((2, PENDING_TOP)), 0);
+    step_once(&mut t, &mut lines, 400);
+    step_once(&mut t, &mut lines, 500);
+    assert!(calls.borrow().equips.is_empty(), "pending crossfit item must never trip DirectEquipItem: {lines:#?}");
+    assert!(calls.borrow().posts.len() > posts_before_pending, "pending crossfit item must dress via collection: {lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_crossfit_rescue ") && l.contains("item=77000002")), "{lines:#?}");
+
+    // 3) Uncovered opposite-rig item: fit() says false -> NOT rescued, logged as takeover_misfit.
+    let posts_before_bad = calls.borrow().posts.len();
+    t.adopt_styled(Some((3, UNCOVERED)), 0);
+    step_once(&mut t, &mut lines, 600);
+    step_once(&mut t, &mut lines, 700);
+    assert_eq!(calls.borrow().posts.len(), posts_before_bad, "uncovered misfit must not be dressed");
+    assert!(lines.iter().any(|l| l.starts_with("takeover_misfit ") && l.contains("item=77000003")), "{lines:#?}");
+
+    // Restore global state
+    al::set_planned_crossfit(prev_planned);
+    *al::LIVE_CROSSFIT.write().unwrap() = prev_live;
+    EDITED_BODY.store(prev_body, std::sync::atomic::Ordering::Relaxed);
+}

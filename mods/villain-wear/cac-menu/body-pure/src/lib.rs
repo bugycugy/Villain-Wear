@@ -14,6 +14,7 @@
 //! `CC_MIN_SIZE`.
 
 pub mod addon_panel;
+pub mod body_mesh;
 pub mod eyes;
 pub mod face;
 pub mod face_mesh;

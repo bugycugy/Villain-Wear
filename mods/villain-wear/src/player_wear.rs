@@ -544,12 +544,14 @@ fn cache_first_look(key: u64, pairs: Vec<(u32, u32)>) {
     }
 }
 
-/// Script thread (once per session): preloads `KEPT` and lead `first_look` files so `chosen_head`, `chosen_face` and
-/// `first_look` never block or touch disk inside the `APPLY_OUTFIT` hook.
+/// Script thread (once per session): preloads `KEPT`, persisted Face Swaps, and lead `first_look` files so
+/// `chosen_head`, `chosen_face`, `face_swap`, and `first_look` never block or touch disk inside the `APPLY_OUTFIT` hook.
 fn prime_hook_caches() {
     if HOOK_CACHE_PRIMED.swap(true, AcqRel) {
         return;
     }
+    crate::face_swap::ensure_loaded();
+    crate::body_mesh::ensure_loaded();
     let _ = with_kept(|_| ());
     for key in [cac_core::LUCIA_KEY, cac_core::JASON_KEY] {
         let pairs = crate::beside(&wl::original_file(key))
@@ -678,7 +680,11 @@ fn fresh_for_mixed(pairs: &[cac_core::Piece]) -> Option<Vec<cac_core::Piece>> {
         return None;
     }
     let who = if model == cac_core::JASON_KEY { wl::CHAR_JASON } else { wl::CHAR_LUCIA };
-    let items: Vec<u32> = pairs.iter().map(|p| plain_item(p.item)).collect();
+    let raw_items: Vec<u32> = pairs.iter().map(|p| plain_item(p.item)).collect();
+    let items = crate::body_mesh::beneath_ids(
+        lead_index(model),
+        &crate::face_swap::beneath_ids(lead_index(model), &raw_items),
+    );
     // without the catalog nobody knows which eyes a player can choose
     let others_eyes = |i: u32| CATALOG.get().is_some() && crate::probe_logic::known_slot(i) == Some(crate::add_items_logic::EYE_CATEGORY) && !crate::add_items_logic::is_eye_child(i) && !in_catalog(i);
     if !crate::story_body_logic::anothers_body(who, &items, &others_eyes) {
@@ -1097,6 +1103,7 @@ pub fn on_save_load() {
     }
     note_our_hair_dress();
     clear_pswap_trial();
+    crate::face_swap::on_save_load();
 }
 
 /// Memory-only read of the partner lead's live worn items (UI-thread safe: never invokes VISE natives).
@@ -1239,7 +1246,7 @@ pub fn save_look() -> Option<Vec<cac_core::Piece>> {
 
 /// A worn or kept piece as the catalog knows it: Villain Wear's own copies stand for the piece they were made from.
 fn plain_item(item: u32) -> u32 {
-    crate::add_items_logic::parent_of_added_child(item).unwrap_or(item)
+    crate::add_items_logic::base_card_of(item)
 }
 
 /// The pieces the kept look is about: everything a player can choose but the hairstyle (`HairWatch`), never the body.
@@ -1554,7 +1561,11 @@ fn kept_look_tick() {
     }
     // Never absorb pieces from a cross-lead contaminated live ped into `villain-wear-worn.txt`.
     let who = if male { wl::CHAR_JASON } else { wl::CHAR_LUCIA };
-    if key == model && crate::story_body_logic::anothers_body(who, &worn, &|_| false) {
+    let worn_beneath = crate::body_mesh::beneath_ids(
+        lead_idx,
+        &crate::face_swap::beneath_ids(lead_idx, &worn),
+    );
+    if key == model && crate::story_body_logic::anothers_body(who, &worn_beneath, &|_| false) {
         return;
     }
     if lock_wear {
@@ -1665,11 +1676,37 @@ pub(crate) fn chosen_head(model: u64) -> Option<(Vec<(u32, u32)>, Option<(u32, u
     (!kept.is_empty() || hair.is_some()).then_some((kept, hair))
 }
 
-/// `pieces` (an outfit of the title's) with `chosen_head` on it: its clothes stay.
+/// `pieces` (an outfit of the title's) with `chosen_head` and any active same-sex Face Swap on it: its clothes stay.
 pub(crate) fn with_chosen_head(pieces: &[(u32, u32)], kept: &[(u32, u32)], hair: Option<(u32, u32)>) -> Vec<(u32, u32)> {
     let worn: Vec<u32> = pieces.iter().map(|p| p.0).collect();
     let (look, vars) = if kept.is_empty() { (worn, Vec::new()) } else { kept_over(&worn, kept, true) };
-    kl::pieces_of(pieces, &look, &vars, hair, &is_hairstyle_item)
+    let mut out = kl::pieces_of(pieces, &look, &vars, hair, &is_hairstyle_item);
+    let own_lead = if pieces.iter().any(|&(i, _)| i == 0x492e_ee75 || i == cac_core::faces::LUCIA_HEAD) {
+        Some(crate::face_swap::LUCIA)
+    } else if pieces.iter().any(|&(i, _)| i == 0xb9ba_b173 || i == cac_core::faces::JASON_HEAD) {
+        Some(crate::face_swap::JASON)
+    } else {
+        None
+    };
+    if let Some(who) = own_lead.filter(|&w| crate::face_swap::lead_on_own_body(w)) {
+        crate::face_swap::overlay_face_nonblocking(who, &mut out);
+        crate::body_mesh::overlay_body_mesh_nonblocking(who, &mut out);
+    }
+    out
+}
+
+/// Script thread: requests a lightweight live-worn dress so `face_swap::tick()`'s bounded late-apply
+/// can put an active committed Face Swap back on the live player without touching `villain-wear-worn.txt`.
+pub(crate) fn request_face_swap_reapply() {
+    if REQUEST.load(Relaxed) || busy() {
+        return;
+    }
+    LIVE_EYE_START.store(true, Release);
+    RESTORE.store(false, Release);
+    FULL_RESET.store(false, Release);
+    STRICT.store(false, Release);
+    raise_request();
+    emit("player_wear_requested", &[("why", "face_swap_late_apply".into())]);
 }
 
 /// Asks for one dress of the kept look over the worn body, head and hair; false when it is on already.
@@ -1810,7 +1847,7 @@ fn in_wardrobe_catalog(item: u32) -> bool {
 /// Whether Wear may add `item` to a save: a stock game item, not one of Villain Wear's or an add-on's (a save loaded
 /// without them must not hold items the game does not know).
 fn is_vanilla_safe(item: u32) -> bool {
-    in_wardrobe_catalog(item) && !crate::add_items_logic::is_added(item) && !crate::add_items_logic::is_garment_item(item) && !cac_core::addon::is_protected_item(item)
+    in_wardrobe_catalog(item) && !crate::add_items_logic::is_ours(item) && !cac_core::addon::is_protected_item(item)
 }
 
 /// An item's metaped category (+0x18 of its record), None when the table does not have it.
@@ -1826,9 +1863,14 @@ pub(crate) fn slot_category(item: u32) -> Option<&'static str> {
     item_cat(item).and_then(pl::worn_slot_category)
 }
 
-/// A part of the body itself: never taken off.
+/// A part of the body itself (including active deliberate Face Swap pieces): never taken off as unlisted clothing.
 pub(crate) fn is_body_piece(item: u32) -> bool {
-    wl::is_body(item) || cac_core::outfits::LUCIA_BODY.contains(&item) || crate::appearance_logic::JASON_BODY.contains(&item) || crate::body_split::is_body(item)
+    wl::is_body(item)
+        || cac_core::outfits::LUCIA_BODY.contains(&item)
+        || crate::appearance_logic::JASON_BODY.contains(&item)
+        || crate::body_split::is_body(item)
+        || crate::face_swap::is_any_active_face_item(item)
+        || crate::body_mesh::is_any_active_body_item(item)
 }
 
 /// A piece no catalog lists that is clothing by its slot: the wardrobe takes it off when the look lacks it.
@@ -2112,7 +2154,31 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
     }
     if strict {
         let body = |s: u32| pl::MODEL_ANATOMY_SLOTS.contains(&s) || pl::EYE_SLOTS.contains(&s);
-        let whole = wl::on_worn_body(&look, &worn_with_slots(who, whom), body, item_cat);
+        let worn = worn_with_slots(who, whom);
+        let is_catalog_wearable = |item: u32| -> bool {
+            if crate::add_items_logic::is_garment_item(item) {
+                return true;
+            }
+            let card = crate::add_items_logic::base_card_of(item);
+            crate::catalog().is_some_and(|c| {
+                c.get(item)
+                    .or_else(|| (card != item).then(|| c.get(card)).flatten())
+                    .is_some_and(|it| it.category != pl::PEOPLES_PIECES)
+            })
+        };
+        let look_has_active_face = look.iter().any(|&i| crate::face_swap::is_any_active_face_item(i));
+        let worn_anatomy: Vec<(u32, u32)> = worn
+            .iter()
+            .copied()
+            .filter(|&(i, s)| {
+                let keep_face = crate::face_swap::is_any_active_face_item(i);
+                let replaced_head = look_has_active_face
+                    && matches!(s, crate::face_swap::P_HEAD | 0xC43C_D230 | 0x6132_6BC9)
+                    && !keep_face;
+                !replaced_head && (look.contains(&i) || keep_face || !is_catalog_wearable(i))
+            })
+            .collect();
+        let whole = wl::on_worn_body(&look, &worn_anatomy, body, item_cat);
         emit("player_wear_on_worn_body", &[("added", list(&whole[look.len()..]))]);
         look = whole;
     }
@@ -2288,8 +2354,14 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
                     pl::note_dressed(&look, &p.off.iter().map(|&i| items[i].item).collect::<Vec<_>>());
                 }
                 // not-owned stock pieces go into the wardrobe first (Bandaid 0.0.3 handoff), so the game's Saved
-                // Outfits and the car trunk can keep the look; not on a Reset, nor for an all-or-nothing look
-                job.unlock = if source == "start_outfit" || source == "undress" || strict { Vec::new() } else { wl::unlockable(&p.not_owned, is_vanilla_safe) };
+                // Outfits and the car trunk can keep the look; not on a Reset, nor for an all-or-nothing look, nor
+                // for crossfit-covered opposite-rig items (keep those `live_only` so vanilla wardrobe inventory is
+                // never polluted with opposite-sex IDs).
+                job.unlock = if source == "start_outfit" || source == "undress" || strict {
+                    Vec::new()
+                } else {
+                    wl::unlockable(&p.not_owned, |item| is_vanilla_safe(item) && !crate::add_items::has_crossfit_for(item, !male))
+                };
                 job.spot = Some(spot);
                 job.before = items;
                 job.plan = Some(p);
@@ -2325,6 +2397,7 @@ pub fn tick() {
         live_hair_tick();
         kept_look_tick();
     }
+    crate::face_swap::tick();
     let now = crate::preview_copy::now_ms();
     let Ok(mut slot) = JOB.try_lock() else { return };
     if REQUEST.swap(false, AcqRel) {
@@ -2573,10 +2646,13 @@ fn list(v: &[u32]) -> String {
 /// The live look on the player: one collection with the look (the player's own variants), requested and applied as
 /// coll_dress does for the copy; without the request routine the force apply (Modmee apply_mode 0).
 fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
-    // If a previous tick already queued the eye child and it is still building in `add_items::tick()`, wait here
-    // BEFORE running `capture(j.who)` so we don't allocate/lock/release an outfit collection every single frame.
+    // If a previous tick already queued an eye child or lazy crossfit twin and it is still building in
+    // `add_items::tick()`, wait here BEFORE running `capture(j.who)` so we don't allocate/lock/release an outfit
+    // collection every single frame.
     if let Some(since) = j.eye_wait_since {
-        if now.saturating_sub(since) < 2_000 && crate::add_items::eye_wants_pending() {
+        if now.saturating_sub(since) < 2_000
+            && (crate::add_items::eye_wants_pending() || crate::add_items::crossfit_wants_pending())
+        {
             return None;
         }
     }
@@ -2610,13 +2686,21 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
     }
     // a kept outfit's own variants first (snapshotted at `start()`; none when the restore puts the start outfit back)
     let (mut pairs, known) = pl::with_vars_over(&look[..look.len().min(pl::COLL_MAX_ITEMS)], &j.base_vars, &player_pairs);
+    let target_lead = usize::from(j.male);
+    if !j.full_reset
+        && (j.whom == Who::Partner || is_story_lead_model(j.model))
+        && crate::face_swap::lead_on_own_body(target_lead)
+    {
+        crate::face_swap::overlay_face(target_lead, &mut pairs);
+        crate::body_mesh::overlay_body_mesh(target_lead, &mut pairs);
+    }
     pl::fix_fur_default_vars(&mut pairs, &crate::no_default_var);
     let body = Some(if j.male { cac_core::Gender::Male } else { cac_core::Gender::Female });
     crate::add_items::twin_pairs(&mut pairs, body, "wear");
     dedup_pairs(&mut pairs);
-    // If an eye colour is active and `twin_pairs` just queued its eye child in `EYE_WANTS`, wait up to 2 s for
-    // `add_items::tick()` (500 ms cadence) to create the child before building the live outfit collection.
-    if crate::add_items::eye_wants_pending() {
+    // If an eye colour is active or a crossfit twin was just queued by `twin_pairs`, wait up to 2 s for
+    // `add_items::tick()` to create the child before building the live outfit collection.
+    if crate::add_items::eye_wants_pending() || crate::add_items::crossfit_wants_pending() {
         let since = *j.eye_wait_since.get_or_insert(now);
         if now.saturating_sub(since) < 2_000 {
             return None;
@@ -2651,8 +2735,10 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
                     *var = pl::DEFAULT_PACK;
                     continue;
                 }
-                // a female fur item never falls back to its male item (owner 12-19)
-                if let Some(parent) = crate::add_items_logic::parent_of_added_child(*item).filter(|_| !crate::add_items_logic::is_fur_child(*item)) {
+                // a female fur item or crossfit twin never falls back to its wrong-rig parent (owner 12-19)
+                if let Some(parent) = crate::add_items_logic::parent_of_added_child(*item)
+                    .filter(|_| !crate::add_items_logic::is_fur_child(*item) && !crate::add_items_logic::is_crossfit_child(*item))
+                {
                     if invoke(nat::INSERT_OUTFIT_COLLECTION_ITEM, &[u64::from(c), pl::coll_pair(parent, pl::DEFAULT_PACK)])
                         .is_some_and(|r| r[0] as u32 != 0)
                     {

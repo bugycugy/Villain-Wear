@@ -141,7 +141,7 @@ if not exist "%TARGET%\villain-wear-render.txt" (
 )
 
 echo.
-set /p "DL_ASSETS=Download recommended Asset Pack (HD card thumbnails, cross-body hair remeshes for Lucia/Jason, style variants, ~209 MB)? [Y/n]: "
+set /p "DL_ASSETS=Download recommended Asset Pack (HD card thumbnails, cross-body hair & Crossfit clothing remeshes, style variants, ~327 MB)? [Y/n]: "
 if /i not "%DL_ASSETS%"=="n" if /i not "%DL_ASSETS%"=="no" (
     call "%TARGET%\download-assets.bat" "%TARGET%"
 ) else (

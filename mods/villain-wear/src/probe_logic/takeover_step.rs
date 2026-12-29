@@ -369,7 +369,7 @@ impl Takeover {
                     });
                     match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
                         Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
+                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log).or_else(|| crossfit_misfit(item, s.mtype, log)) {
                             Some(use_item) => item = use_item,
                             None => {
                                 // a pick that does not fit this body: said once, then nothing until the next pick

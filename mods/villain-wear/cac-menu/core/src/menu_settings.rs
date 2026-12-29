@@ -78,9 +78,20 @@ pub const CARDS_PER_ROW: usize = 27;
 pub const KEEP_WEAR_LOOK: usize = 28;
 /// Show the experimental Garment Studio tab on the left rail (off by default to keep the menu clean for regular users).
 pub const SHOW_GARMENT_STUDIO: usize = 29;
-pub const COUNT: usize = 30;
+/// Studio lighting preset (`0` = World, `1` = Daylight Noon, `2` = Neutral Studio, `3` = Golden Hour, `4` = Night Neon).
+pub const STUDIO_LIGHTING: usize = 30;
+/// Strip hidden stock NPC tattoos & decals from swapped story characters (Cal, Vicki, etc.); off by default.
+pub const STORY_CLEAN_NPC: usize = 31;
+pub const COUNT: usize = 32;
 /// A lead's fighting moves with the character's body: theirs own, the other lead's, or the character's.
 const MOVES: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Own", "Other lead's", "Character's"] };
+const STUDIO_LIGHT_PRESETS: Kind = Kind::Range {
+    min: 0.0,
+    max: 4.0,
+    step: 1.0,
+    unit: "",
+    labels: &["World", "Daylight Noon", "Neutral Studio", "Golden Hour", "Night Neon"],
+};
 
 const PER_ROW: Kind = Kind::Range { min: 3.0, max: 5.0, step: 1.0, unit: "", labels: &["3 wide", "4 wide", "5 wide"] };
 const RULE: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Random", "Always keep", "Never change"] };
@@ -128,6 +139,8 @@ pub const DEFS: [Def; COUNT] = [
     Def { key: "cards_per_row", label: "Cards per row", help: "Fewer, larger cards or more, smaller ones", kind: PER_ROW, default: 4.0 },
     Def { key: "keep_wear_look", label: "Keep Wear look", help: "Off (default): stays through cutscenes; missions, trunk, wardrobe, mirror, salon & stores update", kind: Kind::Toggle, default: 0.0 },
     Def { key: "show_garment_studio", label: "Garment Studio (experimental)", help: "Show the Garment Studio tab on the left rail to import and fit custom 3D garments", kind: Kind::Toggle, default: 0.0 },
+    Def { key: "studio_lighting", label: "Studio lighting preset", help: "Time-of-day and studio lamp lighting preset while Wear is open", kind: STUDIO_LIGHT_PRESETS, default: 2.0 },
+    Def { key: "story_clean_npc", label: "Clean story NPC", help: "Strip hidden stock tattoos and decals from swapped story characters (Cal, Vicki, etc.)", kind: Kind::Toggle, default: 0.0 },
 ];
 
 /// What a Random look does with one group of categories.
@@ -356,7 +369,7 @@ pub fn install(v: Values) {
 
 /// Whether option `i` is the built-in Protagonist Swap's.
 pub fn is_story(i: usize) -> bool {
-    (STORY_SWAP_PLACES..=STORY_JASON_MOVES).contains(&i)
+    (STORY_SWAP_PLACES..=STORY_JASON_MOVES).contains(&i) || i == STORY_CLEAN_NPC
 }
 
 /// Whether option `i` is shown on the Character tab, not the Settings page: Keep Wear look, the built-in Protagonist
@@ -372,6 +385,12 @@ pub fn show_story(swap_places: bool, moves: [u8; 2]) {
     s.vals.set(STORY_LUCIA_MOVES, moves[0] as f32);
     s.vals.set(STORY_JASON_MOVES, moves[1] as f32);
     s.story = true;
+}
+
+/// Host: syncs the built-in Protagonist Swap's `story_clean_npc` value onto the Character tab without bumping `version`.
+pub fn set_story_clean_npc(clean: bool) {
+    let mut s = lock();
+    s.vals.set(STORY_CLEAN_NPC, clean as u8 as f32);
 }
 
 /// Held by every writer of the settings file (the Settings page's values and the built-in Protagonist Swap's lines
@@ -495,7 +514,7 @@ mod tests {
         for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| d.kind == Kind::Toggle) {
             assert_eq!(
                 v.on(i),
-                ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS, KEEP_WEAR_LOOK, SHOW_GARMENT_STUDIO].contains(&i),
+                ![NPC, POLICE, WILDLIFE, MASK_VIGNETTE, NSFW, EXPERIMENTAL_SLIDERS, KEEP_WEAR_LOOK, SHOW_GARMENT_STUDIO, STORY_CLEAN_NPC].contains(&i),
                 "{}",
                 d.key
             );
@@ -644,5 +663,28 @@ mod tests {
         assert!(!RandomRule::Never.picks(false));
         assert!(RandomRule::Random.may_remove() && !RandomRule::Keep.may_remove() && !RandomRule::Never.may_remove());
         assert_eq!(RandomRule::from_value(f32::NAN), RandomRule::Random);
+    }
+
+    #[test]
+    fn studio_lighting_and_story_clean_npc_load_save_and_clamp() {
+        let mut v = Values::default();
+        assert_eq!(v.get(STUDIO_LIGHTING), 2.0, "defaults to Neutral Studio");
+        assert_eq!(shown(STUDIO_LIGHTING, v.get(STUDIO_LIGHTING)), "Neutral Studio");
+        assert!(!v.on(STORY_CLEAN_NPC), "story_clean_npc defaults to off");
+        assert!(is_story(STORY_CLEAN_NPC) && is_character_option(STORY_CLEAN_NPC));
+        assert!(!is_story(STUDIO_LIGHTING) && !is_character_option(STUDIO_LIGHTING));
+        assert!(matches!(DEFS[STUDIO_LIGHTING].kind, Kind::Range { min: 0.0, max: 4.0, step: 1.0, .. }));
+
+        let (loaded, w) = Values::load("studio_lighting = 3\n", Some("studio_lighting = 4\n"));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(loaded.get(STUDIO_LIGHTING), 4.0);
+        assert_eq!(shown(STUDIO_LIGHTING, loaded.get(STUDIO_LIGHTING)), "Night Neon");
+        let text = loaded.to_text();
+        assert!(text.contains("studio_lighting = 4\n"));
+        assert!(!text.contains("story_clean_npc"), "pswap owns story_* lines");
+
+        let w = v.read("studio_lighting = 9\n");
+        assert_eq!(w.len(), 1);
+        assert_eq!(v.get(STUDIO_LIGHTING), 4.0);
     }
 }

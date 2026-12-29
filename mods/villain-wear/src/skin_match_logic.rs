@@ -17,6 +17,11 @@ fn measured(item: u32, zone: u8) -> Option<i32> {
     SKIN.binary_search_by_key(&item, |r| r.0).ok().map(|k| SKIN[k]).filter(|r| r.1 == zone).map(|r| i32::from(r.2))
 }
 
+/// Measured head skin brightness from `SKIN` (`None` if absent).
+pub fn head_brightness(head: u32) -> Option<u8> {
+    measured(head, HEAD).map(|v| v as u8)
+}
+
 /// The tone amount (-100 lighter to 100 darker) that brings skin of brightness `from` to `to`. A difference of 8 or less
 /// is left alone. Modmee's scale: 93 points per unit of the logarithm of the ratio, at most 60, where 100 points move the
 /// melanin by 0.5; ours moves it less (`D_MEL_LIGHT`, `D_MEL_DARK`), so the points are stretched to the same shift.
@@ -33,8 +38,17 @@ fn points(from: i32, to: i32, gain: i32) -> i32 {
 
 /// The zone amounts (head, upper body, lower body) for the pieces worn. `head` is the piece in the head's place. `looks`:
 /// whole looks known, to find whose head it is when its own colour was not measured: that person's torso stands for it.
+/// `head_brightness_hint`: optional measured brightness (`0..=255`, e.g. from `FaceSwapSpec.brightness`) used when `head`
+/// is absent from `SKIN` and no donor look is loaded yet.
 /// `to_body`: the head follows the body, else the body follows the head.
-pub fn amounts(worn: &[u32], head: u32, looks: &[Vec<u32>], to_body: bool, gain: i32) -> [i32; 3] {
+pub fn amounts_with_hint(
+    worn: &[u32],
+    head: u32,
+    head_brightness_hint: Option<u8>,
+    looks: &[Vec<u32>],
+    to_body: bool,
+    gain: i32,
+) -> [i32; 3] {
     let (upper, lower) = sb::torso_and_legs(worn);
     let Some(upper) = upper.filter(|_| head != 0 && gain > 0) else { return [0; 3] };
     // the leads' own heads first, then a look with this head; its torso is not the body worn now under a foreign head
@@ -46,7 +60,10 @@ pub fn amounts(worn: &[u32], head: u32, looks: &[Vec<u32>], to_body: bool, gain:
         return [0; 3]; // one person's
     }
     let story = sb::own_body_of_head(head).is_some();
-    let tone = measured(head, HEAD).filter(|_| !story).or_else(|| owner.and_then(|(u, _)| measured(u, UPPER)));
+    let tone = measured(head, HEAD)
+        .filter(|_| !story)
+        .or_else(|| owner.and_then(|(u, _)| measured(u, UPPER)))
+        .or_else(|| head_brightness_hint.filter(|&b| b > 0).map(i32::from));
     let Some(tone) = tone else { return [0; 3] };
     let (u, l) = (measured(upper, UPPER), lower.and_then(|l| measured(l, LOWER)));
     if to_body {
@@ -57,6 +74,11 @@ pub fn amounts(worn: &[u32], head: u32, looks: &[Vec<u32>], to_body: bool, gain:
     // line), and legs not measured go with the torso: so does a body layer, which takes its colour from either.
     let one_body = lower.is_none_or(|l| sb::own_legs_of_torso(upper) == Some(l));
     [0, up, l.filter(|_| !one_body).map_or(up, |b| points(b, tone, gain))]
+}
+
+/// The zone amounts (head, upper body, lower body) for the pieces worn without an external brightness hint.
+pub fn amounts(worn: &[u32], head: u32, looks: &[Vec<u32>], to_body: bool, gain: i32) -> [i32; 3] {
+    amounts_with_hint(worn, head, None, looks, to_body, gain)
 }
 
 /// (item, zone, brightness): 0 lower body, 1 upper body, 2 head. Sorted by item.
@@ -329,5 +351,23 @@ mod tests {
         let worn = [MANDY[0], LUCIA[1]];
         let z = amounts(&worn, MANDY[0], &[MANDY.to_vec()], false, 100);
         assert_eq!((z[1], z[2]), (-26, -26));
+    }
+
+    #[test]
+    fn amounts_with_hint_matches_unmeasured_heads_immediately_without_donor_looks() {
+        // Mandy's head is absent from SKIN; with no loaded donor look, `amounts` returns [0; 3],
+        // whereas `amounts_with_hint` matches Lucia's body immediately using FaceSwapSpec.brightness.
+        let mix = [MANDY[0], LUCIA[1], LUCIA[2]];
+        assert_eq!(amounts(&mix, MANDY[0], &[], false, 100), [0; 3]);
+        let body_follows = amounts_with_hint(&mix, MANDY[0], Some(149), &[], false, 100);
+        assert_eq!(body_follows, [0, -26, -26], "body lightens to match Mandy's face brightness");
+        let head_follows = amounts_with_hint(&mix, MANDY[0], Some(149), &[], true, 100);
+        assert!(head_follows[0] > 0 && head_follows[1..] == [0, 0], "head darkens to match Lucia's body");
+        // Dark swapped head over Lucia's body darkens body when body follows head.
+        let dark_head = amounts_with_hint(&mix, MANDY[0], Some(75), &[], false, 100);
+        assert!(dark_head[1] > 0 && dark_head[2] > 0 && dark_head[0] == 0);
+        // Zero hint or gain 0 stays neutral.
+        assert_eq!(amounts_with_hint(&mix, MANDY[0], Some(0), &[], false, 100), [0; 3]);
+        assert_eq!(amounts_with_hint(&mix, MANDY[0], Some(149), &[], false, 0), [0; 3]);
     }
 }

@@ -1606,6 +1606,9 @@ pub fn tick() {
     let want = WANT.load(Relaxed) && !crate::model_swap::BUSY.load(Relaxed);
     let prev = PREV_WANT.swap(want, Relaxed);
     let just_opened = want && !prev;
+    if !want && prev {
+        crate::face_swap::cancel_all_previews();
+    }
     if just_opened {
         // Cancel any Take Cover sprint triggered by pressing RB right before D-pad Left on gamepad open.
         if let Some(me) = player() {

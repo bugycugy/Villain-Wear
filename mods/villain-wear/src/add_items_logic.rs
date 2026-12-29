@@ -1199,8 +1199,222 @@ pub fn fur_card_of(id: u32) -> u32 {
     LIVE_FUR.try_read().ok().and_then(|l| l.iter().find(|f| f.id == id).map(|f| f.item)).unwrap_or(id)
 }
 
-/// Maps any synthetic child id we created (colourway child, female fur twin, eye child, skin child, body twin child)
-/// back to its underlying catalog item id, walking up to 4 hops (e.g. colourway -> female fur twin -> catalog item).
+// ------------------------------------------------------------------------------------------------ lazy bidirectional crossfit items
+
+/// Contiguous ID block for lazily materialized bidirectional cross-rig clothing remeshes (`villain-wear-crossfit/`),
+/// inside `is_ours()` (`0xFFFB_0000..=0xFFFB_FFFF`) and clear of PSIN collisions (`0xFFFB_75BB` / `0xFFFB_BFDB`)
+/// and add-on IDs (`0xFFFB_9xxx`).
+pub const CROSSFIT_FIRST: u32 = 0xFFFB_C001;
+pub const CROSSFIT_LAST: u32 = 0xFFFB_FFFF;
+
+const _: () = assert!(CROSSFIT_FIRST > GARMENT_LAST, "crossfit ids overlap garment ids");
+const _: () = assert!(CROSSFIT_FIRST > 0xFFFB_BFDB, "crossfit ids must clear PSIN 0xFFFB_BFDB");
+
+pub fn is_crossfit_child(id: u32) -> bool {
+    (CROSSFIT_FIRST..=CROSSFIT_LAST).contains(&id)
+}
+
+/// Target body rig for a bidirectional crossfit remesh twin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CrossfitRig {
+    /// Female-original (`_fr1_`) clothing remeshed for male bodies (`_mx1_`).
+    Male,
+    /// Male-original (`_mr1_`) clothing remeshed for female bodies (`_fx1_`).
+    Female,
+}
+
+impl CrossfitRig {
+    pub fn of_body(body: cac_core::Gender) -> Option<Self> {
+        match body {
+            cac_core::Gender::Male => Some(Self::Male),
+            cac_core::Gender::Female => Some(Self::Female),
+            cac_core::Gender::Any => None,
+        }
+    }
+
+    pub fn from_female(female: bool) -> Self {
+        if female { Self::Female } else { Self::Male }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Male => "male",
+            Self::Female => "female",
+        }
+    }
+}
+
+/// One planned (lazy, zero-table-write) crossfit twin discovered by scanning the type-0 item table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedCrossfit {
+    pub item: u32,
+    pub rig: CrossfitRig,
+    pub kind: FurKind,
+}
+
+/// One crossfit twin materialized into the title's type-0 item table on demand this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCrossfit {
+    pub item: u32,
+    pub rig: CrossfitRig,
+    pub id: u32,
+}
+
+pub static LIVE_CROSSFIT: std::sync::RwLock<Vec<LiveCrossfit>> = std::sync::RwLock::new(Vec::new());
+/// In-memory plan sorted by `(item, rig)` for O(log N) lookup by UI / unwearable / dress guards.
+pub static PLANNED_CROSSFIT: std::sync::RwLock<Vec<PlannedCrossfit>> = std::sync::RwLock::new(Vec::new());
+
+/// Builds the combined sorted in-memory plan for both directions using the same parent-before-child DAG as `fur_plan`.
+pub fn build_crossfit_plan(
+    male_recs: &[(u32, u32, bool, bool, bool)],
+    female_recs: &[(u32, u32, bool, bool, bool)],
+) -> Vec<PlannedCrossfit> {
+    let mut out: Vec<PlannedCrossfit> = fur_plan(male_recs)
+        .into_iter()
+        .map(|(item, kind)| PlannedCrossfit { item, rig: CrossfitRig::Male, kind })
+        .chain(
+            fur_plan(female_recs)
+                .into_iter()
+                .map(|(item, kind)| PlannedCrossfit { item, rig: CrossfitRig::Female, kind }),
+        )
+        .collect();
+    out.sort_unstable_by_key(|p| (p.item, p.rig));
+    out.dedup_by_key(|p| (p.item, p.rig));
+    out
+}
+
+/// Replaces `PLANNED_CROSSFIT` (keeping it sorted by `(item, rig)`). Returns `true` when the plan changed.
+pub fn set_planned_crossfit(mut entries: Vec<PlannedCrossfit>) -> bool {
+    entries.sort_unstable_by_key(|p| (p.item, p.rig));
+    entries.dedup_by_key(|p| (p.item, p.rig));
+    if let Ok(mut g) = PLANNED_CROSSFIT.write() {
+        if *g == entries {
+            return false;
+        }
+        *g = entries;
+        return true;
+    }
+    false
+}
+
+/// Monotonically merges `entries` into `PLANNED_CROSSFIT` (sorted by `(item, rig)`), keeping previously discovered
+/// items so transient NPC streaming pack unloads never shrink the plan or oscillate `CROSSFIT_REV` / UI refreshes.
+/// Returns `true` only when at least one new `(item, rig)` entry was added or updated.
+pub fn merge_planned_crossfit(entries: Vec<PlannedCrossfit>) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    if let Ok(mut g) = PLANNED_CROSSFIT.write() {
+        let mut changed = false;
+        for e in entries {
+            match g.binary_search_by_key(&(e.item, e.rig), |p| (p.item, p.rig)) {
+                Ok(idx) => {
+                    if g[idx].kind != e.kind {
+                        g[idx] = e;
+                        changed = true;
+                    }
+                }
+                Err(idx) => {
+                    g.insert(idx, e);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+    false
+}
+
+/// O(log N) lookup in a `(item, rig)`-sorted `PlannedCrossfit` slice.
+pub fn planned_has(planned: &[PlannedCrossfit], item: u32, rig: CrossfitRig) -> bool {
+    planned.binary_search_by_key(&(item, rig), |p| (p.item, p.rig)).is_ok()
+}
+
+/// Resolves the root-first materialization chain for `(item, rig)` from `planned`, skipping ancestors already
+/// materialized in `live`. Pure.
+pub fn crossfit_chain(
+    item: u32,
+    rig: CrossfitRig,
+    planned: &[PlannedCrossfit],
+    live: &[LiveCrossfit],
+) -> Result<Vec<PlannedCrossfit>, &'static str> {
+    let mut rev = Vec::new();
+    let mut cur = item;
+    let mut visited = Vec::new();
+    for _ in 0..=MAX_CHAIN {
+        if live.iter().any(|l| l.item == cur && l.rig == rig) {
+            break;
+        }
+        if visited.contains(&cur) {
+            return Err("crossfit_chain_cycle");
+        }
+        visited.push(cur);
+        let Some(p) = planned.iter().find(|p| p.item == cur && p.rig == rig).copied() else {
+            return Err(if rev.is_empty() { "not_in_crossfit_plan" } else { "crossfit_ancestor_missing" });
+        };
+        rev.push(p);
+        match p.kind {
+            FurKind::Owns => break,
+            FurKind::Inherits(parent) | FurKind::OwnsBare(parent) => {
+                if parent == 0 || parent == cur {
+                    return Err("crossfit_invalid_parent");
+                }
+                cur = parent;
+            }
+        }
+    }
+    if let Some(root) = rev.last() {
+        let root_ok = match root.kind {
+            FurKind::Owns => true,
+            FurKind::Inherits(parent) | FurKind::OwnsBare(parent) => live.iter().any(|l| l.item == parent && l.rig == rig),
+        };
+        if !root_ok {
+            return Err("crossfit_chain_too_deep");
+        }
+    }
+    rev.reverse();
+    Ok(rev)
+}
+
+/// The crossfit twin's record: `item`'s live record under `id` (`CROSSFIT_FIRST..=CROSSFIT_LAST`) and `parent`.
+pub fn build_crossfit_record(item_live: &[u8; REC], id: u32, parent: u32, elems: u64, count: u32) -> Result<[u8; REC], &'static str> {
+    build_shared_record(item_live, id, parent, elems, count, is_crossfit_child(id), "id_not_in_crossfit_range")
+}
+
+/// Applies crossfit twins to `pairs` for `body`:
+/// - Materialized `(item, rig)` in `live` swaps `item -> live.id` immediately (preserving variation).
+/// - Unmaterialized `(item, rig)` in `planned` (and not in `refused`) is returned in `wants` for lazy materialization.
+/// - Items already in `is_ours` (e.g. a female fur child placed by `fur_pairs`) are left untouched.
+/// Returns `(changed_orig_items, wants)`. Pure.
+pub fn apply_crossfit(
+    pairs: &mut [(u32, u32)],
+    body: Option<cac_core::Gender>,
+    live: &[LiveCrossfit],
+    planned: &[PlannedCrossfit],
+    refused: &[(u32, CrossfitRig)],
+) -> (Vec<u32>, Vec<(u32, CrossfitRig)>) {
+    let Some(rig) = body.and_then(CrossfitRig::of_body) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut changed, mut wants) = (Vec::new(), Vec::new());
+    for (item, _) in pairs.iter_mut() {
+        if is_ours(*item) {
+            continue;
+        }
+        if let Some(l) = live.iter().find(|l| l.item == *item && l.rig == rig) {
+            changed.push(*item);
+            *item = l.id;
+        } else if !refused.contains(&(*item, rig)) && planned_has(planned, *item, rig) {
+            if !wants.contains(&(*item, rig)) {
+                wants.push((*item, rig));
+            }
+        }
+    }
+    (changed, wants)
+}
+
+/// Maps any synthetic child id we created (colourway child, female fur twin, crossfit twin, eye child, skin child,
+/// body twin child) back to its underlying catalog item id, walking up to 4 hops (e.g. colourway -> crossfit -> card).
 pub fn base_card_of(mut id: u32) -> u32 {
     for _ in 0..4 {
         if !is_ours(id) {
@@ -1210,6 +1424,8 @@ pub fn base_card_of(mut id: u32) -> u32 {
             LIVE_COLOURWAYS.try_read().ok().and_then(|l| l.iter().find(|c| c.id == Some(id)).map(|c| c.parent)).unwrap_or(id)
         } else if is_fur_child(id) {
             LIVE_FUR.try_read().ok().and_then(|l| l.iter().find(|f| f.id == id).map(|f| f.item)).unwrap_or(id)
+        } else if is_crossfit_child(id) {
+            LIVE_CROSSFIT.try_read().ok().and_then(|l| l.iter().find(|c| c.id == id).map(|c| c.item)).unwrap_or(id)
         } else if is_eye_child(id) {
             LIVE_EYES.try_read().ok().and_then(|l| l.iter().find(|e| e.id == Some(id)).map(|e| e.parent)).unwrap_or(id)
         } else if is_skin_child(id) {
@@ -1388,6 +1604,9 @@ pub fn parent_of_added_child(id: u32) -> Option<u32> {
     }
     if is_fur_child(id) {
         return LIVE_FUR.try_read().ok()?.iter().find(|f| f.id == id).map(|f| f.item);
+    }
+    if is_crossfit_child(id) {
+        return LIVE_CROSSFIT.try_read().ok()?.iter().find(|c| c.id == id).map(|c| c.item);
     }
     None
 }
@@ -2334,5 +2553,161 @@ mod tests {
         assert_eq!(base_card_of(0x9b09_8d4e), 0x9b09_8d4e);
         LIVE_EYES.write().unwrap().retain(|e| e.id != Some(eye_id));
         LIVE_SKINS.write().unwrap().retain(|s| s.id != Some(skin_id));
+    }
+
+    #[test]
+    fn crossfit_ids_are_in_our_range_and_clear_of_collisions() {
+        assert!(is_ours(CROSSFIT_FIRST) && is_ours(CROSSFIT_LAST));
+        assert!(is_crossfit_child(CROSSFIT_FIRST) && is_crossfit_child(CROSSFIT_LAST));
+        assert!(!is_crossfit_child(0xFFFB_75BB) && !is_crossfit_child(0xFFFB_BFDB));
+        assert!(!is_crossfit_child(0xFFFB_9001) && !is_crossfit_child(FUR_FIRST) && !is_crossfit_child(GARMENT_LAST));
+        for (a, b) in [
+            (ADDED_FIRST, ADDED_LAST),
+            (EYE_FIRST, EYE_LAST),
+            (COLOURWAY_FIRST, COLOURWAY_LAST),
+            (SKIN_FIRST, SKIN_LAST),
+            (FUR_FIRST, FUR_LAST),
+            (GARMENT_FIRST, GARMENT_LAST),
+            (0xFFFB_9000, 0xFFFB_9FFF),
+            (0xFFFB_75BB, 0xFFFB_75BB),
+            (0xFFFB_BFDB, 0xFFFB_BFDB),
+        ] {
+            assert!(b < CROSSFIT_FIRST || a > CROSSFIT_LAST, "{a:#x}..={b:#x} overlaps crossfit range");
+        }
+    }
+
+    #[test]
+    fn base_card_of_and_parent_of_added_child_unwrap_single_and_multihop_crossfit() {
+        let cf_id = CROSSFIT_LAST;
+        let cw_id = COLOURWAY_LAST - 1;
+        let card = 0x5544_3322;
+        let cw = cac_core::colourway::Colourway { palette: 0x1a5e_6fbf, rows: [1, 2, 3] };
+        LIVE_CROSSFIT.write().unwrap().push(LiveCrossfit { item: card, rig: CrossfitRig::Male, id: cf_id });
+        LIVE_COLOURWAYS.write().unwrap().push(LiveColourway { parent: cf_id, cw, id: Some(cw_id) });
+
+        assert_eq!(parent_of_added_child(cf_id), Some(card));
+        assert_eq!(base_card_of(cf_id), card);
+        assert_eq!(parent_of_added_child(cw_id), Some(cf_id));
+        assert_eq!(base_card_of(cw_id), card, "multi-hop colourway -> crossfit -> card");
+        assert!(worn_has_added_child(&[cf_id], card));
+        assert!(worn_has_added_child(&[cw_id], card));
+        assert!(!worn_has_added_child(&[cf_id], 0x9999_8888));
+
+        LIVE_COLOURWAYS.write().unwrap().retain(|c| c.id != Some(cw_id));
+        LIVE_CROSSFIT.write().unwrap().retain(|c| c.id != cf_id);
+    }
+
+    #[test]
+    fn crossfit_plan_and_ancestor_chain_materialize_root_before_children() {
+        // Male-target (female original -> male): root 0x10 (Owns) <- 0x20 (Inherits) <- 0x30 (OwnsBare)
+        let male_recs = [
+            (0x30, 0x20, true, false, true),
+            (0x20, 0x10, false, false, false),
+            (0x10, 0x01, true, true, false),
+            (0x99, 0x01, false, false, false),
+        ];
+        // Female-target (male original -> female): root 0xA0 (Owns) <- 0xB0 (Inherits)
+        let female_recs = [
+            (0xB0, 0xA0, false, false, false),
+            (0xA0, 0x01, true, true, false),
+        ];
+        let planned = build_crossfit_plan(&male_recs, &female_recs);
+        assert!(planned_has(&planned, 0x10, CrossfitRig::Male));
+        assert!(planned_has(&planned, 0x20, CrossfitRig::Male));
+        assert!(planned_has(&planned, 0x30, CrossfitRig::Male));
+        assert!(!planned_has(&planned, 0x30, CrossfitRig::Female));
+        assert!(planned_has(&planned, 0xA0, CrossfitRig::Female));
+        assert!(planned_has(&planned, 0xB0, CrossfitRig::Female));
+        assert!(!planned_has(&planned, 0x99, CrossfitRig::Male));
+
+        // Nothing live yet: requesting 0x30 yields [0x10 (Owns), 0x20 (Inherits), 0x30 (OwnsBare)]
+        let chain = crossfit_chain(0x30, CrossfitRig::Male, &planned, &[]).unwrap();
+        assert_eq!(
+            chain,
+            vec![
+                PlannedCrossfit { item: 0x10, rig: CrossfitRig::Male, kind: FurKind::Owns },
+                PlannedCrossfit { item: 0x20, rig: CrossfitRig::Male, kind: FurKind::Inherits(0x10) },
+                PlannedCrossfit { item: 0x30, rig: CrossfitRig::Male, kind: FurKind::OwnsBare(0x20) },
+            ]
+        );
+
+        // Once root 0x10 is already live, requesting 0x30 yields only [0x20, 0x30]
+        let live = [LiveCrossfit { item: 0x10, rig: CrossfitRig::Male, id: CROSSFIT_FIRST }];
+        let chain2 = crossfit_chain(0x30, CrossfitRig::Male, &planned, &live).unwrap();
+        assert_eq!(
+            chain2,
+            vec![
+                PlannedCrossfit { item: 0x20, rig: CrossfitRig::Male, kind: FurKind::Inherits(0x10) },
+                PlannedCrossfit { item: 0x30, rig: CrossfitRig::Male, kind: FurKind::OwnsBare(0x20) },
+            ]
+        );
+
+        // Already live leaf yields empty chain
+        let live_all = [
+            LiveCrossfit { item: 0x10, rig: CrossfitRig::Male, id: CROSSFIT_FIRST },
+            LiveCrossfit { item: 0x30, rig: CrossfitRig::Male, id: CROSSFIT_FIRST + 2 },
+        ];
+        assert!(crossfit_chain(0x30, CrossfitRig::Male, &planned, &live_all).unwrap().is_empty());
+
+        // Missing or wrong-rig item fails cleanly
+        assert_eq!(crossfit_chain(0x30, CrossfitRig::Female, &planned, &[]), Err("not_in_crossfit_plan"));
+    }
+
+    #[test]
+    fn merge_planned_crossfit_is_monotonic_across_streaming_pack_unloads() {
+        set_planned_crossfit(Vec::new());
+        let a = PlannedCrossfit { item: 0x1010, rig: CrossfitRig::Male, kind: FurKind::Owns };
+        let b = PlannedCrossfit { item: 0x2020, rig: CrossfitRig::Male, kind: FurKind::Owns };
+        let c = PlannedCrossfit { item: 0x3030, rig: CrossfitRig::Female, kind: FurKind::Owns };
+
+        assert!(merge_planned_crossfit(vec![a, b]), "first discovery reports changed");
+        assert!(!merge_planned_crossfit(vec![a]), "transient subset after pack unload must not shrink or bump rev");
+        assert!(!merge_planned_crossfit(vec![a, b]), "re-seeing same set must not bump rev");
+        assert!(merge_planned_crossfit(vec![a, c]), "newly streamed item merges in and reports changed");
+        let snap = PLANNED_CROSSFIT.read().unwrap().clone();
+        assert_eq!(snap, vec![a, b, c]);
+        set_planned_crossfit(Vec::new());
+    }
+
+    #[test]
+    fn apply_crossfit_respects_target_rig_and_lazy_queueing() {
+        let planned = build_crossfit_plan(
+            &[(0x100, 1, true, true, false), (0x101, 1, true, true, false)],
+            &[(0x200, 1, true, true, false)],
+        );
+        let live = [LiveCrossfit { item: 0x100, rig: CrossfitRig::Male, id: CROSSFIT_FIRST }];
+
+        // Male body: 0x100 swaps immediately, 0x101 queues for Male, 0x200 (Female-only) untouched, fur child untouched
+        let mut p = vec![(0x100, 0x42), (0x101, DEFAULT_VAR), (0x200, DEFAULT_VAR), (FUR_FIRST, DEFAULT_VAR)];
+        let (changed, wants) = apply_crossfit(&mut p, Some(Gender::Male), &live, &planned, &[]);
+        assert_eq!(changed, vec![0x100]);
+        assert_eq!(wants, vec![(0x101, CrossfitRig::Male)]);
+        assert_eq!(p, vec![(CROSSFIT_FIRST, 0x42), (0x101, DEFAULT_VAR), (0x200, DEFAULT_VAR), (FUR_FIRST, DEFAULT_VAR)]);
+
+        // Female body: 0x200 queues for Female; 0x100 (Male-only live) is NOT swapped on Female!
+        let mut pf = vec![(0x100, DEFAULT_VAR), (0x200, DEFAULT_VAR)];
+        let (cf_changed, cf_wants) = apply_crossfit(&mut pf, Some(Gender::Female), &live, &planned, &[]);
+        assert!(cf_changed.is_empty());
+        assert_eq!(cf_wants, vec![(0x200, CrossfitRig::Female)]);
+        assert_eq!(pf[0].0, 0x100, "male crossfit twin must never apply to female body");
+
+        // Refused item is not re-queued; Any / None body changes nothing
+        let mut pr = vec![(0x101, DEFAULT_VAR)];
+        assert_eq!(apply_crossfit(&mut pr, Some(Gender::Male), &live, &planned, &[(0x101, CrossfitRig::Male)]), (vec![], vec![]));
+        let mut pa = vec![(0x100, DEFAULT_VAR), (0x200, DEFAULT_VAR)];
+        assert_eq!(apply_crossfit(&mut pa, Some(Gender::Any), &live, &planned, &[]), (vec![], vec![]));
+        assert_eq!(apply_crossfit(&mut pa, None, &live, &planned, &[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn build_crossfit_record_enforces_range_and_preserves_fields() {
+        let mut item = [0u8; REC];
+        item[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        item[0x1c..0x20].copy_from_slice(&0xa7c8_d8e0u32.to_le_bytes());
+        let r = Rec::parse(&build_crossfit_record(&item, CROSSFIT_FIRST, 0x1234_5678, 0x2000, 2).unwrap()).unwrap();
+        assert_eq!((r.key, r.parent, r.count, r.elems, r.palette), (CROSSFIT_FIRST, 0x1234_5678, 2, 0x2000, 0xa7c8_d8e0));
+        assert_eq!(build_crossfit_record(&item, FUR_FIRST, 0x1234_5678, 0x2000, 2), Err("id_not_in_crossfit_range"));
+        let child = Rec::parse(&build_crossfit_record(&item, CROSSFIT_FIRST + 1, CROSSFIT_FIRST, 0, 0).unwrap()).unwrap();
+        assert_eq!((child.key, child.parent, child.count, child.elems), (CROSSFIT_FIRST + 1, CROSSFIT_FIRST, 0, 0));
     }
 }

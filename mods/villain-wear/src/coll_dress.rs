@@ -1015,8 +1015,10 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
                     continue;
                 }
                 // If a synthetic eye/skin/colourway child is ever refused, fall back to its original parent so eyes/body never vanish.
-                // a female fur item never falls back to its male item (owner 12-19)
-                if let Some(parent) = crate::add_items_logic::parent_of_added_child(*item).filter(|_| !crate::add_items_logic::is_fur_child(*item)) {
+                // a female fur item or crossfit twin never falls back to its wrong-rig parent (owner 12-19)
+                if let Some(parent) = crate::add_items_logic::parent_of_added_child(*item)
+                    .filter(|_| !crate::add_items_logic::is_fur_child(*item) && !crate::add_items_logic::is_crossfit_child(*item))
+                {
                     if invoke(nat::INSERT_OUTFIT_COLLECTION_ITEM, &[u64::from(c), pl::coll_pair(parent, pl::DEFAULT_PACK)]).is_some_and(truthy) {
                         emit("coll_child_fallback", &[("seq", seq.to_string()), ("child", pl::hex32(*item)), ("parent", pl::hex32(parent))]);
                         continue;

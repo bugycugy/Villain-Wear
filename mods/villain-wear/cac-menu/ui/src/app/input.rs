@@ -102,12 +102,33 @@ impl App {
                 self.focus = 0;
             }
         }
+        if self.face_search_focus {
+            if !self.is_face_swap() {
+                self.face_search_focus = false;
+            } else {
+                let before = self.face_search.clone();
+                for ch in input.typed.chars().filter(|c| !c.is_control()) {
+                    if self.face_search.chars().count() < 40 {
+                        self.face_search.push(ch);
+                    }
+                }
+                if input.keys.contains(&Key::Backspace) {
+                    self.face_search.pop();
+                }
+                if self.face_search != before {
+                    self.scroll = 0.0;
+                    self.scroll_target = 0.0;
+                    self.face_card_focus = 0;
+                    self.dirty = true;
+                }
+            }
+        }
         for k in &input.keys {
             if self.route_studio_key(*k) {
                 continue;
             }
             // the search box is typing: the editing keys (Home, Delete, [ ] \ |, Tab) are not wardrobe commands now
-            if self.search_focus && !matches!(k, Key::Accept | Key::Back | Key::Backspace | Key::Down | Key::Search | Key::Categories) {
+            if (self.search_focus || self.face_search_focus) && !matches!(k, Key::Accept | Key::Back | Key::Backspace | Key::Down | Key::Search | Key::Categories) {
                 continue;
             }
             // The rail (owner 12-17, as in Menyoo): Tab / LB / RB and then Up / Down move a highlight along the tabs;
@@ -144,7 +165,7 @@ impl App {
             }
             // Body sliders (pad / keyboard): the widget takes the direction keys and A on its screen
             // slider tabs (Body, Face, Eyes, Settings, Character): Up from the first row reaches the top bar (owner 12-16)
-            if self.area().is_none() && !self.panel_open && !self.search_focus {
+            if self.area().is_none() && !self.panel_open && !self.search_focus && !self.face_search_focus {
                 if self.zone == Zone::TopBar && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back) {
                     self.device = Device::Pad;
                     match k {
@@ -167,8 +188,8 @@ impl App {
                     Tab::Garment => self.garment.at_top(),
                     Tab::Voice => self.voice.at_top(),
                     Tab::Looks => matches!(self.ctl_focus, Some(Ctl::SaveOutfit | Ctl::PutOn | Ctl::ClearOutfit)),
-                    // WHO YOU EDIT sits at the top of Character, so Up from it reaches the TopBar
-                    Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Target(_))),
+                    // Sub-tabs sit at the top of Character (Overview and Face Swap), so Up from them reaches TopBar
+                    Tab::Character => matches!(self.ctl_focus, Some(Ctl::CharSubTab(_))),
                     _ => false,
                 };
                 if *k == Key::Up && top {
@@ -298,6 +319,10 @@ impl App {
             }
             match k {
                 Key::Search if self.area().is_some() => self.search_focus = true,
+                Key::Search if self.is_face_swap() => {
+                    self.face_search_focus = true;
+                    self.ctl_focus = Some(Ctl::FaceSearch);
+                }
                 Key::Undo => self.do_undo(),
                 Key::Redo => self.do_redo(),
                 Key::Save => self.do_save(),
@@ -329,6 +354,9 @@ impl App {
                 Key::Accept => {
                     if self.search_focus {
                         self.search_focus = false;
+                    } else if self.face_search_focus {
+                        self.face_search_focus = false;
+                        self.ctl_focus = Some(Ctl::FaceCard(0));
                     } else {
                         self.accept_focus();
                     }
@@ -338,7 +366,11 @@ impl App {
                     self.zone = Zone::Chips;
                     self.zone_idx = self.chip_index();
                 }
-                Key::Up | Key::Down | Key::Left | Key::Right if !self.search_focus => self.nav(*k),
+                Key::Down if self.face_search_focus => {
+                    self.face_search_focus = false;
+                    self.ctl_focus = Some(Ctl::FaceFilter(self.face_filter));
+                }
+                Key::Up | Key::Down | Key::Left | Key::Right if !self.search_focus && !self.face_search_focus => self.nav(*k),
                 Key::VarNext | Key::VarPrev => self.step_variant(if *k == Key::VarNext { 1 } else { -1 }),
                 _ => {}
             }
@@ -504,7 +536,7 @@ impl App {
                 self.scroll_floor = 0.0;
                 self.scroll_target = (self.scroll_target + input.wheel * 120.0).clamp(0.0, self.max_scroll());
                 // cards slide under the still pointer: none of them is tried on until the pointer moves
-                if self.area().is_some() && self.hover_hold.is_none() {
+                if (self.area().is_some() || self.is_face_swap()) && self.hover_hold.is_none() {
                     self.hold_hover();
                 }
             }
@@ -546,6 +578,21 @@ impl App {
         if self.search_focus {
             self.search_focus = false;
             return;
+        }
+        if self.is_face_swap() {
+            if (self.face_search_focus || self.ctl_focus == Some(Ctl::FaceSearch)) && !self.face_search.is_empty() {
+                self.face_search.clear();
+                self.scroll = 0.0;
+                self.scroll_target = 0.0;
+                self.face_card_focus = 0;
+                self.dirty = true;
+                return;
+            }
+            if self.face_search_focus {
+                self.face_search_focus = false;
+                return;
+            }
+            self.clear_face_preview();
         }
         // Back never lets a keep that is still waiting for its piece to load land later
         self.pending_click = None;
@@ -947,6 +994,8 @@ impl App {
             self.default_chip = true;
             self.search.clear();
             self.search_focus = false;
+            self.face_search_focus = false;
+            self.clear_face_preview();
             self.chip_scroll = 0.0;
             self.focus = 0;
             self.pad_grid_armed = false;

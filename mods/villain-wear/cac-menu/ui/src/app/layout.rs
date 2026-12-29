@@ -93,34 +93,98 @@ impl App {
         }
     }
 
+    /// Active body gender (the played model's when swapping to another character, else the edited lead's).
+    pub(crate) fn active_body(&self) -> Gender {
+        self.played_body.unwrap_or(self.body)
+    }
+
+    /// Cross-fit item set for the active body (`cross_fit[0]` = Male, `cross_fit[1]` = Female).
+    pub(crate) fn active_cross_fit(&self) -> &HashSet<u32> {
+        &self.cross_fit[usize::from(self.active_body() == Gender::Female)]
+    }
+
+    /// True when card `m` fits the active body only via `cross_fit` (opposite-gender remesh/twin):
+    /// its native gender does not fit the active body, it does not fit via fur/hair-pack/addon-preset rules,
+    /// and at least one of its variations is in `cross_fit` for the active body.
+    pub(crate) fn is_cross_fit_card(&self, m: &models::Model) -> bool {
+        let body = self.active_body();
+        let cf = self.active_cross_fit();
+        if m.gender.fits(body) || cf.is_empty() || m.items.is_empty() {
+            return false;
+        }
+        if m.items.iter().any(|i| self.fur.contains(i))
+            || (self.cross_body_hair && matches!(m.category.as_str(), "Hairstyles" | "Facial Hair"))
+            || m.items.iter().all(|i| cac_core::addon::is_preset(*i))
+        {
+            return false;
+        }
+        m.items.iter().any(|i| cf.contains(i))
+    }
+
+    /// True when `item` is an uncovered variation on a cross-fit-only card `m` (not in the active body's `cross_fit`).
+    pub(super) fn cross_fit_uncovered(&self, m: &models::Model, item: u32) -> bool {
+        self.is_cross_fit_card(m) && !self.active_cross_fit().contains(&item)
+    }
+
+    /// Opposite lead capture key for a cross-fit card on an active lead:
+    /// - Female-native cross-fit card while viewing Jason (`JASON_KEY`) -> `Some(LUCIA_KEY)`
+    /// - Male-native cross-fit card while viewing Lucia (`LUCIA_KEY`) -> `Some(JASON_KEY)`
+    /// - Same-gender/unisex cards, non-cross-fit cards, or NPC/swapped models -> `None`
+    pub(crate) fn cross_fit_capture_fallback(&self, m: &models::Model) -> Option<u64> {
+        if !self.is_cross_fit_card(m) {
+            return None;
+        }
+        let cur = crate::capture_cache::body();
+        match (cur, m.gender) {
+            (cac_core::models::JASON_KEY, Gender::Female) | (cac_core::models::LUCIA_KEY, Gender::Male) => {
+                crate::capture_cache::opposite_lead(cur)
+            }
+            _ => None,
+        }
+    }
+
+    /// Original unpruned item list for card `m`, when `prune_hidden_variations` removed hidden/uncovered variations.
+    pub(crate) fn pruned_items(&self, m: usize) -> Option<&[u32]> {
+        self.pruned.get(&m).map(|orig| orig.items.as_slice())
+    }
+
     /// Piece shows nudity without anything under it and NSFWear is not loaded.
     pub(super) fn bare_hidden(&self, item: u32) -> bool {
         !cac_core::addon::is_loaded() && cac_core::bare::shows_nudity(item)
     }
 
-    /// Whether a single variation should stay hidden from card chips, strip, default selection, and keyboard stepping.
-    pub(super) fn variant_hidden(&self, item: u32) -> bool {
+    /// Whether a single variation of card `m` should stay hidden from card chips, strip, default selection, and keyboard stepping.
+    pub(super) fn variant_hidden(&self, m: &models::Model, item: u32) -> bool {
         self.bare_hidden(item)
             || (!self.show_unnamed && self.hidden.contains(&item))
             || (!self.show_unavailable && self.unavailable.contains(&item))
+            || self.cross_fit_uncovered(m, item)
     }
 
     /// Variations the strip lays out, solids then patterns: a variation the title does not draw on this body,
-    /// does not load, or shows nudity without NSFWear is left out unless it is worn or its toggle shows it.
+    /// does not load, is uncovered on a cross-fit card, or shows nudity without NSFWear is left out unless it is
+    /// worn or its toggle shows it.
     pub(super) fn strip_variants(&self, m: usize) -> (Vec<usize>, Vec<usize>) {
         let model = &self.models[m];
         let worn = self.equipped_variant(m);
         let shown = |v: &usize| {
             let item = model.items[*v];
-            Some(*v) == worn || !self.variant_hidden(item)
+            Some(*v) == worn || !self.variant_hidden(model, item)
         };
         let solids = model.solid_count();
         ((0..solids).filter(shown).collect(), (solids..model.items.len()).filter(shown).collect())
     }
 
-    pub(super) fn is_hidden(&self, m: &models::Model) -> bool {
+    pub(super) fn is_hidden(&self, m: usize) -> bool {
+        let model = &self.models[m];
+        let cross_fit = self.is_cross_fit_card(model);
+        let cf = self.active_cross_fit();
         // NSFWear gate: pieces showing nudity stay hidden without NSFWear even without cards.pack or with Show unnamed.
-        if !m.items.is_empty() && m.items.iter().all(|&x| self.bare_hidden(x)) {
+        // On a cross-fit card, uncovered variations are not wearable on this body, so a card whose covered variations
+        // are all bare stays hidden too.
+        if !model.items.is_empty()
+            && model.items.iter().all(|&x| self.bare_hidden(x) || (cross_fit && !cf.contains(&x)))
+        {
             return true;
         }
         if self.show_unnamed {
@@ -129,11 +193,29 @@ impl App {
         // owner 12-13: clothing without a game capture (the blank white mesh renders) mostly does not draw on the
         // character; hidden until retested. "Show unnamed" shows them again. Custom Garment Studio kits
         // (0xFFFB_5000..=0xFFFB_53FF) never appear in shipped cards.pack and stay visible.
-        let is_garment_kit = m.items.iter().any(|&x| (0xFFFB_5000..=0xFFFB_53FF).contains(&x));
-        if self.tab == Tab::Clothing && !is_garment_kit && !models::is_reset_card(m) && !models::is_outfit_category(&m.category) && crate::capture_cache::has_capture(&m.items) == Some(false) {
-            return true;
+        // Cross-fit clothing cards have captures under their native (opposite) lead in shipped cards.pack, so check
+        // the opposite lead's capture key (and any unpruned sibling items whose lead capture represents the card).
+        let is_garment_kit = model.items.iter().any(|&x| (0xFFFB_5000..=0xFFFB_53FF).contains(&x));
+        if self.tab == Tab::Clothing
+            && !is_garment_kit
+            && !models::is_reset_card(model)
+            && !models::is_outfit_category(&model.category)
+        {
+            let fallback = self.cross_fit_capture_fallback(model);
+            let items = if fallback.is_some() {
+                self.pruned.get(&m).map_or(model.items.as_slice(), |orig| orig.items.as_slice())
+            } else {
+                model.items.as_slice()
+            };
+            if crate::capture_cache::has_capture_with_fallback(items, fallback) == Some(false) {
+                return true;
+            }
         }
-        !m.items.is_empty() && !self.hidden.is_empty() && m.items.iter().all(|&x| self.bare_hidden(x) || self.hidden.contains(&x))
+        !model.items.is_empty()
+            && (!self.hidden.is_empty() || cross_fit)
+            && model.items.iter().all(|&x| {
+                self.bare_hidden(x) || self.hidden.contains(&x) || (cross_fit && !cf.contains(&x))
+            })
     }
 
     /// Host-driven changes (refused, hidden, unavailable, pack state, cross fit, fur): rebuild the grid where it stands.
@@ -194,6 +276,7 @@ impl App {
             cards: take_cleared(&mut spare.cards),
             card_chips: take_cleared(&mut spare.card_chips),
             ctl: take_cleared(&mut spare.ctl),
+            face_cards: take_cleared(&mut spare.face_cards),
             swatches: take_cleared(&mut spare.swatches),
             ..Geo::default()
         };
@@ -253,13 +336,20 @@ impl App {
                     }
                 }
             }
+        } else if self.tab == Tab::Character && self.char_sub_tab == CharacterSubTab::FaceSwap {
+            self.geo_face_swap(tx, &mut g);
         } else if self.tab == Tab::Character {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
             let l = self.char_layout(g.panel);
             // Visual top-to-bottom order: Who You Edit -> Models/Studio -> Mod -> Look -> Wardrobe -> Options -> Walk.
+            // Keep `Ctl::Target` at index 0 so initial pad focus lands on Who You Edit; sub-tabs sit right above it
+            // and remain reachable via Up/Down/Left/Right spatial nav.
             for ((c, _), r) in ts::CHOICES.iter().zip(l.target.iter()) {
                 g.ctl.push((Ctl::Target(*c), *r));
+            }
+            for (sub, r) in CharacterSubTab::ALL.into_iter().zip(l.subtabs) {
+                g.ctl.push((Ctl::CharSubTab(sub), r));
             }
             for (a, r) in ts::actions(self.target_asked, &self.target_view).iter().zip(l.target_actions.iter()) {
                 if let Some(a) = a {
@@ -342,8 +432,12 @@ impl App {
                 g.look_btns.push((LookAct::DressTarget, Rect::new(rx, reset_y, half_w, 56.0)));
                 g.look_btns.push((LookAct::Rename, Rect::new(rx, ward_y, half_w, 56.0)));
             }
+            // Balanced 2-column Share Code row below To wardrobe / Rename.
+            let code_y = ward_y + 68.0;
+            g.look_btns.push((LookAct::CopyCode, Rect::new(sp.x + PAD, code_y, half_w, 56.0)));
+            g.look_btns.push((LookAct::PasteCode, Rect::new(sp.x + PAD + half_w + gap, code_y, half_w, 56.0)));
             if self.ward_open {
-                for (i, r) in self.ward_slot_rects(sp, ward_y - 68.0).into_iter().enumerate() {
+                for (i, r) in self.ward_slot_rects(sp, ward_y).into_iter().enumerate() {
                     g.look_btns.push((LookAct::WardSlot(i), r));
                 }
             }
@@ -694,10 +788,15 @@ impl App {
     }
 
     /// The Character screen's controls and their places (design units).
-    /// Order: Who You Edit -> Models/Studio -> Character Swap -> Look -> Game Wardrobe -> Options -> (optional) Commit.
+    /// Order: Sub-tabs -> Who You Edit -> Models/Studio -> Character Swap -> Look -> Game Wardrobe -> Options -> (optional) Commit.
     pub(crate) fn char_layout(&self, panel: Rect) -> CharLayout {
         let (x0, iw) = (panel.x + PAD, panel.w - 2.0 * PAD);
         let mut y = panel.y + PAD + 90.0 - self.scroll;
+        // 0. Segmented sub-tab pills: [ Character | Face Swap ]
+        let sg = 10.0;
+        let sw = (iw - sg) / 2.0;
+        let subtabs = [Rect::new(x0, y, sw, CHAR_SUBTAB_H), Rect::new(x0 + sw + sg, y, sw, CHAR_SUBTAB_H)];
+        y += CHAR_SUBTAB_H + CHAR_SUBTAB_GAP;
         // 1. Who You Edit (Me / Nearest NPC / Create NPC + lead switch / actions + status) sits first.
         let target_label = y + 2.0;
         y += 34.0;
@@ -796,7 +895,83 @@ impl App {
             .or_else(|| options.last().map(|(_, r)| *r))
             .map_or(ward_desc.bottom(), |r| r.bottom());
         let content_h = last_bottom + self.scroll + PAD - Self::page_top(panel);
-        CharLayout { banner, mod_row, look_label, looks, look_stepper, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
+        CharLayout { subtabs, banner, mod_row, look_label, looks, look_stepper, ward_label, ward, ward_desc, commit, options_label, options, walk, models, studio, target_label, target, target_actions, target_note, content_h }
+    }
+
+    /// Fixed header controls + scrollable responsive face card grid for `Character -> Face Swap`.
+    pub(super) fn geo_face_swap(&self, tx: &Text, g: &mut Geo) {
+        let x0 = g.panel.x + PAD;
+        let iw = g.panel.w - 2.0 * PAD;
+        let mut y = g.panel.y + PAD + 90.0;
+        let gap = 10.0;
+
+        // 1. Segmented sub-tab pills: [ Character | Face Swap ]
+        let sub_w = (iw - gap) / 2.0;
+        g.ctl.push((Ctl::CharSubTab(CharacterSubTab::Overview), Rect::new(x0, y, sub_w, CHAR_SUBTAB_H)));
+        g.ctl.push((Ctl::CharSubTab(CharacterSubTab::FaceSwap), Rect::new(x0 + sub_w + gap, y, sub_w, CHAR_SUBTAB_H)));
+        y += CHAR_SUBTAB_H + 12.0;
+
+        // 2. Active face readout line + Auto-match skin toggle / Copy Nearest NPC action row
+        g.face_status = Some(Rect::new(x0, y, iw, 30.0));
+        y += 30.0 + 6.0;
+        let act_w = (iw - gap) / 2.0;
+        g.ctl.push((Ctl::FaceAutoSkin, Rect::new(x0, y, act_w, 42.0)));
+        g.ctl.push((Ctl::FaceCopyNpc, Rect::new(x0 + act_w + gap, y, act_w, 42.0)));
+        y += 42.0 + 10.0;
+
+        // 3. Optional blocked-reason info banner
+        if self.face_swap_state.blocked_reason.is_some() {
+            g.face_blocked = Some(Rect::new(x0, y, iw, 74.0));
+            y += 74.0 + 10.0;
+        } else {
+            g.face_blocked = None;
+        }
+
+        // 4. Search bar
+        let search_r = Rect::new(x0, y, iw, SEARCH_H);
+        g.ctl.push((Ctl::FaceSearch, search_r));
+        g.face_search_x = (!self.face_search.is_empty()).then(|| Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 46.0, search_r.h));
+        y += SEARCH_H + 10.0;
+
+        // 5. Filter pills (All | Story | Ambient) + live match count
+        let filters = [(FaceFilter::All, "All"), (FaceFilter::Story, "Story"), (FaceFilter::Ambient, "Ambient")];
+        let mut fx = x0;
+        for (f, label) in filters {
+            let fw = (tx.measure(label, Weight::Semibold, T_BODY - 2.0) + 2.0 * CHIP_PAD_X).max(66.0);
+            g.ctl.push((Ctl::FaceFilter(f), Rect::new(fx, y, fw, 38.0)));
+            fx += fw + 8.0;
+        }
+        g.face_count = Some(Rect::new(fx, y, (x0 + iw - fx).max(0.0), 38.0));
+        y += 38.0 + 10.0;
+
+        // 6. Scrollable responsive 2- or 3-column card grid (Card 0 = Stock Face, 1.. = filtered faces)
+        let bottom = g.panel.bottom() - PAD;
+        g.grid = Rect::new(x0, y, iw, (bottom - y).max(0.0));
+        let cols = if iw >= 760.0 { 3 } else { 2 };
+        let cgap = 12.0;
+        let card_w = (iw - cgap * (cols as f32 - 1.0)) / cols as f32;
+        let card_h = FACE_CARD_H;
+        g.cols = cols;
+        g.card_h = card_h;
+        let total = 1 + self.face_filtered.len();
+        let rows = total.div_ceil(cols);
+        g.content_h = (rows as f32 * (card_h + cgap) - cgap).max(0.0);
+        for row in 0..rows {
+            let top = g.grid.y + row as f32 * (card_h + cgap) - self.scroll;
+            if top + card_h < g.grid.y - card_h {
+                continue;
+            }
+            if top > g.grid.bottom() + card_h {
+                break;
+            }
+            for col in 0..cols {
+                let idx = row * cols + col;
+                if idx >= total {
+                    break;
+                }
+                g.face_cards.push((idx, Rect::new(x0 + col as f32 * (card_w + cgap), top, card_w, card_h)));
+            }
+        }
     }
 
     /// Where the scrolling part of a page screen starts: just above the first block, under the fixed header.
@@ -839,9 +1014,9 @@ impl App {
             let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
             return (looks, None, [new_r, empty, empty, empty, photo_r], bottom);
         }
-        // the scope selector and all 5 action rows sit at the bottom of the panel when there is room, and follow the
+        // the scope selector and all 6 action rows sit at the bottom of the panel when there is room, and follow the
         // last look when there is not
-        let block_h = SCOPE_BLOCK_H + 56.0 + 68.0 * 4.0;
+        let block_h = SCOPE_BLOCK_H + 56.0 + 68.0 * 5.0;
         let scope_rel = (sp.h - PAD - block_h).max(392.0 + n as f32 * 92.0);
         let scope_top = sp.y + scope_rel;
         let scope_label = Rect::new(x0, scope_top, iw, SCOPE_LABEL_H);
@@ -888,7 +1063,7 @@ impl App {
         let top = Self::page_top(panel);
         match self.tab {
             Tab::Character => self.char_layout(panel).content_h,
-            Tab::Looks => self.looks_layout(self.page_panel()).3 + panel.y + PAD - top + 68.0 * 2.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
+            Tab::Looks => self.looks_layout(self.page_panel()).3 + panel.y + PAD - top + 68.0 * 3.0 + if self.ward_open { 68.0 * 2.0 + 24.0 } else { 0.0 },
             // the Body sliders scroll inside their own widget
             Tab::Body if crate::body_panel::enabled() => 0.0,
             Tab::Body => self.locked_layout(self.page_panel()).2 + panel.y + PAD - top,
@@ -932,6 +1107,10 @@ impl App {
         if self.camera_widget_shown && self.cam_live() && !self.dock_open() {
             if let Some(a) = camera_ui::layout(self.camera_area()).hit(&self.camera_widget(), x, y) {
                 return Hit::Cam(a);
+            }
+        } else if !self.camera_widget_shown && !self.dock_open() {
+            if let Some(a) = crate::viewport::studio_bar_hit(g.centre, self.dock_open(), x, y) {
+                return Hit::StudioBar(a);
             }
         }
         if self.area().is_some() {
@@ -1017,6 +1196,23 @@ impl App {
                     }
                 }
             }
+        } else if self.is_face_swap() {
+            if g.face_search_x.is_some_and(|r| r.contains(x, y)) {
+                return Hit::FaceSearchX;
+            }
+            for (c, r) in &g.ctl {
+                if r.contains(x, y) {
+                    return Hit::Ctl(*c);
+                }
+            }
+            if g.grid.contains(x, y) {
+                for (idx, r) in &g.face_cards {
+                    if r.contains(x, y) {
+                        return Hit::FaceCard(*idx);
+                    }
+                }
+            }
+            return if g.panel.contains(x, y) { Hit::Panel } else { Hit::None };
         } else if self.tab == Tab::Character || self.tab == Tab::Looks {
             // only the part of a control inside the scrolling view can be hit
             let seen = |r: &Rect| r.intersect(&g.grid).contains(x, y);

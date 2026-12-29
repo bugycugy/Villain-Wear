@@ -81,7 +81,9 @@ const HEAD_WALK_MAX_SEEN: usize = 20_000;
 /// Vertices a head other than the leads' has at most.
 const OTHER_HEAD_MAX: usize = 60_000;
 
-/// MetaPed slot hash for the character head/face piece (`appearance + 0x20` list, `+0x1c`).
+/// MetaPed slot hashes for the character head and face pieces (`appearance + 0x20` list, `+0x1c`).
+/// Collecting both `HEAD_SLOT` and `FACE_SLOT` ensures swapped NPC heads are found for face sculpting.
+const HEAD_SLOT: u32 = 0x378a_d10c;
 const FACE_SLOT: u32 = 0xea24_b45e;
 
 /// Walks `roots` up to `max_levels` pointer hops until `match_ptr` returns `Some`, respecting `max_seen` and `deadline`.
@@ -202,14 +204,28 @@ fn read_ped_pieces(ped: usize) -> Option<PedPieces> {
         return None;
     }
     let mut face_roots = Vec::with_capacity(4);
+    let mut eye_roots = Vec::with_capacity(4);
     let list_cnt = mem::u32(app + 0x1c).unwrap_or(0) as usize;
     let list_ptr = mem::u64(app + 0x20).unwrap_or(0) as usize;
     if list_cnt > 0 && list_cnt <= 64 && plain_ptr(list_ptr) {
         for e in 0..cnt.min(list_cnt) {
-            if mem::u32(list_ptr + e * 0x110 + 0x1c) == Some(FACE_SLOT) {
+            let slot = mem::u32(list_ptr + e * 0x110 + 0x1c);
+            if slot == Some(HEAD_SLOT) {
                 let model = usize::from_le_bytes(raw_el[e * 80..e * 80 + 8].try_into().unwrap());
-                face_roots.push(model);
+                if !face_roots.contains(&model) {
+                    face_roots.push(model);
+                }
+            } else if slot == Some(FACE_SLOT) {
+                let model = usize::from_le_bytes(raw_el[e * 80..e * 80 + 8].try_into().unwrap());
+                if !eye_roots.contains(&model) {
+                    eye_roots.push(model);
+                }
             }
+        }
+    }
+    for m in eye_roots {
+        if !face_roots.contains(&m) {
+            face_roots.push(m);
         }
     }
     Some(PedPieces { raw_el, cnt, face_roots })
@@ -460,12 +476,13 @@ struct State {
     /// already-written deformation as the title's stock head.
     ours: HashMap<usize, (HeadHeader, Vec<u64>, Vec<u64>)>,
     last_write: Option<Instant>,
-    /// The last head found: (ped, its appearance array, head at, header). Reused while the ped and its array stay
-    /// and the head still reads as that head, so the search does not run every tick.
-    found: Option<(usize, usize, usize, HeadHeader)>,
-    /// The last search that found no head: (ped, its appearance array, when). The same ped and array are not searched
-    /// again for `MISS_RETRY`, since a search holds the script thread 20-60 ms (scotty 12-17: a stutter every 0.5 s).
-    missed: Option<(usize, usize, Instant)>,
+    /// The last head found: (ped, its appearance array, face_swap_gen, head at, header). Reused while the ped, array,
+    /// and face swap generation stay unchanged and the head still reads as that head, so the search does not run every tick.
+    found: Option<(usize, usize, u64, usize, HeadHeader)>,
+    /// The last search that found no head: (ped, its appearance array, face_swap_gen, when). Invalidated immediately
+    /// when `FACE_SWAP_GEN` changes.
+    missed: Option<(usize, usize, u64, Instant)>,
+    last_face_swap_gen: u64,
     last_tick_ms: u64,
     quiet_until_ms: u64,
     last_player_model: u64,
@@ -503,26 +520,27 @@ fn appearance_array(ped: usize) -> Option<usize> {
     Some(mem::u64(app + 0x30)? as usize)
 }
 
-/// The head of `ped`: the one found last time while still valid, else a search.
+/// The head of `ped`: the one found last time while still valid and matching `FACE_SWAP_GEN`, else a search.
 fn head_of(st: &mut State, ped: usize) -> Option<(usize, HeadHeader)> {
     let arr = appearance_array(ped)?;
-    if let Some((p, a, at, hdr)) = st.found {
-        if p == ped && a == arr && header_at(at) == Some(hdr) {
+    let fgen = crate::face_swap::FACE_SWAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Some((p, a, g, at, hdr)) = st.found {
+        if p == ped && a == arr && g == fgen && header_at(at) == Some(hdr) {
             return Some((at, hdr));
         }
     }
-    if let Some((p, a, t)) = st.missed {
+    if let Some((p, a, g, t)) = st.missed {
         let wait = if a == arr { MISS_RETRY } else { MISS_PED_COOLDOWN };
-        if p == ped && t.elapsed() < wait {
+        if p == ped && g == fgen && t.elapsed() < wait {
             return None;
         }
     }
     let Some((at, hdr)) = find_ped_head_blob(ped) else {
-        st.missed = Some((ped, arr, Instant::now()));
+        st.missed = Some((ped, arr, fgen, Instant::now()));
         return None;
     };
     st.missed = None;
-    st.found = Some((ped, arr, at, hdr));
+    st.found = Some((ped, arr, fgen, at, hdr));
     Some((at, hdr))
 }
 
@@ -581,8 +599,12 @@ const LUCIA_MODEL: u64 = 0x6b13_b6b4_3f95_9856;
 
 fn allow_same_lead_clones(model: u64) -> bool {
     match model {
-        LUCIA_MODEL => !crate::pswap::wears::lead_wears_other(0),
-        JASON_MODEL => !crate::pswap::wears::lead_wears_other(1),
+        LUCIA_MODEL => {
+            !crate::pswap::wears::lead_wears_other(0) && crate::face_swap::active_for_nonblocking(0).is_none()
+        }
+        JASON_MODEL => {
+            !crate::pswap::wears::lead_wears_other(1) && crate::face_swap::active_for_nonblocking(1).is_none()
+        }
         _ => false,
     }
 }
@@ -908,8 +930,21 @@ pub fn tick() {
         0
     };
     let switching = loading_or_switching(base);
+    let fgen = crate::face_swap::FACE_SWAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if fgen != st.last_face_swap_gen {
+        st.last_face_swap_gen = fgen;
+        restore_other_heads(&mut st, None);
+        st.found = None;
+        st.missed = None;
+        st.shared_cache = None;
+        st.shared_roots.clear();
+        st.last_shared_check_ms = 0;
+        st.said = None;
+        st.last_write = None;
+        clear_sculpt_mesh();
+    }
     let tick_gap = st.last_tick_ms != 0 && now.saturating_sub(st.last_tick_ms) > TICK_GAP_MS;
-    let found_valid = tick_gap && st.found.is_some_and(|(_, _, at, hdr)| header_at(at) == Some(hdr));
+    let found_valid = tick_gap && st.found.is_some_and(|(_, _, g, at, hdr)| g == fgen && header_at(at) == Some(hdr));
     let triggered = quiet_trigger(now, st.last_tick_ms, st.last_player_model, player_model, switching, found_valid);
     st.last_tick_ms = now;
     if player_model != 0 {
@@ -1170,8 +1205,8 @@ mod tests {
             *st = State::default();
             st.heads.insert(blob.addr, make_cached_head(&blob, orig.clone(), deformed.clone()));
             st.ours.insert(blob.addr, (blob.hdr, orig.clone(), deformed.clone()));
-            st.found = Some((0x100, 0x200, blob.addr, blob.hdr));
-            st.missed = Some((0x100, 0x200, Instant::now()));
+            st.found = Some((0x100, 0x200, 0, blob.addr, blob.hdr));
+            st.missed = Some((0x100, 0x200, 0, Instant::now()));
             st.shared_cache = Some((blob.addr, false));
             st.shared_roots.insert((blob.addr, 0x300), false);
             st.last_shared_check_ms = 1234;
@@ -1214,8 +1249,8 @@ mod tests {
             st.ours.insert(blob_a.addr, (blob_a.hdr, orig_a.clone(), def_a.clone()));
             // Simulate a second modified head surviving only in `st.ours` after a quiet-window scan clear.
             st.ours.insert(blob_b.addr, (blob_b.hdr, orig_b.clone(), def_b.clone()));
-            st.found = Some((0x100, 0x200, blob_a.addr, blob_a.hdr));
-            st.missed = Some((0x100, 0x200, Instant::now()));
+            st.found = Some((0x100, 0x200, 0, blob_a.addr, blob_a.hdr));
+            st.missed = Some((0x100, 0x200, 0, Instant::now()));
             st.shared_cache = Some((blob_a.addr, false));
             st.shared_roots.insert((blob_a.addr, 0x300), true);
             st.last_shared_check_ms = 9999;
@@ -1263,5 +1298,34 @@ mod tests {
                 (0x700, 0x1234_5678_9abc_def0),
             ]
         );
+    }
+
+    #[test]
+    fn head_slot_and_face_swap_gen_invalidate_cached_head_and_disable_clone_fast_path() {
+        let _fg = crate::face_swap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = crate::probe_logic::TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(HEAD_SLOT, crate::face_swap::P_HEAD);
+        assert_eq!(FACE_SLOT, crate::face_swap::P_FACE);
+
+        crate::face_swap::set_committed(0, None);
+        assert!(allow_same_lead_clones(LUCIA_MODEL));
+
+        let g0 = crate::face_swap::FACE_SWAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let spec = cac_core::faces::FaceSwapSpec {
+            owner_model: 0,
+            head: (0x5d78_8b10, cac_core::faces::BASE_VAR),
+            face_part: None,
+            teeth: None,
+            name: "Mandy".into(),
+            brightness: Some(150),
+        };
+        crate::face_swap::set_committed(0, Some(spec));
+        let g1 = crate::face_swap::FACE_SWAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert!(g1 > g0, "committing a Face Swap bumps FACE_SWAP_GEN");
+        assert!(
+            !allow_same_lead_clones(LUCIA_MODEL),
+            "swapped Lucia head must check ambient crowd sharing instead of stock lead fast-path"
+        );
+        crate::face_swap::set_committed(0, None);
     }
 }

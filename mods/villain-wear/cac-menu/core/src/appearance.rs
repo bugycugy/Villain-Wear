@@ -14,6 +14,8 @@ pub const MAX_FACE_SLIDERS: usize = 64;
 pub const MAX_HAIR_COL: usize = 16;
 /// Most material overrides one look may hold.
 pub const MAX_MAT_OVERRIDES: usize = 512;
+/// Most per-item full-RGB garment dyes one look may hold.
+pub const MAX_GARMENT_DYES: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Appearance {
@@ -35,6 +37,10 @@ pub struct Appearance {
     pub colourways: Vec<(u32, crate::colourway::Colourway)>,
     /// Per-part full-RGB material overrides `(item, part, rgb)`.
     pub mat_overrides: Vec<(u32, u8, [u8; 3])>,
+    /// Per-item full-RGB garment dyes `(item, rgb)` (carried per look alongside `garment_rgb`).
+    pub garment_dyes: Vec<(u32, [u8; 3])>,
+    /// Deliberate same-sex Face Swap (`HEADS` + optional `P_FACE` / `P_TEETH`), `None` = stock head.
+    pub face_swap: Option<crate::faces::FaceSwapSpec>,
     pub outfit: Outfit,
 }
 

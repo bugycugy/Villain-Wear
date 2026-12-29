@@ -231,6 +231,13 @@ impl FeetTrim {
     /// Own size and bigger: none (the model lift alone, unchanged). Bounded: the hips never above their own height,
     /// never lower than the legs' whole share in the skeleton's space (and a quarter more).
     pub fn step(&mut self, size: f32, model_m: f32, hip_to_ankle_m: f32, over_ground: Option<f32>) -> f32 {
+        self.step_with(size, model_m, hip_to_ankle_m, over_ground, true)
+    }
+
+    /// Like [`Self::step`], with `allow_lower` gating downward pushes below `model_m`: upward recovery when feet are
+    /// sunk in the ground (`err < -TRIM_DEADBAND_M`) always runs, while pushing lower than `model_m` is gated so an
+    /// unmeasured boot/sole height at slight short scales (`size >= 0.85`) never drives feet into the floor.
+    pub fn step_with(&mut self, size: f32, model_m: f32, hip_to_ankle_m: f32, over_ground: Option<f32>, allow_lower: bool) -> f32 {
         if !size.is_finite() || size >= 0.999 || size <= 0.0 || !model_m.is_finite() || !hip_to_ankle_m.is_finite() || hip_to_ankle_m <= 0.2 {
             *self = FeetTrim::default();
             return 0.0;
@@ -241,6 +248,9 @@ impl FeetTrim {
         let Some(h) = over_ground.filter(|h| h.is_finite()) else { return self.trim_m };
         let err = h - HIP_ANKLE_M * size;
         if err > TRUST_ABOVE_M || err < -TRUST_BELOW_M || err.abs() < TRIM_DEADBAND_M {
+            return self.trim_m;
+        }
+        if err > 0.0 && !allow_lower {
             return self.trim_m;
         }
         let step = (-TRIM_GAIN * err / size.max(TRIM_SIZE_MIN)).clamp(-TRIM_STEP_M, TRIM_STEP_M);
@@ -615,6 +625,21 @@ mod tests {
             let trim = t.step(0.5, model, 0.96, Some(0.6));
             assert!(model + trim >= lowest - 1e-5);
         }
+    }
+
+    #[test]
+    fn feet_trim_with_allow_lower_false_never_sinks_boots_but_recovers_sunk_feet() {
+        let size = 0.95;
+        let model = standing_hip_lift_m(size, 0.96, false);
+        let mut t = FeetTrim::default();
+        // Thick boots look +4.5 cm above nominal barefoot ankle -> must NOT push lower when allow_lower=false
+        for _ in 0..20 {
+            assert_eq!(t.step_with(size, model, 0.96, Some(HIP_ANKLE_M * size + 0.045), false), 0.0);
+        }
+        // Sunk 4 cm below nominal ankle -> MUST raise back up toward 0.0 even when allow_lower=false
+        let raised = t.step_with(size, model, 0.96, Some(HIP_ANKLE_M * size - 0.04), false);
+        assert!(raised > 0.0, "sunk feet must recover upward: {raised}");
+        assert!(model + raised <= 0.0);
     }
 
     #[test]

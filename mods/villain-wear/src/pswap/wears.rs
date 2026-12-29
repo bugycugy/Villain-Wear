@@ -93,10 +93,14 @@ static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static EVERY_FRAME_HOOKED: AtomicBool = AtomicBool::new(false);
 static PATCHES: Mutex<Vec<Patch>> = Mutex::new(Vec::new());
-/// Our link in the host's detour chain on the dress routine; None when it is hooked with a jump of our own.
-static DRESS_LINK: Mutex<Option<u64>> = Mutex::new(None);
-/// What the link goes on to: the next detour of the chain, or the title's routine.
+/// Our links in the host's detour chains (dress + build/session/add-a-piece/finish/merge on ABI 1.6+).
+static CHAIN_LINKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DRESS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static BUILD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static CREATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ADD_PIECE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static FINISH_STATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static MERGE_STATES_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static WEARS_SAID: AtomicU64 = AtomicU64::new(0);
 
 struct BusyGuard;
@@ -223,9 +227,12 @@ pub struct Lead {
     /// to be dressed in it.
     skin_state: AtomicUsize,
     skin_files: AtomicUsize,
+    skin_source_index: AtomicUsize,
     skin_worn: AtomicBool,
     skin_made: AtomicBool,
     skin_stale: AtomicBool,
+    /// True when `clean_story_npc` was active at boot before `look_pieces` populated; retried in `tick_now`.
+    clean_pending: AtomicBool,
     /// Remaining ticks to retry dressing the player after `put_on()` or `take_off()`.
     dress_retry: AtomicUsize,
     /// True once `is_resident` has been observed during the active retry cycle (so the first resident tick dresses immediately).
@@ -236,8 +243,8 @@ pub struct Lead {
     auto_clothed_from_bare: AtomicBool,
     /// True when `take()` ran at boot before wardrobe tables populated `look_pieces` for look 0; retried in `tick_now`.
     clothed_check_pending: AtomicBool,
-    /// What the every-frame hook last acted on: the character's key, the look, whether off.
-    seen: Mutex<Option<(u64, usize, bool)>>,
+    /// What the every-frame hook last acted on: the character's key, the look, whether off, whether clean_story_npc.
+    seen: Mutex<Option<(u64, usize, bool, bool)>>,
 }
 
 impl Lead {
@@ -266,9 +273,11 @@ impl Lead {
             wearing_pieces: Mutex::new(Vec::new()),
             skin_state: AtomicUsize::new(0),
             skin_files: AtomicUsize::new(0),
+            skin_source_index: AtomicUsize::new(0),
             skin_worn: AtomicBool::new(false),
             skin_made: AtomicBool::new(false),
             skin_stale: AtomicBool::new(false),
+            clean_pending: AtomicBool::new(false),
             dress_retry: AtomicUsize::new(0),
             retry_seen_res: AtomicBool::new(false),
             retry_own: AtomicBool::new(false),
@@ -423,10 +432,65 @@ pub fn dress_pending() -> bool {
     })
 }
 
-/// What the tick dresses lead `lead` for: (character key, look, as the game has them).
-fn wanted(lead: &Lead) -> (u64, usize, bool) {
+/// What the tick dresses lead `lead` for: (character key, look, as the game has them, clean_story_npc).
+fn wanted(lead: &Lead) -> (u64, usize, bool, bool) {
     let key = settings::character(lead.index).key;
-    (key, settings::look(lead.index), settings::restore() || key == 0)
+    (key, settings::look(lead.index), settings::restore() || key == 0, settings::clean_story_npc())
+}
+
+/// True when `key` is a non-lead story NPC (`story_cast` / `cs_*` roster).
+pub(crate) fn is_story_npc_key(key: u64) -> bool {
+    if key == 0 || settings::LEAD_KEYS.contains(&key) {
+        return false;
+    }
+    crate::STORY_CAST.get().is_some_and(|sc| sc.id_of(key).is_some())
+        || super::roster::ALL.iter().any(|c| c.2 == key)
+}
+
+/// Filters a story NPC look's `(item, var)` pairs for Vicki's base-skin clothing strip (`BASE_SKIN_OFF`)
+/// and/or `Clean Story NPC` stock tattoo stripping. NEVER strips `0x4ddc4266` (skin detail colour layer).
+pub(crate) fn filter_story_npc_pieces(
+    whole: &[(u32, u32)],
+    strip_vicki_clothes: bool,
+    strip_tattoos: bool,
+    cat_of_item: impl Fn(u32) -> Option<u32>,
+    catalog_cat: impl Fn(u32) -> Option<String>,
+) -> Pieces {
+    whole
+        .iter()
+        .copied()
+        .filter(|&(item, _)| {
+            if item == crate::parlor_logic::SKIN_DETAIL_KEEP {
+                return true;
+            }
+            if strip_vicki_clothes && BASE_SKIN_OFF.contains(&item) {
+                return false;
+            }
+            if strip_tattoos {
+                let cat = cat_of_item(item);
+                if crate::parlor_logic::is_story_npc_tattoo(item, cat) {
+                    return false;
+                }
+                if cat.is_some_and(cac_core::tattoo_places::is_place) {
+                    return false;
+                }
+                if catalog_cat(item)
+                    .as_deref()
+                    .is_some_and(crate::probe_logic::is_tattoo_category)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CleanLookResult {
+    Made([u8; 16]),
+    Unchanged,
+    NotReady,
 }
 
 pub fn prefetch_story(lead: usize, key: u64) {
@@ -956,11 +1020,13 @@ impl Lead {
         // (Vicki's base skin); if that cannot be made, her last look.
         let fresh_char = self.other.load(Relaxed) != key;
         let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
-        let skin = if asked == count { self.base_skin(other.number, count, filed) } else { None };
+        let clean_on = settings::clean_story_npc() && is_story_npc_key(key);
+        let mut skin = if asked == count { self.base_skin(other.number, count, filed) } else { None };
         let mut index = if skin.is_some() { count } else { asked.min(count - 1) };
         let mut new = skin.unwrap_or_else(|| look_of(other.number, index).0);
         let mut auto_clothed = false;
         let mut clothed_pending = false;
+        let mut clean_pending = false;
         if skin.is_none() && index == 0 && fresh_char && count > 1 {
             match find_clothed_default_look(other.number, count) {
                 ClothedDefault::Found(cand, cand_look) => {
@@ -976,8 +1042,21 @@ impl Lead {
                 ClothedDefault::AlreadyClothed => {}
             }
         }
+        if skin.is_none() && clean_on {
+            match self.compose_clean_look(other.number, index, filed, false, true) {
+                CleanLookResult::Made(made) => {
+                    skin = Some(made);
+                    new = made;
+                }
+                CleanLookResult::NotReady => {
+                    clean_pending = true;
+                }
+                CleanLookResult::Unchanged => {}
+            }
+        }
         self.auto_clothed_from_bare.store(auto_clothed, Relaxed);
         self.clothed_check_pending.store(clothed_pending, Relaxed);
+        self.clean_pending.store(clean_pending, Relaxed);
         let look = self.write_look(&new);
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
@@ -1052,6 +1131,9 @@ impl Lead {
             let ok = dress_in(player, look, what);
             if ok {
                 note_dress_settle(self.index, own, prev);
+                if !own && settings::clean_story_npc() && is_story_npc_key(self.other.load(Relaxed)) {
+                    crate::appearance::request_clean_story_npc_decals();
+                }
             }
             return ok;
         }
@@ -1060,6 +1142,9 @@ impl Lead {
             let ok = dress_in(partner, look, what);
             if ok {
                 note_dress_settle(self.index, own, prev);
+                if !own && settings::clean_story_npc() && is_story_npc_key(self.other.load(Relaxed)) {
+                    crate::appearance::request_clean_story_npc_decals();
+                }
             }
             return ok;
         }
@@ -1087,9 +1172,21 @@ impl Lead {
             return false;
         };
         let count = self.looks.load(Relaxed).max(1);
+        let other_key = self.other.load(Relaxed);
+        let filed = self.filed.load(Relaxed) as u32;
         let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
-        let skin = if asked == count { self.base_skin(other.number, count, self.filed.load(Relaxed) as u32) } else { None };
-        let index = if skin.is_some() { count } else { asked.min(count - 1) };
+        let clean_on = settings::clean_story_npc() && is_story_npc_key(other_key);
+        let mut skin = if asked == count { self.base_skin(other.number, count, filed) } else { None };
+        let index = if asked == count && skin.is_some() { count } else { asked.min(count - 1) };
+        let mut clean_pending = false;
+        if skin.is_none() && clean_on {
+            match self.compose_clean_look(other.number, index, filed, false, true) {
+                CleanLookResult::Made(made) => skin = Some(made),
+                CleanLookResult::NotReady => clean_pending = true,
+                CleanLookResult::Unchanged => {}
+            }
+        }
+        self.clean_pending.store(clean_pending, Relaxed);
         let new = match skin {
             Some(made) => made,
             None => {
@@ -1132,12 +1229,28 @@ impl Lead {
         if self.skin_worn.load(Relaxed) { self.skin_files.load(Relaxed) } else { self.look_ptr() }
     }
 
-    /// Vicki's base skin (see [`BASE_SKIN_OFF`]): her last look's pieces without the five, put
-    /// together by the game's composer in a state of ours, which the look lives in until it is
-    /// made again. `None`: it could not be made now.
+    /// Vicki's base skin (see [`BASE_SKIN_OFF`]): her last look's pieces without the four clothes (and without
+    /// stock tattoos when `clean_story_npc()` is ON), composed into `skin_state`.
     fn base_skin(&self, number: u32, count: usize, filed: u32) -> Option<[u8; 16]> {
+        let strip_tattoos = settings::clean_story_npc() && is_story_npc_key(self.other.load(Relaxed));
+        match self.compose_clean_look(number, count.saturating_sub(1), filed, true, strip_tattoos) {
+            CleanLookResult::Made(out) => Some(out),
+            CleanLookResult::Unchanged | CleanLookResult::NotReady => None,
+        }
+    }
+
+    /// Generalizes `base_skin` to compose any story NPC look into `skin_state` with Vicki's `BASE_SKIN_OFF`
+    /// clothing strip and/or `Clean Story NPC` stock tattoo filtering (NEVER stripping `0x4ddc4266`).
+    fn compose_clean_look(
+        &self,
+        number: u32,
+        source_index: usize,
+        filed: u32,
+        strip_vicki_clothes: bool,
+        strip_tattoos: bool,
+    ) -> CleanLookResult {
         let who = settings::character(self.index).name;
-        let (last, _) = look_of(number, count - 1);
+        let (src, _) = look_of(number, source_index);
         let files = match self.skin_files.load(Relaxed) {
             0 => {
                 let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
@@ -1147,18 +1260,35 @@ impl Lead {
             there => there,
         };
         // SAFETY: 16 bytes of ours, written on the game's own thread.
-        unsafe { std::ptr::copy_nonoverlapping(last.as_ptr(), files as *mut u8, 12) };
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), files as *mut u8, 12) };
         ask_files(self.number.load(Relaxed) as u32, files);
         let Some(whole) = look_pieces(files as u64).filter(|p| !p.is_empty()) else {
-            say(format_args!("{} wears: {who}'s base skin: the pieces of look {} could not be read: not made", self.name, count - 1));
-            return None;
+            say(format_args!(
+                "{} wears: {who}'s clean look: the pieces of look {source_index} could not be read: not made",
+                self.name
+            ));
+            return CleanLookResult::NotReady;
         };
-        let pieces: Pieces = whole.iter().filter(|p| !BASE_SKIN_OFF.contains(&p.0)).copied().collect();
+        let base = BASE.load(Relaxed);
+        let pieces = filter_story_npc_pieces(
+            &whole,
+            strip_vicki_clothes,
+            strip_tattoos,
+            |item| cat_of(base, item),
+            crate::catalog_category,
+        );
+        if pieces.len() == whole.len() {
+            return CleanLookResult::Unchanged;
+        }
         let c = composer();
         let mut out = Sixteen([0; 16]);
         let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
         let stale = self.skin_stale.swap(false, Relaxed);
         let mut made = false;
+        let salt = 0x5a5a_0015u32
+            ^ ((source_index as u32) << 8)
+            ^ if strip_tattoos { 0x4000 } else { 0 }
+            ^ if strip_vicki_clothes { 0x8000 } else { 0 };
         // SAFETY: on the game's own thread, under the game's lock for its composer, with a state
         // that is ours; RAII release guard lives outside the inner `guarded` block so faults never leak `state`.
         if crate::guard::guarded(|| unsafe { (c.lock)(c.the_lock) }).is_ok() {
@@ -1189,7 +1319,7 @@ impl Lead {
                     let entry = (c.entry_of)(state) as usize;
                     if entry >= 0x1_0000 && mem::u32(entry + 4).is_some() {
                         if mem::u32(entry + 4) == Some(0) {
-                            ((entry + 4) as *mut u32).write_unaligned(filed ^ 0x5a5a_0015);
+                            ((entry + 4) as *mut u32).write_unaligned(filed ^ salt);
                         }
                         (c.recompute)(entry as u64);
                         (c.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
@@ -1210,25 +1340,25 @@ impl Lead {
             let _ = crate::guard::guarded(|| unsafe { (c.unlock)(c.the_lock) });
         }
         say(format_args!(
-            "{} wears: {who}'s base skin: look {} has {} pieces, {} left out, {} put together: {}",
+            "{} wears: {who}'s clean look: look {source_index} has {} pieces, {} stripped (vicki_clothes={strip_vicki_clothes}, tattoos={strip_tattoos}), {} kept: {}",
             self.name,
-            count - 1,
             whole.len(),
             whole.len() - pieces.len(),
             pieces.len(),
-            if made { format!("the look made is {:02x?}", &out.0[..12]) } else { "no look came of it".to_string() }
+            if made { format!("made {:02x?}", &out.0[..12]) } else { "no look came of it".to_string() }
         ));
         if !made {
-            return None;
+            return CleanLookResult::NotReady;
         }
         if let Ok(mut held) = self.wearing_pieces.try_lock() {
             *held = pieces;
         }
+        self.skin_source_index.store(source_index, Relaxed);
         self.skin_made.store(true, Relaxed);
-        Some(out.0)
+        CleanLookResult::Made(out.0)
     }
 
-    /// In a new session the base skin's look is gone with the session before: made again at
+    /// In a new session the composed clean/base-skin look is gone with the session before: made again at
     /// the first request to dress or build a ped, into the double-buffered 16 bytes.
     fn skin_again(&self) {
         if !self.skin_worn.load(Relaxed) || self.skin_made.load(Relaxed) {
@@ -1244,7 +1374,18 @@ impl Lead {
         // Tried once a session: if it cannot be made, the look of the session before stays in
         // the 16 bytes and the guard decides.
         self.skin_made.store(true, Relaxed);
-        if let Some(made) = self.base_skin(other.number, self.looks.load(Relaxed).max(1), self.filed.load(Relaxed) as u32) {
+        let count = self.looks.load(Relaxed).max(1);
+        let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
+        let strip_vicki = asked == count && extra_looks(self.index) > 0;
+        let strip_tattoos = settings::clean_story_npc() && is_story_npc_key(key);
+        let src = if strip_vicki {
+            count - 1
+        } else {
+            self.skin_source_index.load(Relaxed).min(count - 1)
+        };
+        if let CleanLookResult::Made(made) =
+            self.compose_clean_look(other.number, src, self.filed.load(Relaxed) as u32, strip_vicki, strip_tattoos)
+        {
             let _ = self.write_look(&made);
         }
     }
@@ -1397,18 +1538,14 @@ impl Lead {
             if owners_outfit(self.index, &pieces) {
                 return None;
             }
+            let beneath_pieces = crate::body_mesh::beneath(self.index, &pieces);
             if self.index == 0 {
-                if lucias_body(&pieces) || part_of_hers(&pieces) {
+                if lucias_body(&beneath_pieces) || part_of_hers(&beneath_pieces) {
                     return None;
                 }
                 return Some(own);
             }
-            // Seen 2026-12-06 on the save itself: the outfit the game puts together for Jason
-            // as himself after he played as Raul holds 13 pieces, 7 of the 37 of his own default
-            // look: his hair and clothes with no body under them. The same guard as for a worn
-            // look: under two thirds of his own look's pieces, and his own default look is put
-            // on in its place.
-            if pieces.iter().any(|(c, _)| crate::appearance_logic::JASON_BODY.contains(c)) {
+            if beneath_pieces.iter().any(|(c, _)| crate::appearance_logic::JASON_BODY.contains(c)) {
                 return None;
             }
             let whole = look_pieces(own)?;
@@ -2269,10 +2406,13 @@ fn dress_gate(regs: &mut Regs) {
         }
     }
     let worn_hash = GATE_WORN_HASH[lead].load(Acquire);
+    let fs_gen = ((crate::face_swap::FACE_SWAP_GEN.load(Relaxed) as u32)
+        ^ (crate::body_mesh::BODY_MESH_GEN.load(Relaxed) as u32).wrapping_mul(0x9e37_79b9))
+        & 0x00ff_ffff;
     let key = (
         u32::from_le_bytes([look[0], look[1], look[2], look[3]]),
         u32::from_le_bytes([look[4], look[5], look[6], look[7]]),
-        (lead as u32) | (u32::from(lock_wear) << 8),
+        (lead as u32) | (u32::from(lock_wear) << 8) | (fs_gen << 9),
         generation,
         worn_hash,
     );
@@ -2413,6 +2553,8 @@ pub(crate) fn gate_make_pending() {
             || crate::appearance_logic::JASON_BODY.contains(&item)
             || crate::body_split::is_body(item)
             || crate::story_body_logic::is_anatomy(item)
+            || crate::face_swap::is_active_face_item_nonblocking(played, item)
+            || crate::body_mesh::is_active_body_item_nonblocking(played, item)
             || cat.is_some_and(|c| crate::appearance_logic::is_person(c) && !crate::appearance_logic::is_grooming(c));
         let grooming = !anatomy
             && (cat.is_some_and(crate::appearance_logic::is_grooming)
@@ -2525,7 +2667,7 @@ pub(crate) fn gate_make_pending() {
                 continue;
             }
         }
-        let gl::Verdict::Replace(list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
+        let gl::Verdict::Replace(mut list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
             if set.title_changed_hair_colour(&game, None, policy) {
                 crate::player_wear::title_dyed_hair(played == 1);
             }
@@ -2535,6 +2677,12 @@ pub(crate) fn gate_make_pending() {
             record(0, game_clothes);
             continue;
         };
+        if !lead_wears_other(played) && crate::face_swap::lead_on_own_body(played) {
+            crate::face_swap::overlay_face_nonblocking(played, &mut list);
+        }
+        if !lead_wears_other(played) && crate::body_mesh::lead_on_own_body(played) {
+            crate::body_mesh::overlay_body_mesh_nonblocking(played, &mut list);
+        }
         if set.title_changed_hair_colour(&game, Some(&list), policy) {
             crate::player_wear::title_dyed_hair(played == 1);
         }
@@ -2973,7 +3121,8 @@ pub(crate) fn looks_with(item: u32) -> Option<Vec<Vec<u32>>> {
     Some(found.into_iter().map(|(_, _, p)| p.iter().map(|x| x.0).collect()).collect())
 }
 
-/// [`crate::story_body_logic::right_face`] for lead `index`, from what is known of the heads the leads wear.
+/// [`crate::story_body_logic::right_face_with_swap`] for lead `index`, from what is known of the heads the leads wear.
+/// Preserves `LUCIAS_FACE` when Lucia wears an active same-sex Face Swap.
 pub(crate) fn right_face(pieces: &mut Vec<(u32, u32)>, index: usize) -> bool {
     let base = crate::preview_copy::base();
     if base == 0 || !pieces.iter().any(|p| crate::story_body_logic::lucias_brows_or_lashes(p.0)) {
@@ -2987,7 +3136,16 @@ pub(crate) fn right_face(pieces: &mut Vec<(u32, u32)>, index: usize) -> bool {
             if on_game_thread() { look_pieces(l as u64) } else { seen_pieces(l) }
         }));
     }
-    crate::story_body_logic::right_face(pieces, &crate::player_wear::chosen_face(key), &looks, &|i| cat_of(base, i))
+    let lucia_swap_head = (index == 0 && !lead_wears_other(0))
+        .then(|| crate::face_swap::active_head_nonblocking(0))
+        .flatten();
+    crate::story_body_logic::right_face_with_swap(
+        pieces,
+        &crate::player_wear::chosen_face(key),
+        &looks,
+        &|i| cat_of(base, i),
+        lucia_swap_head,
+    )
 }
 
 /// The look with the face put right: the head's own brows and lashes for Lucia's, and with `eyes` the player's eye colour
@@ -3005,13 +3163,15 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         return None;
     }
     let eye_on = eyes && crate::add_items::EYE_ON.load(Relaxed);
-    // other brows, eye_on toggle, or another head chosen: made anew
+    // other brows, eye_on toggle, active Face Swap, or another head chosen: made anew
     let fkey = face_key(lead.index);
     let fkey_mix = (fkey as u32)
         ^ ((fkey >> 32) as u32).rotate_left(13)
         ^ ((lead.index as u32) << 24)
         ^ (u32::from(eye_on) << 28)
-        ^ FACE_CACHE_GEN.load(Relaxed).wrapping_mul(0x9e37_79b9);
+        ^ FACE_CACHE_GEN.load(Relaxed).wrapping_mul(0x9e37_79b9)
+        ^ (crate::face_swap::FACE_SWAP_GEN.load(Relaxed) as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (crate::body_mesh::BODY_MESH_GEN.load(Relaxed) as u32).wrapping_mul(0xc2b2_ae35);
     let brows = crate::player_wear::chosen_face(fkey);
     let chosen = brows.iter().chain(head.iter().flat_map(|(kept, hair)| kept.iter().chain(hair))).fold(fkey_mix, |h, p| (h ^ p.0 ^ p.1.rotate_left(7)).wrapping_mul(0x0100_0193));
     let key = (mem::u32(asked as usize)?, mem::u32(asked as usize + 4)? ^ chosen);
@@ -3046,6 +3206,25 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
             say(format_args!("{}: look {:08x} gets the hair and face chosen in the menu: {} of {} pieces go, on go: {}", lead.name, key.0, pieces.iter().filter(|p| !with.contains(p)).count(), pieces.len(), shown(&new)));
             pieces = with;
         }
+    }
+    if !lead.wearing() && crate::face_swap::lead_on_own_body(lead.index) {
+        if let Some(spec) = crate::face_swap::active_for_nonblocking(lead.index) {
+            crate::face_swap::overlay_face_nonblocking(lead.index, &mut pieces);
+            if eye_on {
+                if let Some((f, _)) = spec.face_part {
+                    if let Some(swapped) = crate::add_items::eye_swap(f) {
+                        for p in &mut pieces {
+                            if p.0 == f {
+                                p.0 = swapped;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !lead.wearing() && crate::body_mesh::lead_on_own_body(lead.index) {
+        crate::body_mesh::overlay_body_mesh_nonblocking(lead.index, &mut pieces);
     }
     if right_face(&mut pieces, lead.index) {
         let new: Pieces = pieces.iter().copied().filter(|p| !whole.contains(p)).collect();
@@ -4462,6 +4641,15 @@ pub(crate) fn tick_now() {
                 lead.clothed_check_pending.store(false, Relaxed);
             }
         }
+        // Retry Clean Story NPC composition once wardrobe tables finish populating after boot.
+        if player != 0 && !in_cutscene && lead.clean_pending.load(Relaxed) {
+            if lead.wearing() && settings::clean_story_npc() && is_story_npc_key(lead.other.load(Relaxed)) {
+                lead.clean_pending.store(false, Relaxed);
+                let _ = lead.put_on();
+            } else {
+                lead.clean_pending.store(false, Relaxed);
+            }
+        }
         let key = settings::character(lead.index).key;
         let now = wanted(lead);
         // Wait until a live player ped exists before committing the initial `seen` baseline, so spawn-in-own-body
@@ -5139,58 +5327,99 @@ pub fn install(base: usize) -> Result<(), String> {
     }
     BASE.store(base, Relaxed);
     super::registry::set_base(base);
+    let use_chain = crate::hook::host_has_detours();
     let mut patches: Vec<Patch> = vec![
-        hook::hook_entry(base + BUILD_PED, &BUILD_PED_PROLOGUE, build_entered, "build hook")?,
         // The call site is checked against the routine's address, so it is made before the
-        // entry above is written (the call's bytes do not change).
+        // entry hooks are written (the call's bytes do not change).
         hook::redirect_call(base + WRAPPER_DRESS_SITE, base + APPLY_OUTFIT, dress_called, true, "repeat filter")?,
-        hook::hook_entry(base + CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE, create_entered, "session hook")?,
         hook::redirect_call(base + EVERY_FRAME_SITE, base + EVERY_FRAME_TARGET, tick, false, "every-frame hook")?,
     ];
-    // The composer's "add a piece" (keeps the game's own additions out of a state fitted to the worn look). Left out if the bytes differ.
-    match hook::hook_entry(base + ADD_PIECE, &ADD_PIECE_PROLOGUE, piece_added, "add-a-piece hook") {
-        Ok(patch) => patches.push(patch),
-        Err(why) => say(format_args!("the hook on add-a-piece was not placed: {why}")),
-    }
-    // TEST 12: the finish of a state.
-    match hook::hook_entry(base + FINISH_STATE, &FINISH_STATE_PROLOGUE, state_finished, "test 12: finish-a-state") {
-        Ok(patch) => patches.push(patch),
-        Err(why) => say(format_args!("test 12: the hook on finish-a-state was not placed: {why}")),
-    }
-    // TEST 13: a state put together from a base and item states (same first bytes as the finish).
-    match hook::hook_entry(base + MERGE_STATES, &FINISH_STATE_PROLOGUE, states_merged, "test 13: merge-states") {
-        Ok(patch) => patches.push(patch),
-        Err(why) => say(format_args!("test 13: the hook on merge-states was not placed: {why}")),
+    let mut links: Vec<u64> = Vec::new();
+    let rollback_links = |links: &mut Vec<u64>| {
+        for h in links.drain(..) {
+            let _ = crate::hook::leave_chain(h);
+        }
+    };
+    let mut place_entry = |rva: usize, prologue: &[u8], before: hook::Before, orig: &'static AtomicUsize, what: &'static str, required: bool| -> Result<(), String> {
+        let addr = base + rva;
+        if use_chain {
+            match crate::hook::join_chain_before(addr, prologue, before, orig) {
+                Ok(h) => {
+                    links.push(h);
+                    return Ok(());
+                }
+                Err(why) => {
+                    if required {
+                        return Err(format!("{what}: {why}"));
+                    }
+                    say(format_args!("the hook on {what} was not placed: {why}"));
+                    return Ok(());
+                }
+            }
+        }
+        match hook::hook_entry(addr, prologue, before, what) {
+            Ok(p) => {
+                patches.push(p);
+                Ok(())
+            }
+            Err(why) => {
+                if required {
+                    Err(why)
+                } else {
+                    say(format_args!("the hook on {what} was not placed: {why}"));
+                    Ok(())
+                }
+            }
+        }
+    };
+    if let Err(why) = place_entry(BUILD_PED, &BUILD_PED_PROLOGUE, build_entered, &BUILD_ORIGINAL, "build hook", true)
+        .and_then(|()| place_entry(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE, create_entered, &CREATE_ORIGINAL, "session hook", true))
+        .and_then(|()| place_entry(ADD_PIECE, &ADD_PIECE_PROLOGUE, piece_added, &ADD_PIECE_ORIGINAL, "add-a-piece hook", false))
+        .and_then(|()| place_entry(FINISH_STATE, &FINISH_STATE_PROLOGUE, state_finished, &FINISH_STATE_ORIGINAL, "test 12: finish-a-state", false))
+        .and_then(|()| place_entry(MERGE_STATES, &FINISH_STATE_PROLOGUE, states_merged, &MERGE_STATES_ORIGINAL, "test 13: merge-states", false))
+    {
+        rollback_links(&mut links);
+        return Err(why);
     }
     // The dress routine is one other mods hook too: a link of the host's detour chain where it has one. Else a jump at
     // the entry, in front of a detour found there (Modmee's dress gate, VISE-style loaders).
     // It returns al 1 when the dress is queued and 0 when refused (null ped, full queue, no draw proxy...): the hook
     // may refuse the same way (size_guard). Last, as a link is live at once.
     let dress = base + APPLY_OUTFIT;
-    let link = match crate::hook::join_chain_refusing(dress, &APPLY_OUTFIT_PROLOGUE, outfit_entered, &DRESS_ORIGINAL) {
+    match crate::hook::join_chain_refusing(dress, &APPLY_OUTFIT_PROLOGUE, outfit_entered, &DRESS_ORIGINAL) {
         Ok(link) => {
             say(format_args!("dress hook: in the host's detour chain"));
-            Some(link)
+            links.push(link);
+        }
+        Err(alone) if use_chain => {
+            rollback_links(&mut links);
+            return Err(format!("dress hook: {alone}"));
         }
         Err(alone) => {
-            let (patch, chained) = crate::hook::hook_entry_chainable_refusing(dress, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook")?;
+            let (patch, chained) = match crate::hook::hook_entry_chainable_refusing(dress, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook") {
+                Ok(v) => v,
+                Err(why) => {
+                    rollback_links(&mut links);
+                    return Err(why);
+                }
+            };
             say(format_args!("dress hook: {} ({alone})", if chained { "another tool's detour was at the entry: chained in front of it" } else { "the entry was the title's own: hooked directly" }));
             patches.push(patch);
-            None
         }
-    };
-    *DRESS_LINK.lock().unwrap_or_else(|e| e.into_inner()) = link;
+    }
+    *CHAIN_LINKS.lock().unwrap_or_else(|e| e.into_inner()) = links;
     if let Err(why) = hook::write_live(&patches) {
-        leave_dress_chain();
+        leave_chain_links();
         return Err(why);
     }
     if UNLOADING.load(Acquire) {
-        leave_dress_chain();
+        leave_chain_links();
         let undo: Vec<Patch> = patches.iter().map(crate::hook::undo).collect();
         let _ = hook::write_live(&undo);
         return Err("unloading".into());
     }
-    let count = patches.len() + usize::from(link.is_some());
+    let link_count = CHAIN_LINKS.lock().map(|g| g.len()).unwrap_or(0);
+    let count = patches.len() + link_count;
     if let Ok(mut g) = PATCHES.lock() {
         *g = patches;
     }
@@ -5199,10 +5428,10 @@ pub fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn leave_dress_chain() {
-    if let Ok(mut link) = DRESS_LINK.try_lock() {
-        if link.is_some_and(crate::hook::leave_chain) {
-            *link = None;
+fn leave_chain_links() {
+    if let Ok(mut links) = CHAIN_LINKS.try_lock() {
+        for h in links.drain(..) {
+            let _ = crate::hook::leave_chain(h);
         }
     }
 }
@@ -5211,7 +5440,7 @@ fn leave_dress_chain() {
 pub fn unload() {
     UNLOADING.store(true, Release);
     EVERY_FRAME_HOOKED.store(false, Release);
-    leave_dress_chain();
+    leave_chain_links();
     let undo: Vec<Patch> = PATCHES
         .try_lock()
         .map(|p| p.iter().map(crate::hook::undo).collect())
@@ -5234,7 +5463,7 @@ pub fn unload() {
 pub fn code_ready(base: usize) -> bool {
     let check = |rva: usize, bytes: &[u8]| {
         let mut b = vec![0u8; bytes.len()];
-        mem::bytes(base + rva, &mut b) && b == bytes
+        crate::hook::original_bytes(base + rva, &mut b) && b == bytes
     };
     let call = |site: usize, target: usize| {
         let mut b = [0u8; 5];
@@ -5243,7 +5472,8 @@ pub fn code_ready(base: usize) -> bool {
     // the dress routine may already carry another tool's detour (the hook chains in front of it)
     let dress_ok = {
         let mut b = [0u8; APPLY_OUTFIT_PROLOGUE.len()];
-        mem::bytes(base + APPLY_OUTFIT, &mut b) && hook::call_site_ok(&b, &APPLY_OUTFIT_PROLOGUE)
+        (crate::hook::original_bytes(base + APPLY_OUTFIT, &mut b) && b == APPLY_OUTFIT_PROLOGUE)
+            || (mem::bytes(base + APPLY_OUTFIT, &mut b) && hook::call_site_ok(&b, &APPLY_OUTFIT_PROLOGUE))
     };
     dress_ok
         && check(BUILD_PED, &BUILD_PED_PROLOGUE)
@@ -5685,5 +5915,51 @@ mod gate_tests {
         );
         assert_eq!(stand_dress_target(ClothedDefault::NotReady, true, || [0u8; 16]), None);
         assert_eq!(stand_dress_target(ClothedDefault::NotReady, false, || cal_look0), None);
+    }
+
+    #[test]
+    fn clean_story_npc_filter_strips_cal_vicki_mandy_tattoos_and_keeps_skin_detail() {
+        const SKIN_DETAIL: u32 = 0x4ddc_4266;
+        const CAL_TAT_1: u32 = 0x7591_a980;
+        const CAL_TAT_2: u32 = 0xefd5_6aed;
+        const VICKI_TAT_1: u32 = 0x56c8_472f;
+        const VICKI_TAT_2: u32 = 0x9349_b1d7;
+        const MANDY_TAT: u32 = 0xa28d_f068;
+        const CAL_TORSO: u32 = 0x7333_67a8;
+        const VICKI_SHIRT: u32 = BASE_SKIN_OFF[0];
+
+        assert!(is_story_npc_key(0x78b2_6fde_4636_0cd8), "Cal is story NPC");
+        assert!(is_story_npc_key(VICKI_KEY), "Vicki is story NPC");
+        assert!(!is_story_npc_key(LUCIA_KEY), "Lucia is lead");
+        assert!(!is_story_npc_key(JASON_KEY), "Jason is lead");
+
+        let whole = vec![
+            (CAL_TORSO, 1),
+            (SKIN_DETAIL, 1),
+            (CAL_TAT_1, 1),
+            (CAL_TAT_2, 1),
+            (VICKI_TAT_1, 1),
+            (VICKI_TAT_2, 1),
+            (MANDY_TAT, 1),
+            (VICKI_SHIRT, 1),
+        ];
+        let cleaned = filter_story_npc_pieces(
+            &whole,
+            false,
+            true,
+            |i| match i {
+                CAL_TAT_1 => Some(0xeb40_99ee),
+                CAL_TAT_2 => Some(0xb7e3_3546),
+                VICKI_TAT_1 => Some(0x766e_f65a),
+                VICKI_TAT_2 => Some(0x312f_a0f1),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(cleaned, vec![(CAL_TORSO, 1), (SKIN_DETAIL, 1), (VICKI_SHIRT, 1)]);
+
+        // With strip_vicki_clothes = true too, Vicki's BASE_SKIN_OFF strips while 0x4ddc4266 stays.
+        let vicki_clean = filter_story_npc_pieces(&whole, true, true, |_| None, |_| None);
+        assert_eq!(vicki_clean, vec![(CAL_TORSO, 1), (SKIN_DETAIL, 1)]);
     }
 }

@@ -85,7 +85,12 @@ pub fn install(base: usize) {
             }
             "in the host's detour chain"
         }
-        Err(_) => {
+        Err(chain_err) => {
+            if hook::host_has_detours() {
+                return crate::log(&format!(
+                    "npc items: item lookup detour chain refused ({chain_err}); leaving {entry:#x} untouched for other mods"
+                ));
+            }
             let (patch, chained) = match hook::hook_entry_chainable(entry, &l::DEF_LOOKUP_PROLOGUE, lookup_entered, "npc items: item lookup") {
                 Ok(v) => v,
                 Err(e) => return crate::log(&format!("npc items: hook not placed: {e}")),

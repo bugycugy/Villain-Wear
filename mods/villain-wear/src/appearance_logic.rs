@@ -319,6 +319,17 @@ pub struct Learned {
 }
 
 pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Learned {
+    learn_for_clean(before, samples, skip_hair, false)
+}
+
+/// Like [`learn`], excluding stripped stock story NPC tattoos from `expect` when `clean_story_npc` is active
+/// so the appearance watcher never fights with `Clean Story NPC` by re-applying stock tattoos.
+pub fn learn_for_clean(
+    before: &[u32],
+    samples: &[Vec<(u32, u32)>],
+    skip_hair: bool,
+    clean_story_npc: bool,
+) -> Learned {
     let mut expect = Vec::new();
     let mut brought = Vec::new();
     for s in samples {
@@ -327,6 +338,9 @@ pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Le
                 continue;
             }
             brought.push(i);
+            if clean_story_npc && crate::parlor_logic::is_story_npc_tattoo(i, Some(c)) {
+                continue;
+            }
             // Kerosene 0.11.1 (#116): skin detail and make-up never tell whether the look is on (the game and other
             // mods change them; a missing one made the watcher put the look back again and again)
             if (is_person(c) && !is_skin_detail(c)) || (!skip_hair && is_hair(c)) {
@@ -335,6 +349,19 @@ pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Le
         }
     }
     Learned { expect: sorted(expect), brought: sorted(brought) }
+}
+
+/// Filters an existing `expect` list when `clean_story_npc` is active so previously learned stock NPC tattoo
+/// items never trigger watcher re-applies.
+pub fn filter_expect_clean(expect: &[u32], clean_story_npc: bool, cat_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    if !clean_story_npc {
+        return expect.to_vec();
+    }
+    expect
+        .iter()
+        .copied()
+        .filter(|&i| !crate::parlor_logic::is_story_npc_tattoo(i, cat_of(i)))
+        .collect()
 }
 
 /// Is the look still on: more than half of its expected pieces are worn. Nothing to tell it by (empty): yes.
@@ -1113,6 +1140,44 @@ mod tests {
         assert_eq!(menu_state(&c, &st, Lead::Jason), None);
         st.for_spec(Lead::Lucia, "vicki#0").restored = true;
         assert_eq!(menu_state(&c, &st, Lead::Lucia), Some((false, "Vicki".into())));
+    }
+
+    #[test]
+    fn clean_story_npc_excludes_stock_tattoos_from_expect_without_dropping_body_or_skin_detail() {
+        const CAL_HEAD: u32 = 0x83bc_fe34;
+        const CAL_UPPER: u32 = 0x7333_67a8;
+        const CAL_TAT_HEAD: u32 = 0x7591_a980;
+        const CAL_TAT_BODY: u32 = 0xefd5_6aed;
+        const VICKI_TAT_1: u32 = 0x56c8_472f;
+        const VICKI_TAT_2: u32 = 0x9349_b1d7;
+        const SKIN_DETAIL: u32 = 0x4ddc_4266;
+
+        let sample = vec![
+            (CAL_HEAD, 0x378A_D10C),
+            (CAL_UPPER, 0x3817_131D),
+            (CAL_TAT_HEAD, 0xeb40_99ee),
+            (CAL_TAT_BODY, 0xb7e3_3546),
+            (VICKI_TAT_1, 0x766e_f65a),
+            (VICKI_TAT_2, 0x312f_a0f1),
+            (SKIN_DETAIL, 0x3817_131D),
+        ];
+        let learned = learn_for_clean(&[], &[sample], false, true);
+        assert!(learned.expect.contains(&CAL_HEAD));
+        assert!(learned.expect.contains(&CAL_UPPER));
+        assert!(learned.expect.contains(&SKIN_DETAIL), "0x4ddc4266 must stay");
+        assert!(!learned.expect.contains(&CAL_TAT_HEAD));
+        assert!(!learned.expect.contains(&CAL_TAT_BODY));
+        assert!(!learned.expect.contains(&VICKI_TAT_1));
+        assert!(!learned.expect.contains(&VICKI_TAT_2));
+
+        let pre_existing = vec![CAL_HEAD, CAL_UPPER, CAL_TAT_HEAD, CAL_TAT_BODY, VICKI_TAT_1, VICKI_TAT_2, SKIN_DETAIL];
+        let filtered = filter_expect_clean(&pre_existing, true, |i| match i {
+            CAL_TAT_BODY => Some(0xb7e3_3546),
+            VICKI_TAT_2 => Some(0x312f_a0f1),
+            _ => None,
+        });
+        assert_eq!(filtered, vec![CAL_HEAD, CAL_UPPER, SKIN_DETAIL]);
+        assert_eq!(filter_expect_clean(&pre_existing, false, |_| None), pre_existing);
     }
 }
 

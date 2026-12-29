@@ -510,6 +510,8 @@ pub fn wear_full_reset(lead: Gender, pieces: &[Piece], app: &mut cac_ui::app::Ap
     crate::body_shape::full_reset(lead_model, active_key);
     crate::face_sculpt::full_reset(lead_model, active_key);
     crate::face_mesh::full_reset();
+    crate::face_swap::set_committed(lead_idx, None);
+    crate::body_mesh::reset_stock(lead_idx);
     set_aside_quick_outfit(lead);
     on_character_switch(lead == Gender::Male);
     crate::log(&format!(
@@ -534,6 +536,8 @@ const RESET_STATE: &[&str] = &[
     "villain-wear-saved-outfit-",
     "villain-wear-hairstyle",
     "villain-wear-worn",
+    "villain-wear-faceswap",
+    "villain-wear-bodymesh",
 ];
 
 /// Copies the state files Full reset changes into a new `villain-wear-before-reset/<unix seconds>/`; the count copied.
@@ -598,9 +602,9 @@ fn effective_model_for_own(model: u64) -> u64 {
 
 /// The body pieces `look` may put on the ped of `model`: ONLY the active character's own pieces
 /// (`outfits_logic::own_pieces(active)`), plus the active unswapped stock lead's own essential anatomy
-/// from `story_body_logic::fresh_outfit` so unswapped Jason/Lucia stay recognized before the outfits table
-/// finishes loading. Never extends `own` with donor look pieces or another character's anatomy.
-pub fn own_for(model: u64, _look: &Appearance) -> Vec<u32> {
+/// from `story_body_logic::fresh_outfit` and any validated deliberate `look.face_swap` pieces.
+/// Never extends `own` with donor look pieces or another character's full-body anatomy.
+pub fn own_for(model: u64, look: &Appearance) -> Vec<u32> {
     let active = effective_model_for_own(model);
     let mut own = crate::outfits_logic::own_pieces(active);
     if active == model {
@@ -613,6 +617,16 @@ pub fn own_for(model: u64, _look: &Appearance) -> Vec<u32> {
             for (item, _) in crate::story_body_logic::fresh_outfit(who) {
                 if crate::story_body_logic::is_anatomy(item) && !own.contains(&item) {
                     own.push(item);
+                }
+            }
+            if let Some(spec) = &look.face_swap {
+                let lead_idx = usize::from(who == crate::story_body_logic::CHAR_JASON);
+                if crate::face_swap::is_safe_spec_for_lead(lead_idx, spec) {
+                    for h in spec.item_hashes() {
+                        if !own.contains(&h) {
+                            own.push(h);
+                        }
+                    }
                 }
             }
         }
@@ -651,20 +665,34 @@ pub(crate) fn normalize_saved_id(id: u32) -> Option<u32> {
 pub fn split_look_pieces(look: &Appearance, own: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>) {
     let mut items = Vec::with_capacity(look.outfit.len());
     let mut vars = Vec::new();
+    let face_swap_allowed: Vec<u32> = look
+        .face_swap
+        .as_ref()
+        .filter(|s| {
+            cac_core::faces::is_safe_face_pieces(
+                s.owner_model,
+                s.head.0,
+                s.face_part.map(|p| p.0),
+                s.teeth.map(|p| p.0),
+            )
+        })
+        .map(|s| s.item_hashes())
+        .unwrap_or_default();
     for p in look.outfit.pieces() {
         let Some(item) = normalize_saved_id(p.item) else { continue };
         if crate::preview_copy::is_perschar_dirt_item(item) {
             continue;
         }
+        let in_own = own.contains(&item) || face_swap_allowed.contains(&item);
         let is_eye = is_eye_item(item);
         let is_foreign_body = (crate::probe_logic::is_model_anatomy_piece(item)
             || (crate::story_body_logic::is_anatomy(item) && !is_eye))
-            && !own.contains(&item);
+            && !in_own;
         let is_foreign_eye = is_eye
             && !own.is_empty()
             && crate::catalog().is_some_and(|c| c.get(item).is_none())
             && !crate::add_items_logic::is_eye_child(item)
-            && !own.contains(&item);
+            && !in_own;
         if is_foreign_body || is_foreign_eye {
             continue;
         }
@@ -682,7 +710,20 @@ pub fn split_look_pieces(look: &Appearance, own: &[u32]) -> (Vec<u32>, Vec<(u32,
     (items, vars)
 }
 
-/// Captures a complete live `Appearance` from `pieces` plus all live sliders, eyes, hair colour, colourways and mat overrides.
+/// Resolves the model key used to snapshot/apply per-model RGB garment dyes in `cac_body_pure::garment_rgb`.
+fn effective_dye_model(lead: Gender) -> u64 {
+    let tm = crate::preview_copy::TARGET_MODEL.load(Relaxed);
+    if tm != 0 {
+        return tm;
+    }
+    match lead {
+        Gender::Male => cac_core::JASON_KEY,
+        Gender::Female => cac_core::LUCIA_KEY,
+        Gender::Any => crate::coll_dress::PLAYER_MODEL.load(Relaxed),
+    }
+}
+
+/// Captures a complete live `Appearance` from `pieces` plus all live sliders, eyes, hair colour, colourways, mat overrides and garment RGB dyes.
 /// Mirrors `cac_ui::app::App::capture_live_appearance` so both paths record identical fields.
 pub fn capture_live_appearance(
     lead: Gender,
@@ -742,11 +783,20 @@ pub fn capture_live_appearance(
             }
         }
     }
+    let worn_all: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
     if let Some(cw_lead) = CwLead::of_body(lead) {
-        let worn: Vec<u32> = look.outfit.pieces().iter().map(|p| p.item).collect();
-        look.colourways = colourways.of_lead(cw_lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn, *i)).collect();
+        look.colourways = colourways.of_lead(cw_lead).into_iter().filter(|(i, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i)).collect();
     }
     look.mat_overrides = mat_overrides.entries().collect();
+    look.garment_dyes = cac_body_pure::garment_rgb::snapshot_for_look(effective_dye_model(lead))
+        .into_iter()
+        .filter(|(item, _)| worn_all.contains(item))
+        .take(cac_core::appearance::MAX_GARMENT_DYES)
+        .map(|(item, rgb24)| (item, cac_body_pure::garment_rgb::u32_to_rgb(rgb24)))
+        .collect();
+    if !lead_swapped_to_other(lead) {
+        look.face_swap = crate::face_swap::active_for(lead_index(lead));
+    }
     look
 }
 
@@ -757,10 +807,12 @@ pub fn capture_live_appearance(
 struct Leave {
     body: bool,
     face: bool,
+    face_swap: bool,
     eye: bool,
     hair: bool,
     colourways: bool,
     mats: bool,
+    garment_dyes: bool,
 }
 
 fn leave_alone(look: &Appearance, why: &str) -> Leave {
@@ -771,19 +823,23 @@ fn leave_alone(look: &Appearance, why: &str) -> Leave {
         return Leave {
             body: true,
             face: true,
+            face_swap: look.face_swap.is_none(),
             eye: look.eye_rgb.is_none(),
             hair: false,
             colourways: look.colourways.is_empty(),
             mats: look.mat_overrides.is_empty(),
+            garment_dyes: look.garment_dyes.is_empty(),
         };
     }
     Leave {
         body: look.body_size.is_none() && look.sliders().is_empty(),
         face: look.face_sliders.is_empty(),
+        face_swap: look.face_swap.is_none(),
         eye: look.eye_rgb.is_none(),
         hair: false,
         colourways: look.colourways.is_empty(),
         mats: look.mat_overrides.is_empty(),
+        garment_dyes: look.garment_dyes.is_empty(),
     }
 }
 
@@ -793,27 +849,33 @@ fn leave_for_scope(look: &Appearance, scope: cac_ui::app::LookScope) -> Leave {
         LookScope::Outfit => Leave {
             body: true,
             face: true,
+            face_swap: true,
             eye: look.eye_rgb.is_none(),
             hair: false,
             colourways: look.colourways.is_empty(),
             mats: look.mat_overrides.is_empty(),
+            garment_dyes: false,
         },
         LookScope::Whole => Leave::default(),
         LookScope::Body => Leave {
             body: false,
             face: true,
+            face_swap: true,
             eye: true,
             hair: true,
             colourways: true,
             mats: true,
+            garment_dyes: true,
         },
         LookScope::Face => Leave {
             body: true,
             face: false,
+            face_swap: false,
             eye: true,
             hair: true,
             colourways: true,
             mats: true,
+            garment_dyes: true,
         },
     }
 }
@@ -879,6 +941,15 @@ fn apply_live_extras_with_leave(
                 f.warp.clear();
                 f.rev += 1;
             }
+        }
+    }
+
+    // 2b. Face Swap -> face_swap (applied on Whole/Face/full_reset/restore_point; untouched on Outfit/Body)
+    if !leave.face_swap && !lead_swapped_to_other(lead) {
+        let idx = lead_index(lead);
+        if crate::face_swap::committed_for(idx) != look.face_swap || crate::face_swap::preview_for(idx).is_some() {
+            crate::face_swap::set_committed(idx, look.face_swap.clone());
+            needs_bump = true;
         }
     }
 
@@ -983,6 +1054,19 @@ fn apply_live_extras_with_leave(
 
     if app.is_none() && (cw_changed || mat_changed) {
         *ui_refresh().lock().unwrap_or_else(|e| e.into_inner()) = Some((cw_book, mat_book));
+    }
+
+    // 7. Garment RGB dyes -> cac_body_pure::garment_rgb (applied on Whole/Outfit/full_reset/restore_point; empty slice clears stock)
+    if !leave.garment_dyes {
+        let dye_model = effective_dye_model(lead);
+        let packed: Vec<(u32, u32)> = look
+            .garment_dyes
+            .iter()
+            .map(|&(item, rgb)| (item, cac_body_pure::garment_rgb::rgb_to_u32(rgb)))
+            .collect();
+        if cac_body_pure::garment_rgb::apply_look_dyes(dye_model, &packed) {
+            needs_bump = true;
+        }
     }
 
     needs_bump
@@ -1356,22 +1440,23 @@ mod tests {
         a.hair_col.push("0 1 200 80 60 0 45 70 85 0".into());
         a.colourways.push((0x6df7_e091, Colourway { palette: 0x1a5e_6fbf, rows: [0x39, 0x06, 0x00] }));
         a.mat_overrides.push((0xc698_79c5, 0, [0xbc, 0x4a, 0x00]));
+        a.garment_dyes.push((item, [0x12, 0x34, 0x56]));
         a
     }
 
     #[test]
     fn put_on_without_the_menu_leaves_what_the_look_was_saved_without() {
         let bare = sample_look(0x1111, 0);
-        assert_eq!(leave_alone(&bare, "menu"), Leave::default(), "a full look sets every part in the menu");
-        assert_eq!(leave_alone(&bare, "headless"), Leave::default(), "a full look sets every part headless");
+        assert_eq!(leave_alone(&bare, "menu"), Leave { face_swap: true, ..Leave::default() }, "a full look without face_swap leaves face_swap alone");
+        assert_eq!(leave_alone(&bare, "headless"), Leave { face_swap: true, ..Leave::default() }, "a full look without face_swap leaves face_swap alone");
         assert_eq!(
             leave_alone(&bare, "startup_quick_outfit"),
-            Leave { body: true, face: true, eye: false, hair: false, colourways: false, mats: false },
+            Leave { body: true, face: true, face_swap: true, eye: false, hair: false, colourways: false, mats: false, garment_dyes: false },
             "startup quick outfit never clobbers body or face sliders"
         );
         let mut outfit_only = Appearance::new();
         outfit_only.outfit = Outfit::from_pieces([Piece { item: 0x1111, pack: 0 }]);
-        let all_left = Leave { body: true, face: true, eye: true, hair: false, colourways: true, mats: true };
+        let all_left = Leave { body: true, face: true, face_swap: true, eye: true, hair: false, colourways: true, mats: true, garment_dyes: true };
         assert_eq!(leave_alone(&outfit_only, "headless"), all_left, "headless clothing-only look preserves sliders");
         assert_eq!(leave_alone(&outfit_only, "menu"), all_left, "in-menu clothing-only look preserves sliders");
         assert_eq!(leave_alone(&outfit_only, "full_reset"), Leave::default(), "full_reset clears every section");
@@ -1384,26 +1469,59 @@ mod tests {
         let full = sample_look(0x1111, 0);
         assert_eq!(
             leave_for_scope(&full, LookScope::Outfit),
-            Leave { body: true, face: true, eye: false, hair: false, colourways: false, mats: false },
-            "Outfit scope never touches body or face sliders even if saved in the slot"
+            Leave { body: true, face: true, face_swap: true, eye: false, hair: false, colourways: false, mats: false, garment_dyes: false },
+            "Outfit scope never touches body, face sliders, or face_swap even if saved in the slot"
         );
         assert_eq!(leave_for_scope(&full, LookScope::Whole), Leave::default());
         assert_eq!(
             leave_for_scope(&full, LookScope::Body),
-            Leave { body: false, face: true, eye: true, hair: true, colourways: true, mats: true }
+            Leave { body: false, face: true, face_swap: true, eye: true, hair: true, colourways: true, mats: true, garment_dyes: true }
         );
         assert_eq!(
             leave_for_scope(&full, LookScope::Face),
-            Leave { body: true, face: false, eye: true, hair: true, colourways: true, mats: true }
+            Leave { body: true, face: false, face_swap: false, eye: true, hair: true, colourways: true, mats: true, garment_dyes: true }
         );
         let mut outfit_only = Appearance::new();
         outfit_only.outfit = Outfit::from_pieces([Piece { item: 0x1111, pack: 0 }]);
-        assert_eq!(leave_for_scope(&outfit_only, LookScope::Whole), Leave::default(), "Whole scope resets omitted sliders to stock");
+        assert_eq!(leave_for_scope(&outfit_only, LookScope::Whole), Leave::default(), "Whole scope resets omitted sliders, garment_dyes, and face_swap to stock");
+        assert_eq!(
+            leave_for_scope(&outfit_only, LookScope::Outfit),
+            Leave { body: true, face: true, face_swap: true, eye: true, hair: false, colourways: true, mats: true, garment_dyes: false },
+            "Outfit scope clears garment dyes when the look has none"
+        );
         assert_eq!(
             leave_for_scope(&outfit_only, LookScope::Body),
-            Leave { body: false, face: true, eye: true, hair: true, colourways: true, mats: true },
-            "Body scope resets body sliders to stock when slot had none"
+            Leave { body: false, face: true, face_swap: true, eye: true, hair: true, colourways: true, mats: true, garment_dyes: true },
+            "Body scope resets body sliders to stock when slot had none and leaves face_swap & garment_dyes untouched"
         );
+    }
+
+    #[test]
+    fn face_swap_pieces_are_whitelisted_by_own_for_and_split_look_pieces() {
+        const MANDY_HEAD: u32 = 0x5d78_8b10;
+        const MANDY_FACE: u32 = 0x9342_c964;
+        const SHIRT: u32 = 0x1234_5678;
+        let mut look = Appearance::new();
+        look.face_swap = Some(cac_core::faces::FaceSwapSpec {
+            owner_model: 0x1122_3344_5566_7788,
+            head: (MANDY_HEAD, DEFAULT_PACK),
+            face_part: Some((MANDY_FACE, DEFAULT_PACK)),
+            teeth: None,
+            name: "Mandy".into(),
+            brightness: Some(150),
+        });
+        look.outfit = Outfit::from_pieces([
+            Piece { item: MANDY_HEAD, pack: DEFAULT_PACK },
+            Piece { item: MANDY_FACE, pack: DEFAULT_PACK },
+            Piece { item: SHIRT, pack: DEFAULT_PACK },
+        ]);
+        let own = own_for(cac_core::LUCIA_KEY, &look);
+        assert!(own.contains(&MANDY_HEAD));
+        assert!(own.contains(&MANDY_FACE));
+        let (items, _) = split_look_pieces(&look, &own);
+        assert!(items.contains(&MANDY_HEAD));
+        assert!(items.contains(&MANDY_FACE));
+        assert!(items.contains(&SHIRT));
     }
 
     #[test]

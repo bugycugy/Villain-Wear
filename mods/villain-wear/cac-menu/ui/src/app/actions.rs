@@ -1,25 +1,33 @@
 use super::*;
 
 impl App {
-    /// Tabs whose cards can be dyed: clothing and headwear (owner 12-17).
+    /// Tabs whose cards can be dyed: clothing, headwear, and accessories (masks, gloves, bags, glasses, watches).
     pub(super) fn dye_tab(t: Tab) -> bool {
-        matches!(t, Tab::Clothing | Tab::Headwear)
+        matches!(t, Tab::Clothing | Tab::Headwear | Tab::Accessories)
     }
 
-    /// The wardrobe item the Garment Studio bases a garment on: the piece last chosen on Clothing or Headwear.
+    /// The wardrobe item the Garment Studio bases a garment on: the piece last chosen on Clothing, Headwear, or Accessories.
     pub(crate) fn garment_base(&self) -> Option<cac_core::garment_studio::Base> {
         let id = self.last_clothing_item?;
         let it = self.backend.catalog().get(id)?;
         Some(cac_core::garment_studio::Base { item: id, name: it.name.clone(), category: it.category.clone(), gender: it.gender })
     }
 
-    /// Locks Garment Dye to the card the user is on: its worn item, or else the piece last put on from
-    /// this tab. Nothing else is ever dyed from the panel (owner 12-17).
+    /// Locks Garment Dye to the card the user is on: its worn item, or else a worn dyeable item from
+    /// this tab, or the piece last put on. Nothing else is ever dyed from the panel (owner 12-17).
     pub(super) fn select_garment_dye_for_context(&mut self) {
+        if self.grillz_color.is_open() {
+            self.grillz_color.close();
+        }
         let worn = self.equipped_items();
-        let focused = self.results.get(self.focus).and_then(|&m| self.models.get(m)).and_then(|m| m.items.iter().copied().find(|i| worn.contains(i)));
-        let target = focused.or(self.last_clothing_item.filter(|i| worn.contains(i)));
-        {
+        let focused = self
+            .results
+            .get(self.focus)
+            .and_then(|&m| self.models.get(m))
+            .and_then(|m| m.items.iter().copied().find(|i| worn.contains(i)));
+        let in_tab = |id: u32| self.results.iter().filter_map(|&m| self.models.get(m)).any(|m| m.items.contains(&id));
+        let tab_last = self.last_clothing_item.filter(|&i| worn.contains(&i) && in_tab(i));
+        let tab_worn_dyeable = {
             let mut g = cac_body_pure::garment_rgb::lock();
             for p in &mut g.pieces {
                 if p.label.starts_with("Piece #") {
@@ -28,7 +36,16 @@ impl App {
                     }
                 }
             }
-        }
+            self.results
+                .iter()
+                .filter_map(|&m| self.models.get(m))
+                .flat_map(|m| m.items.iter().copied())
+                .find(|i| worn.contains(i) && g.pieces.iter().any(|p| p.item == *i))
+        };
+        let target = focused
+            .or(tab_last)
+            .or(tab_worn_dyeable)
+            .or(self.last_clothing_item.filter(|i| worn.contains(i)));
         self.garment_dye.set_target(target);
     }
 
@@ -518,6 +535,16 @@ impl App {
             .mat_overrides
             .entries()
             .filter(|(i, _, _)| cac_core::mat_override::colour_key_worn(&worn_all, *i))
+            .collect();
+        let dye_model = self
+            .addon_model
+            .filter(|&m| m != 0)
+            .unwrap_or_else(|| if self.body == Gender::Male { cac_core::JASON_KEY } else { cac_core::LUCIA_KEY });
+        look.garment_dyes = cac_body_pure::garment_rgb::snapshot_for_look(dye_model)
+            .into_iter()
+            .filter(|(item, _)| worn_all.contains(item))
+            .take(cac_core::appearance::MAX_GARMENT_DYES)
+            .map(|(item, rgb24)| (item, cac_body_pure::garment_rgb::u32_to_rgb(rgb24)))
             .collect();
         Some(look)
     }

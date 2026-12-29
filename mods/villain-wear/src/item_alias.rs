@@ -10,7 +10,7 @@
 //! and its first bytes must decode as whole, position-independent instructions. All hooks go in at once, or none.
 //! Nothing is swapped until the templates are known (`set_pairs`, once per session).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use crate::item_alias_sites::SITES;
@@ -23,6 +23,8 @@ static SWAPS: AtomicU64 = AtomicU64::new(0);
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static PATCHES: Mutex<Vec<crate::hook::Patch>> = Mutex::new(Vec::new());
+static LINKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ORIGINALS: [AtomicUsize; SITES.len()] = [const { AtomicUsize::new(0) }; SITES.len()];
 /// The first calls answered for a template are logged (site tag, kit).
 static LOGGED: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const NO_SWAP: u64 = u64::MAX;
@@ -131,13 +133,15 @@ pub fn install(base: usize) -> Result<(usize, usize), String> {
     if size == 0 {
         return Err("game image size unreadable".into());
     }
+    let use_chain = crate::hook::host_has_detours();
     let mut patches = Vec::new();
+    let mut links = Vec::new();
     let mut skipped = 0;
     for (i, (name, hash, rva)) in SITES.iter().enumerate() {
         let at = base + *rva as usize;
         let mut code = [0u8; 80];
         let ok = (*rva as usize) < size
-            && crate::mem::bytes(at, &mut code)
+            && crate::hook::original_bytes(at, &mut code)
             && nt::js_target(&code, at as u64).is_some_and(|t| {
                 let mut block = [0u8; 24];
                 (t as usize) >= base && (t as usize) < base + size && crate::mem::bytes(t as usize, &mut block) && nt::block_has_hash(&block, *hash)
@@ -148,13 +152,39 @@ pub fn install(base: usize) -> Result<(usize, usize), String> {
             crate::log(&format!("npc items: {name} left alone (handler does not match this build)"));
             continue;
         };
-        match crate::hook::hook_entry_around(at, &code[..n], swap, restore, i as u64, "npc items: item native") {
-            Ok(p) => patches.push(p),
-            Err(e) => {
-                skipped += 1;
-                crate::log(&format!("npc items: {name} left alone: {e}"));
+        if use_chain {
+            match crate::hook::join_chain_around(at, &code[..n], swap, restore, i as u64, &ORIGINALS[i]) {
+                Ok(h) => links.push(h),
+                Err(e) => {
+                    skipped += 1;
+                    crate::log(&format!("npc items: {name} left alone: {e}"));
+                }
+            }
+        } else {
+            match crate::hook::hook_entry_around(at, &code[..n], swap, restore, i as u64, "npc items: item native") {
+                Ok(p) => patches.push(p),
+                Err(e) => {
+                    skipped += 1;
+                    crate::log(&format!("npc items: {name} left alone: {e}"));
+                }
             }
         }
+    }
+    if use_chain {
+        if links.is_empty() {
+            return Err("no item native passed the checks".into());
+        }
+        let n = links.len();
+        if UNLOADING.load(Acquire) {
+            for h in links {
+                let _ = crate::hook::leave_chain(h);
+            }
+            return Err("unloading".into());
+        }
+        if let Ok(mut g) = LINKS.lock() {
+            *g = links;
+        }
+        return Ok((n, skipped));
     }
     if patches.is_empty() {
         return Err("no item native passed the checks".into());
@@ -175,6 +205,11 @@ pub fn install(base: usize) -> Result<(usize, usize), String> {
 /// Restores all item-native around hooks and waits briefly for any in-flight callback to exit before unload.
 pub fn unload() {
     UNLOADING.store(true, Release);
+    if let Ok(mut g) = LINKS.try_lock() {
+        for h in g.drain(..) {
+            let _ = crate::hook::leave_chain(h);
+        }
+    }
     let undo: Vec<crate::hook::Patch> = PATCHES
         .try_lock()
         .map(|p| p.iter().map(crate::hook::undo).collect())

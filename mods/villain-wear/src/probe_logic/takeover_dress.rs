@@ -130,10 +130,18 @@ impl Takeover {
         {
             return Err("addon_diff".into());
         }
-        // a female fur item put on alone is drawn but missing from the worn list, so the readback reverted the Wear
-        // (run 12-19 13:00: fffb400c added single, takeover_fur_unshown): fur goes on with the whole outfit.
+        // a female fur item or crossfit twin put on alone is drawn but missing from the worn list, so the readback
+        // reverted the Wear (run 12-19 13:00: fffb400c added single, takeover_fur_unshown): fur and crossfit go on
+        // with the whole outfit (including pending crossfit items awaiting lazy materialization).
         if plan.add.iter().any(|(i, _)| crate::add_items_logic::is_fur_child(*i)) {
             return Err("fur_item".into());
+        }
+        let edited_female = edited_body() == Some(cac_core::Gender::Female);
+        if plan.add.iter().any(|(i, _)| {
+            crate::add_items_logic::is_crossfit_child(*i)
+                || (edited_body().is_some() && crate::add_items::has_crossfit_for(*i, edited_female))
+        }) {
+            return Err("crossfit_item".into());
         }
         Ok((plan, next))
     }
@@ -149,7 +157,7 @@ impl Takeover {
             .map(|p| p.0)
             .filter(|i| !before.contains(i) && Some(*i) != pick)
             .filter(|i| {
-                let card = crate::add_items_logic::fur_card_of(*i);
+                let card = crate::add_items_logic::base_card_of(*i);
                 fur.is_some_and(|f| f.binary_search(&card).is_ok()) || cac_core::fur::BLACK_PRONE.binary_search(&card).is_ok()
             })
             .collect()
@@ -910,7 +918,7 @@ impl Takeover {
                         });
                     match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
                         Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
+                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log).or_else(|| crossfit_misfit(item, s.mtype, log)) {
                             Some(use_item) => item = use_item,
                             None => {
                                 log("takeover_misfit", &[("item", format!("{item:08x}")), ("mtype", s.mtype.to_string())]);

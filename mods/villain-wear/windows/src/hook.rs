@@ -646,6 +646,14 @@ pub fn hook_tail(base: usize, tail: &crate::tail_hook_logic::Tail, after: After,
 }
 
 /// No loader on Windows offers a shared detour chain: the caller hooks the entry itself.
+pub fn host_has_detours() -> bool {
+    false
+}
+
+pub fn original_bytes(at: usize, out: &mut [u8]) -> bool {
+    crate::mem::bytes(at, out)
+}
+
 pub fn join_chain(_entry: usize, _prologue: &[u8], _detour: usize, _original: &std::sync::atomic::AtomicUsize) -> Result<u64, String> {
     Err("no detour chain on Windows".to_owned())
 }
@@ -654,7 +662,26 @@ pub fn join_chain_before(_entry: usize, _prologue: &[u8], _before: Before, _orig
     Err("no detour chain on Windows".to_owned())
 }
 
+pub fn join_chain_skippable(_entry: usize, _prologue: &[u8], _before: Before, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
+pub fn join_chain_rbx(_entry: usize, _prologue: &[u8], _before: BeforeRbx, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
 pub fn join_chain_refusing(_entry: usize, _prologue: &[u8], _before: Before, _original: &'static std::sync::atomic::AtomicUsize) -> Result<u64, String> {
+    Err("no detour chain on Windows".to_owned())
+}
+
+pub fn join_chain_around(
+    _entry: usize,
+    _prologue: &[u8],
+    _swap: Swap,
+    _restore: Restore,
+    _tag: u64,
+    _original: &'static std::sync::atomic::AtomicUsize,
+) -> Result<u64, String> {
     Err("no detour chain on Windows".to_owned())
 }
 

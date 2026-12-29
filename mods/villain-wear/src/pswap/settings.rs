@@ -169,6 +169,9 @@ static STARTUP_DONE: AtomicBool = AtomicBool::new(false);
 /// game has them, so that no scene shows the same character twice (off unless the file or the
 /// menu says on).
 static PLACES: AtomicBool = AtomicBool::new(true);
+/// "Clean Story NPC": strip stock MetaPed tattoos and non-MetaPed decals/scars on swapped story NPCs
+/// (default off; persisted as `story_clean_npc = on|off`).
+static CLEAN_STORY_NPC: AtomicBool = AtomicBool::new(false);
 /// Whether Lucia has ever played as another character with this settings file. Only then does
 /// the mod give her her own look back when she is herself again (`wears::Lead::worn`, "the way
 /// back"). Before alpha 1.3.1 that ran for everyone, also with nothing chosen yet: a report of
@@ -273,10 +276,21 @@ pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
 }
 
+/// Whether stock NPC tattoos and decals/scars are stripped on swapped story NPCs.
+pub fn clean_story_npc() -> bool {
+    CLEAN_STORY_NPC.load(Relaxed)
+}
+
+pub fn set_clean_story_npc(on: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    CLEAN_STORY_NPC.store(on, Relaxed);
+    save();
+}
+
 /// The settings file's comment over the built-in Protagonist Swap's lines (`story_` keys). Read again while the
 /// title runs, so a hand edit takes effect.
 const HEAD: &str = "\
-# Protagonist Swap (built in): story_mod on|off; story_lucia / story_jason: the lead, a character's id or a person key 0x...; story_lucia_look / story_jason_look: that character's outfit from 0; story_wardrobe off|on|always and story_jason_wardrobe off|on|always: the game's outfits on the character; story_swap_places on|off; story_lucia_body / story_jason_body own|theirs (experimental, after a load); story_lucia_moves / story_jason_moves own|other|theirs (with body theirs); story_lend_extra: test offsets; story_*_recent and story_*_was_swapped are kept by Villain Wear";
+# Protagonist Swap (built in): story_mod on|off; story_lucia / story_jason: the lead, a character's id or a person key 0x...; story_lucia_look / story_jason_look: that character's outfit from 0; story_wardrobe off|on|always and story_jason_wardrobe off|on|always: the game's outfits on the character; story_swap_places on|off; story_clean_npc on|off; story_lucia_body / story_jason_body own|theirs (experimental, after a load); story_lucia_moves / story_jason_moves own|other|theirs (with body theirs); story_lend_extra: test offsets; story_*_recent and story_*_was_swapped are kept by Villain Wear";
 
 /// How every wording of [`HEAD`] starts.
 const HEAD_START: &str = "# Protagonist Swap (built in)";
@@ -297,7 +311,7 @@ fn old_file() -> Option<PathBuf> {
 }
 
 fn text_now() -> String {
-    let lines: [(&str, String); 16] = [
+    let lines: [(&str, String); 17] = [
         ("mod", if restore() { "off" } else { "on" }.into()),
         ("lucia", character_text(0)),
         ("lucia_look", look(0).to_string()),
@@ -306,6 +320,7 @@ fn text_now() -> String {
         ("jason_look", look(1).to_string()),
         ("jason_wardrobe", match wardrobe_saved(1) { Wardrobe::Off => "off", Wardrobe::On => "always", Wardrobe::Auto => "on" }.into()),
         ("swap_places", if swap_places() { "on" } else { "off" }.into()),
+        ("clean_npc", if clean_story_npc() { "on" } else { "off" }.into()),
         ("lucia_was_swapped", if swapped(0) { "yes" } else { "no" }.into()),
         ("jason_was_swapped", if swapped(1) { "yes" } else { "no" }.into()),
         ("lucia_body", body_text(0).into()),
@@ -324,7 +339,7 @@ fn text_now() -> String {
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
+        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, clean npc {}",
         if restore() { "OFF" } else { "ON" },
         character(0).name,
         look(0),
@@ -332,7 +347,8 @@ fn summary() -> String {
         character(1).name,
         look(1),
         wardrobe(1),
-        if swap_places() { "ON" } else { "OFF" }
+        if swap_places() { "ON" } else { "OFF" },
+        if clean_story_npc() { "ON" } else { "OFF" }
     )
 }
 
@@ -662,6 +678,7 @@ fn parse(text: &str, prefix: Option<&str>) {
                 Relaxed,
             ),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "clean_npc" | "clean_story_npc" => CLEAN_STORY_NPC.store(matches!(v.as_str(), "on" | "1" | "yes" | "true"), Relaxed),
             "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
             "jason_body" => BODY[1].store(v == "theirs", Relaxed),
             "lend_extra" => {
@@ -911,6 +928,7 @@ mod file_tests {
         WARDROBE[0].store(2, Relaxed);
         WARDROBE[1].store(2, Relaxed);
         PLACES.store(true, Relaxed);
+        CLEAN_STORY_NPC.store(false, Relaxed);
         RESTORE.store(false, Relaxed);
         MIGRATED.store(false, Relaxed);
         (settings, old)
@@ -1062,6 +1080,23 @@ mod file_tests {
         set_by_id(1, "cal").unwrap();
         assert!(!restore(), "picking Cal while story_mod = off enables Protagonist Swap");
         assert_eq!(character(1).id, "cal");
+    }
+
+    #[test]
+    fn clean_story_npc_defaults_off_and_persists_as_story_clean_npc() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (settings, _) = fresh();
+        reload();
+        assert!(!clean_story_npc(), "defaults to off");
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("story_clean_npc = off\n"));
+        set_clean_story_npc(true);
+        assert!(clean_story_npc());
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("story_clean_npc = on\n"));
+        fresh_memory_only();
+        reload();
+        assert!(clean_story_npc(), "persisted on reloads cleanly");
+        set_clean_story_npc(false);
+        assert!(!clean_story_npc());
     }
 
 }

@@ -467,14 +467,15 @@ impl App {
     /// The card's selected variation: the one chosen (chip, keys, a search that matched it), else the worn one, else the
     /// first visible variation. Hover, try-on and keep all use the exact item id of this variation.
     pub(crate) fn variant_of(&self, m: usize) -> usize {
-        let items = &self.models[m].items;
+        let model = &self.models[m];
+        let items = &model.items;
         let worn = self.equipped_variant(m);
-        // with nothing chosen, the first variation the title draws and loads (skipping hidden/unavailable/bare)
-        let first = || items.iter().position(|&i| !self.variant_hidden(i)).unwrap_or(0);
+        // with nothing chosen, the first variation the title draws and loads (skipping hidden/unavailable/bare/uncovered)
+        let first = || items.iter().position(|&i| !self.variant_hidden(model, i)).unwrap_or(0);
         self.variant_sel
             .get(&m)
             .copied()
-            .filter(|&v| v < items.len() && (Some(v) == worn || !self.variant_hidden(items[v])))
+            .filter(|&v| v < items.len() && (Some(v) == worn || !self.variant_hidden(model, items[v])))
             .or(worn)
             .unwrap_or_else(first)
             .min(items.len() - 1)
@@ -654,9 +655,9 @@ impl App {
     pub(crate) fn fits(&self, m: usize) -> bool {
         let model = &self.models[m];
         // the body worn now: the played model's when the lead plays another one
-        let body = self.played_body.unwrap_or(self.body);
+        let body = self.active_body();
         // a twin made for this body fits it (a twin for the other body does not)
-        if model.items.iter().any(|i| self.cross_fit[usize::from(body == Gender::Female)].contains(i)) {
+        if model.items.iter().any(|i| self.active_cross_fit().contains(i)) {
             return true;
         }
         // fur fits both bodies through its female versions (owner 12-11), except:
@@ -733,23 +734,33 @@ impl App {
         }
     }
 
-    /// Variations the host hides on this body (not drawn per the card capture, dropped, left off) leave their cards
-    /// entirely: no swatch, no hover, no strip, no Random (owner 12-17: "they should be ENTIRELY hidden"). A worn one
-    /// stays so it can be taken off; "Show unnamed" puts them all back. A card with every variation hidden is hidden
-    /// whole (`is_hidden`).
+    /// Variations the host hides on this body (not drawn per the card capture, dropped, left off, or unremeshed on a
+    /// cross-fit-only card) leave their cards entirely: no swatch, no hover, no strip, no Random (owner 12-17: "they
+    /// should be ENTIRELY hidden"). A worn one stays so it can be taken off; "Show unnamed" puts dropped ones back
+    /// (bare and uncovered cross-fit variations stay hidden). A card with every variation hidden is hidden whole (`is_hidden`).
     pub(super) fn prune_hidden_variations(&mut self) {
         self.restore_pruned();
         let hide_bare = !cac_core::addon::is_loaded();
         let hide_dropped = !self.show_unnamed && !self.hidden.is_empty();
-        if !hide_bare && !hide_dropped {
+        let hide_cross_fit = !self.active_cross_fit().is_empty();
+        if !hide_bare && !hide_dropped && !hide_cross_fit {
             return;
         }
         let worn = self.equipped_items();
-        let is_pruned = |x: u32| (hide_bare && cac_core::bare::shows_nudity(x)) || (hide_dropped && self.hidden.contains(&x));
         let mut pruned_any = false;
         for i in 0..self.models.len() {
             let m = &self.models[i];
-            if models::is_reset_card(m) || !m.items.iter().any(|&x| is_pruned(x)) {
+            if models::is_reset_card(m) {
+                continue;
+            }
+            let cross_fit_only = hide_cross_fit && self.is_cross_fit_card(m);
+            let cf = self.active_cross_fit();
+            let is_pruned = |x: u32| {
+                (hide_bare && cac_core::bare::shows_nudity(x))
+                    || (hide_dropped && self.hidden.contains(&x))
+                    || (cross_fit_only && !cf.contains(&x))
+            };
+            if !m.items.iter().any(|&x| is_pruned(x)) {
                 continue;
             }
             let keep: Vec<usize> = (0..m.items.len()).filter(|&v| !is_pruned(m.items[v]) || worn.contains(&m.items[v])).collect();
@@ -791,7 +802,7 @@ impl App {
             .models
             .iter()
             .enumerate()
-            .map(|(i, m)| self.in_area(m, area) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(m) && !self.unavailable_hidden(m))
+            .map(|(i, m)| self.in_area(m, area) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(i) && !self.unavailable_hidden(m))
             .collect();
         let mut chip_names: Vec<String> = Vec::new();
         let mut chip_n: Vec<usize> = Vec::new();

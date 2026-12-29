@@ -39,9 +39,42 @@ const S_CVL_TID: (usize, [u8; 18]) =
 const S_CVL_LAZY: (usize, [u8; 22]) =
     (0x0000_4BF3, [0x4c, 0x8d, 0xb0, 0x54, 0x14, 0x00, 0x00, 0xe8, 0xa1, 0x19, 0x0d, 0x01, 0x89, 0xc7, 0x41, 0x89, 0x06, 0xe9, 0x67, 0xff, 0xff, 0xff]);
 
+const fn pack_rgb(rgb: [u8; 3]) -> u32 {
+    ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32)
+}
+
+const fn unpack_rgb(v: u32) -> [u8; 3] {
+    [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8]
+}
+
+const DEFAULT_LIGHT_SPEC: cac_core::camera::StudioLightingSpec = cac_core::camera::StudioLighting::NeutralStudio.spec();
+
 static CVL_INIT: AtomicU8 = AtomicU8::new(0); // 0 untouched, 1 ok, 2 refused/faulted
-static CVL_KEY: AtomicU32 = AtomicU32::new(0); // key lamp intensity (f32 bits; 0 = off)
+static CVL_ARMED: AtomicBool = AtomicBool::new(false); // studio open & studio_lights enabled
+static STUDIO_LIGHT_PRESET: AtomicU8 = AtomicU8::new(cac_core::camera::StudioLighting::NeutralStudio as u8);
+static CVL_KEY_RGB: AtomicU32 = AtomicU32::new(pack_rgb(DEFAULT_LIGHT_SPEC.key_rgb));
+static CVL_FILL_RGB: AtomicU32 = AtomicU32::new(pack_rgb(DEFAULT_LIGHT_SPEC.fill_rgb));
+static CVL_KEY_INTENSITY: AtomicU32 = AtomicU32::new(DEFAULT_LIGHT_SPEC.key_intensity.to_bits());
+static CVL_FILL_SCALE: AtomicU32 = AtomicU32::new(DEFAULT_LIGHT_SPEC.fill_scale.to_bits());
 static CVL_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Switches the active Studio Lighting preset instantaneously across both camera-hook and script-tick lamp paths
+/// and updates the live studio clock target (cleanly restoring the game clock in `World` mode or on studio close).
+pub fn set_lighting_preset(preset: cac_core::camera::StudioLighting) {
+    let spec = preset.spec();
+    STUDIO_LIGHT_PRESET.store(preset as u8, Relaxed);
+    CVL_KEY_RGB.store(pack_rgb(spec.key_rgb), Relaxed);
+    CVL_FILL_RGB.store(pack_rgb(spec.fill_rgb), Relaxed);
+    CVL_FILL_SCALE.store(spec.fill_scale.to_bits(), Relaxed);
+    // Release-publish colour & fill scale before intensity so camera threads Acquire-loading intensity see consistent lamps.
+    CVL_KEY_INTENSITY.store(spec.key_intensity.to_bits(), Release);
+    crate::noon::set_target_clock(preset.clock());
+}
+
+/// Active Studio Lighting preset.
+pub fn lighting_preset() -> cac_core::camera::StudioLighting {
+    cac_core::camera::StudioLighting::from_index(STUDIO_LIGHT_PRESET.load(Relaxed))
+}
 static CVL_LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CVL_ENTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CVL_LEAVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -306,7 +339,10 @@ fn cvl_draw_one(fn_at: usize, lock_at: usize, enter_at: usize, leave_at: usize, 
 }
 
 fn cvl_try_draw(t: [f32; 3], h: f32, from_view: bool) {
-    let key = f32::from_bits(CVL_KEY.load(Relaxed));
+    if !CVL_ARMED.load(Acquire) {
+        return;
+    }
+    let key = f32::from_bits(CVL_KEY_INTENSITY.load(Acquire));
     if !(key.is_finite() && key > 0.0) {
         return;
     }
@@ -328,9 +364,33 @@ fn cvl_try_draw(t: [f32; 3], h: f32, from_view: bool) {
     if lock_at == 0 || enter_at == 0 || leave_at == 0 {
         return;
     }
+    let key_rgb = unpack_rgb(CVL_KEY_RGB.load(Relaxed));
+    let fill_rgb = unpack_rgb(CVL_FILL_RGB.load(Relaxed));
+    let fill_scale = f32::from_bits(CVL_FILL_SCALE.load(Relaxed));
+    let fill_inten = if fill_scale.is_finite() && fill_scale > 0.0 { key * fill_scale } else { 0.0 };
     let spots = lamp_spots(t, h);
-    let ok = cvl_draw_one(fn_at, lock_at, enter_at, leave_at, spots[0], [255, 244, 230], LAMP_RANGE, key)
-        && cvl_draw_one(fn_at, lock_at, enter_at, leave_at, spots[1], [214, 224, 255], LAMP_RANGE, key * FILL);
+    let mut ok = cvl_draw_one(
+        fn_at,
+        lock_at,
+        enter_at,
+        leave_at,
+        spots[0],
+        [i32::from(key_rgb[0]), i32::from(key_rgb[1]), i32::from(key_rgb[2])],
+        LAMP_RANGE,
+        key,
+    );
+    if ok && fill_inten > 0.0 {
+        ok = cvl_draw_one(
+            fn_at,
+            lock_at,
+            enter_at,
+            leave_at,
+            spots[1],
+            [i32::from(fill_rgb[0]), i32::from(fill_rgb[1]), i32::from(fill_rgb[2])],
+            LAMP_RANGE,
+            fill_inten,
+        );
+    }
     if ok {
         CVL_LAST_LIT_MS.store(ms, Relaxed);
         if from_view {
@@ -594,7 +654,7 @@ fn install(base: usize) -> Result<(), String> {
 pub fn unload() {
     UNLOADING.store(true, Release);
     ON.store(false, Release);
-    CVL_KEY.store(0, Release);
+    CVL_ARMED.store(false, Release);
     CVL_FN.store(0, Release);
     HOOKED.store(2, Release);
     clear_live_pose();
@@ -902,6 +962,26 @@ static OVERRIDE_ON: AtomicU8 = AtomicU8::new(255);
 /// The next change of view comes from the widget: the turn and zoom are kept.
 static KEEP_ORBIT: AtomicBool = AtomicBool::new(false);
 
+/// Maps a core [`cac_core::camera::FramingPreset`] to the section camera's [`View`].
+pub fn view_for_framing(preset: cac_core::camera::FramingPreset) -> View {
+    match preset {
+        cac_core::camera::FramingPreset::FullBody => View::Whole,
+        cac_core::camera::FramingPreset::UpperBody => View::Upper,
+        cac_core::camera::FramingPreset::Lower => View::Legs,
+        cac_core::camera::FramingPreset::Face => View::Face,
+        cac_core::camera::FramingPreset::Feet => View::Feet,
+    }
+}
+
+/// Applies a Studio Bar camera preset (`Full`, `Face`, `Back`, `Lower`) via [`widget_input`]:
+/// clears stray zoom/pitch/vertical-pan, switches to the requested framing (`Lower` -> `View::Legs`, `Back` ->
+/// `View::Whole` at yaw `PI`), and preserves the requested yaw across the view transition.
+pub fn apply_studio_camera(framing: cac_core::camera::FramingPreset, back: bool) {
+    let view = view_for_framing(framing);
+    let yaw = if back { std::f32::consts::PI } else { 0.0 };
+    widget_input(true, Some(view), Some(yaw), 0.0, 0.0, 1.0);
+}
+
 /// The camera widget's input (`cac_ui::app::SectionCamInput`), applied in order: reset, framing, angle, then the turn.
 pub fn widget_input(reset: bool, frame: Option<View>, yaw_to: Option<f32>, dyaw: f32, dpitch: f32, zoom: f32) {
     if reset {
@@ -970,7 +1050,7 @@ pub fn hold(on: bool) {
 /// Save load starting: immediately disable `ON` and `HOLD` and clear all per-session camera/pose/aim/turntable caches.
 pub fn on_save_load() {
     ON.store(false, Release);
-    CVL_KEY.store(0, Release);
+    CVL_ARMED.store(false, Release);
     CVL_LAST_LIT_MS.store(0, Relaxed);
     CVL_LAST_VIEW_LIT_MS.store(0, Relaxed);
     HOLD.store(false, Release);
@@ -1051,10 +1131,7 @@ fn v3_arg(p: [f32; 3]) -> [u64; 2] {
 /// The neutral timecycle modifier of findings/EG rank 7 (SET_TRANSITION_TIMECYCLE_MODIFIER, 0x0B7E27F3006D85F6) is not
 /// used: it takes a modifier's hash and no source here names a neutral one, so the title's colour grade is untouched.
 const DRAW_LIGHT_WITH_RANGE: u64 = 0xF206_D80B_2D26_1FB3;
-/// Intensities on the title's own scale (Kerosene sandbox.cpp: "~100 is dim, 1000 floods"; the 1600 and 720 first
-/// used here were past flooding) and the range in metres of both lamps.
-const LAMP: f32 = 520.0;
-const FILL: f32 = 0.45;
+/// Range in metres of both studio lamps (intensity and colour come from the active `StudioLighting` atomics).
 const LAMP_RANGE: f32 = 8.0;
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
@@ -1072,9 +1149,13 @@ fn lamp_aim(cam: Option<([f32; 3], f32)>, ped: Option<([f32; 3], f32)>) -> Optio
 }
 
 /// Draws both lamps for this frame on `h` (the previewed ped). DRAW_LIGHT_WITH_RANGE lasts one frame: this runs on
-/// every script tick while the studio is open and nothing is restored. The first call's outcome is logged once.
+/// every script tick while the studio is open and nothing is restored. Skipped when `key_intensity <= 0.0` (`World`).
 fn draw_lamps(h: Option<crate::preview_copy::H>) {
     static SAID: AtomicBool = AtomicBool::new(false);
+    let key = f32::from_bits(CVL_KEY_INTENSITY.load(Acquire));
+    if !(key.is_finite() && key > 0.0) {
+        return;
+    }
     let cam = ON.load(Relaxed).then(|| {
         let tgt = load_target();
         ([tgt.tx, tgt.ty, tgt.tz], tgt.head)
@@ -1087,9 +1168,19 @@ fn draw_lamps(h: Option<crate::preview_copy::H>) {
         (at.iter().all(|v| v.is_finite()) && heading.is_finite()).then_some((at, heading))
     };
     let Some((t, head)) = lamp_aim(cam, if cam.is_some() { None } else { ped() }) else { return };
+    let key_rgb = unpack_rgb(CVL_KEY_RGB.load(Relaxed));
+    let fill_rgb = unpack_rgb(CVL_FILL_RGB.load(Relaxed));
+    let fill_scale = f32::from_bits(CVL_FILL_SCALE.load(Relaxed));
+    let fill_inten = if fill_scale.is_finite() && fill_scale > 0.0 { key * fill_scale } else { 0.0 };
     let spots = lamp_spots(t, head);
-    let lamps = [(spots[0], [255u64, 244, 230], LAMP), (spots[1], [214, 224, 255], LAMP * FILL)];
+    let lamps = [
+        (spots[0], [u64::from(key_rgb[0]), u64::from(key_rgb[1]), u64::from(key_rgb[2])], key),
+        (spots[1], [u64::from(fill_rgb[0]), u64::from(fill_rgb[1]), u64::from(fill_rgb[2])], fill_inten),
+    ];
     for (p, c, k) in lamps {
+        if !(k.is_finite() && k > 0.0) {
+            continue;
+        }
         let [a, b] = v3_arg(p);
         let r = crate::guard::guarded(|| {
             crate::vise_link::invoke(DRAW_LIGHT_WITH_RANGE, &[a, b, c[0], c[1], c[2], u64::from(LAMP_RANGE.to_bits()), u64::from(k.to_bits())])
@@ -1181,7 +1272,7 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     let raw_view = wanted_view();
     let want = view_from(raw_view).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
     if want.is_none() && (target.is_none() || raw_view == 255) {
-        CVL_KEY.store(0, Relaxed);
+        CVL_ARMED.store(false, Release);
         if ON.swap(false, Relaxed) {
             LAST_VIEW.store(255, Relaxed);
             TURNTABLE_LOCKED.store(false, Relaxed);
@@ -1196,20 +1287,22 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     }
     // Studio lamps: when the camera hook is active, draw them once per rendered picture directly from `frame_cb_view`
     // (eliminating the script-tick dropout strobe); fall back to `DRAW_LIGHT_WITH_RANGE` on script ticks only when the
-    // hook is off, refused, or has not lit a picture in the last 250 ms.
+    // hook is off, refused, or has not lit a picture in the last 250 ms. In `World` mode (`key_intensity <= 0.0`) both
+    // paths skip drawing while keeping `CVL_ARMED` live so switching back to a lit preset responds on the next frame.
     let want_lamps = (target.is_some() || ON.load(Relaxed)) && raw_view != 255 && !GAME_CAMERA.load(Relaxed) && settings.on(cac_core::menu_settings::STUDIO_LIGHTS);
     if want_lamps {
         cvl_init_once(base);
         CVL_TLS_SLOT.store(crate::preview_copy::tls_slot(), Release);
-        CVL_KEY.store(LAMP.to_bits(), Relaxed);
+        CVL_ARMED.store(true, Release);
+        let key_intensity = f32::from_bits(CVL_KEY_INTENSITY.load(Acquire));
         let hook_fresh = ON.load(Relaxed)
             && CVL_FN.load(Acquire) != 0
             && now_ms().saturating_sub(CVL_LAST_LIT_MS.load(Relaxed)) < 250;
-        if !hook_fresh {
+        if key_intensity.is_finite() && key_intensity > 0.0 && !hook_fresh {
             draw_lamps(target);
         }
     } else {
-        CVL_KEY.store(0, Relaxed);
+        CVL_ARMED.store(false, Release);
     }
     // While preview_copy is transitioning between models (Releasing/Loading/Spawning/Setup), hold the current studio
     // framing steady instead of turning ON off or snapping to the hidden player.
@@ -1418,7 +1511,68 @@ mod tests {
 
     #[test]
     fn lamp_levels_stay_below_flooding() {
-        assert!(super::LAMP <= 1000.0 && super::LAMP * super::FILL >= 100.0 && super::LAMP_RANGE >= 6.0);
+        assert!(super::LAMP_RANGE >= 6.0);
+        for preset in cac_core::camera::StudioLighting::ALL {
+            let s = preset.spec();
+            assert!(s.key_intensity <= 1000.0, "{preset:?} floods");
+            if preset == cac_core::camera::StudioLighting::World {
+                assert_eq!(s.key_intensity, 0.0);
+            } else {
+                assert!(s.key_intensity * s.fill_scale >= 100.0, "{preset:?} fill too dim");
+            }
+        }
+    }
+
+    #[test]
+    fn set_lighting_preset_updates_atomics_and_clock() {
+        let prev = super::lighting_preset();
+        for preset in cac_core::camera::StudioLighting::ALL {
+            super::set_lighting_preset(preset);
+            let spec = preset.spec();
+            assert_eq!(super::lighting_preset(), preset);
+            assert_eq!(super::unpack_rgb(super::CVL_KEY_RGB.load(Relaxed)), spec.key_rgb);
+            assert_eq!(super::unpack_rgb(super::CVL_FILL_RGB.load(Relaxed)), spec.fill_rgb);
+            assert_eq!(f32::from_bits(super::CVL_KEY_INTENSITY.load(Acquire)), spec.key_intensity);
+            assert_eq!(f32::from_bits(super::CVL_FILL_SCALE.load(Relaxed)), spec.fill_scale);
+            assert_eq!(crate::noon::target_clock(), preset.clock());
+        }
+        super::set_lighting_preset(prev);
+    }
+
+    #[test]
+    fn studio_bar_lower_and_back_presets_drive_widget_input_cleanly() {
+        use cac_core::camera::FramingPreset;
+        let prev_want = WANT_VIEW.swap(view_index(View::Upper), Relaxed);
+        let prev_last = LAST_VIEW.swap(view_index(View::Upper), Relaxed);
+        orbit(1.2, 0.4, 0.6);
+        pan_z(0.3);
+
+        // Lower framing switches to View::Legs at front yaw with clean zoom/pitch/pan.
+        apply_studio_camera(FramingPreset::Lower, false);
+        assert_eq!(wanted_view(), view_index(View::Legs));
+        assert_eq!(ld(&USER_YAW), 0.0);
+        assert_eq!(ld(&USER_CAM_YAW), 0.0);
+        assert_eq!(ld(&USER_PITCH), 0.0);
+        assert_eq!(ld(&USER_ZOOM), 1.0);
+        assert_eq!(ld(&USER_Z), 0.0);
+        assert!(KEEP_ORBIT.load(Relaxed));
+
+        // Back switches to View::Whole at yaw PI and clears stray orbit/zoom.
+        LAST_VIEW.store(view_index(View::Legs), Relaxed);
+        orbit(0.5, 0.3, 0.5);
+        apply_studio_camera(FramingPreset::FullBody, true);
+        assert_eq!(wanted_view(), view_index(View::Whole));
+        assert!((ld(&USER_YAW) - PI).abs() < 1e-5);
+        assert_eq!(ld(&USER_CAM_YAW), 0.0);
+        assert_eq!(ld(&USER_PITCH), 0.0);
+        assert_eq!(ld(&USER_ZOOM), 1.0);
+        assert!(KEEP_ORBIT.load(Relaxed));
+
+        OVERRIDE.store(255, Relaxed);
+        KEEP_ORBIT.store(false, Relaxed);
+        WANT_VIEW.store(prev_want, Relaxed);
+        LAST_VIEW.store(prev_last, Relaxed);
+        orbit_reset();
     }
 
     #[test]
