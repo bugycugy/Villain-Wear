@@ -479,6 +479,82 @@ pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Bef
     Err(format!("{what}: bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?} (or jmp detour)"))
 }
 
+/// Call-through trampoline for [`hook_entry_detour_chainable`]: executes the position-independent `prologue`
+/// bytes and jumps to `resume` (`entry + prologue.len()`).
+fn detour_trampoline(prologue: &[u8], resume: usize) -> Vec<u8> {
+    let mut tramp = Vec::with_capacity(prologue.len() + 14);
+    tramp.extend_from_slice(prologue);
+    tramp.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    tramp.extend_from_slice(&(resume as u64).to_le_bytes());
+    tramp
+}
+
+/// 14-byte register-transparent absolute jump (`jmp qword ptr [rip+0]; <target>`) placed in near memory when
+/// `detour` lies outside `rel32` reach of `entry`.
+fn abs_jmp_stub(target: usize) -> [u8; 14] {
+    let mut b = [0u8; 14];
+    b[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    b[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    b
+}
+
+/// Full call-through entry detour, also chaining in front of any supported foreign detour already placed at `entry`.
+///
+/// `prologue` must consist of whole, position-independent instructions totalling at least 5 bytes.
+/// On `Ok((patch, chained))`, `original` is already populated (`Ordering::Release`) with either the allocated
+/// trampoline (`!chained`) or the previous detour target (`chained`) before `patch` is written live.
+pub fn hook_entry_detour_chainable(
+    entry: usize,
+    prologue: &[u8],
+    detour: usize,
+    original: &std::sync::atomic::AtomicUsize,
+    what: &'static str,
+) -> Result<(Patch, bool), String> {
+    use std::sync::atomic::Ordering;
+    if prologue.len() < 5 {
+        return Err(format!("{what}: prologue < 5 bytes"));
+    }
+    if detour == 0 {
+        return Err(format!("{what}: null detour"));
+    }
+    let found = read_chainable_head(entry, prologue.len(), what)?;
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
+        let mut buf = detour_trampoline(prologue, entry + prologue.len());
+        let (tramp, disp) = match rel32(entry + 5, detour) {
+            Ok(disp) => (place(entry, &buf)?, disp),
+            Err(_) => {
+                let relay_off = (buf.len() + 15) & !15;
+                buf.resize(relay_off, 0xCC);
+                buf.extend_from_slice(&abs_jmp_stub(detour));
+                let base = place(entry, &buf)?;
+                let disp = rel32(entry + 5, base + relay_off)?;
+                (base, disp)
+            }
+        };
+        let mut jump = vec![0xE9];
+        jump.extend(disp);
+        jump.resize(prologue.len(), 0x90);
+        original.store(tramp, Ordering::Release);
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new: jump, what }, false));
+    }
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let needs_rel32 = matches!(det.kind, ForeignDetourKind::Rel32 | ForeignDetourKind::RipRelIndirect);
+        let target = if needs_rel32 && rel32(entry + 5, detour).is_err() {
+            place(entry, &abs_jmp_stub(detour))?
+        } else {
+            detour
+        };
+        let patch = build_chain_patch(entry, &found, &det, target, what)?;
+        original.store(det.target, Ordering::Release);
+        return Ok((patch, true));
+    }
+    Err(format!(
+        "{what}: bytes at {entry:#x} are {:02x?}, expected {:02x?} (or jmp detour)",
+        &found[..found.len().min(16)],
+        &prologue[..prologue.len().min(16)]
+    ))
+}
+
 /// Like [`before_thunk`] for mid-function sites where `rsp` may be either 0 or 8 mod 16: dynamically aligns `rsp`
 /// to 16 bytes before calling `before`, preserving `rbp` and pointing `rcx` at the saved `Regs`.
 fn mid_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
@@ -1207,5 +1283,29 @@ mod refusing_tests {
             assert_eq!(runs(), (r + 1, d + u64::from(chained)), "{chain:?}");
             crate::size_guard::forget(0x2_0000);
         }
+    }
+
+    #[test]
+    fn detour_chainable_calls_through_original_and_chains_foreign_detours() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ORIG: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn add_three(x: usize) -> usize {
+            let f: unsafe extern "win64" fn(usize) -> usize =
+                unsafe { std::mem::transmute(ORIG.load(Ordering::Acquire)) };
+            unsafe { f(x) + 3 }
+        }
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        let put = |at: usize, code: &[u8]| unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        // mov rax, rcx (3B); add rax, 5 (4B); shl rax, 1 (3B); ret (1B) => 11 bytes, 7B PI prologue.
+        let routine = [0x48u8, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x05, 0x48, 0xD1, 0xE0, 0xC3];
+        let prologue = &routine[..7];
+        put(page, &[0xCC; 0x400]);
+        put(page, &routine);
+        let (patch, chained) = hook_entry_detour_chainable(page, prologue, add_three as *const () as usize, &ORIG, "det").unwrap();
+        assert!(!chained);
+        put(patch.at, &patch.new);
+        let f = unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(page) };
+        assert_eq!(unsafe { f(4) }, (4 + 5) * 2 + 3);
     }
 }

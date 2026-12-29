@@ -47,6 +47,145 @@ pub(crate) fn asset_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
+fn is_game_dir(p: &std::path::Path) -> bool {
+    p.join("packs.rpf").is_file() && p.join("game_scarlett_master.exe").is_file()
+}
+
+fn game_dir_from_candidate(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    if is_game_dir(p) {
+        return Some(p.to_path_buf());
+    }
+    p.parent().filter(|parent| is_game_dir(parent)).map(std::path::Path::to_path_buf)
+}
+
+fn expand_tilde(raw: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed == "~" {
+        return home.map(std::path::Path::to_path_buf).unwrap_or_else(|| std::path::PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// Parses a top-level `game = "..."` string value from PengVIn's `config.toml`.
+fn parse_pengvin_config_game(text: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut in_root = true;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_root = false;
+            continue;
+        }
+        if !in_root {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim() == "game" {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(expand_tilde(v, home));
+            }
+        }
+    }
+    None
+}
+
+/// Discovers the `<game>` folder containing `packs.rpf` and `game_scarlett_master.exe`:
+/// (a) `PENGVIN_GAME_DIR` (or `LARP_GAME_DIR`) env var,
+/// (b) `/proc/self/fd` symlinks pointing at `packs.rpf` or `game_scarlett_master.exe`,
+/// (c) `std::env::args_os()` path arguments,
+/// (d) `larp_mods::pengvin::home()` (`LARP.ini` and `$XDG_CONFIG_HOME/PengVIn/config.toml` / `~/.config/PengVIn/config.toml`).
+/// Cached once per process in a `OnceLock`.
+pub(crate) fn game_dir() -> Option<std::path::PathBuf> {
+    static CACHED: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(discover_game_dir).clone()
+}
+
+fn discover_game_dir() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    // (a) Explicit environment variables.
+    for var in ["PENGVIN_GAME_DIR", "LARP_GAME_DIR"] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(val);
+            if let Some(dir) = game_dir_from_candidate(&p) {
+                return Some(dir);
+            }
+        }
+    }
+
+    // (b) Open file descriptors in `/proc/self/fd` pointing to `packs.rpf` or `game_scarlett_master.exe`.
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+        for ent in rd.flatten() {
+            let Ok(target) = std::fs::read_link(ent.path()) else { continue };
+            let matches_game_file = target.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.eq_ignore_ascii_case("packs.rpf") || n.eq_ignore_ascii_case("game_scarlett_master.exe")
+            });
+            if matches_game_file {
+                if let Some(dir) = target.parent().filter(|p| is_game_dir(p)) {
+                    return Some(dir.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // (c) Command-line path arguments (plain paths or `--flag=<path>`).
+    let cwd = std::env::current_dir().unwrap_or_default();
+    for arg in std::env::args_os().skip(1) {
+        let p = PathBuf::from(&arg);
+        let full = if p.is_absolute() { p } else { cwd.join(&p) };
+        if let Some(dir) = game_dir_from_candidate(&full) {
+            return Some(dir);
+        }
+        if let Some(s) = arg.to_str() {
+            if let Some((_, rhs)) = s.split_once('=') {
+                if !rhs.is_empty() {
+                    let q = Path::new(rhs);
+                    let full = if q.is_absolute() { q.to_path_buf() } else { cwd.join(q) };
+                    if let Some(dir) = game_dir_from_candidate(&full) {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // (d) `larp_mods::pengvin::home()`: PengVIn `config.toml` and LARP's `LARP.ini`.
+    #[cfg(target_os = "linux")]
+    let home = larp_mods::pengvin::home();
+    #[cfg(not(target_os = "linux"))]
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
+
+    #[cfg(target_os = "linux")]
+    if let Some(root) = crate::data_dir().and_then(crate::mods_root_from_data_dir) {
+        let (ini, _) = larp_mods::pengvin::read(&root.join(larp_mods::pengvin::SETTINGS), home.as_deref());
+        if let Some(g) = ini.game.as_deref().and_then(game_dir_from_candidate) {
+            return Some(g);
+        }
+    }
+
+    let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    if let Some(cfg_dir) = xdg_cfg {
+        if let Ok(text) = std::fs::read_to_string(cfg_dir.join("PengVIn").join("config.toml")) {
+            if let Some(g) = parse_pengvin_config_game(&text, home.as_deref()).as_deref().and_then(game_dir_from_candidate) {
+                return Some(g);
+            }
+        }
+    }
+
+    None
+}
+
 
 /// The title's texture override (PengVIn ABI v1.1 `host.gpu_ext().tex_*`): fur-mask zone colours and eye colours drawn
 /// into the textures.
@@ -203,6 +342,31 @@ mod tests {
     fn live_readings_exist_on_linux() {
         assert!(rss_bytes().is_some_and(|b| b > 0));
         assert!(cpu_time_us().is_some());
+    }
+
+    #[test]
+    fn parses_pengvin_config_game_path_with_tilde_and_ignores_tables() {
+        let home = std::path::Path::new("/home/tester");
+        let toml = "# comment\ngame = \"~/Games/Goose\" # inline\n[other]\ngame = \"/wrong\"\n";
+        assert_eq!(
+            parse_pengvin_config_game(toml, Some(home)),
+            Some(std::path::PathBuf::from("/home/tester/Games/Goose"))
+        );
+        let in_table = "[section]\ngame = \"/wrong\"\n";
+        assert_eq!(parse_pengvin_config_game(in_table, Some(home)), None);
+    }
+
+    #[test]
+    fn game_dir_from_candidate_checks_both_sentinel_files() {
+        let base = std::env::temp_dir().join(format!("vw-gdir-{}-{}", std::process::id(), crate::mem::tick_ms()));
+        let _ = std::fs::create_dir_all(&base);
+        assert_eq!(game_dir_from_candidate(&base), None);
+        std::fs::write(base.join("packs.rpf"), b"p").unwrap();
+        assert_eq!(game_dir_from_candidate(&base), None);
+        std::fs::write(base.join("game_scarlett_master.exe"), b"e").unwrap();
+        assert_eq!(game_dir_from_candidate(&base), Some(base.clone()));
+        assert_eq!(game_dir_from_candidate(&base.join("packs.rpf")), Some(base.clone()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

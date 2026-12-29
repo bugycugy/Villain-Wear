@@ -212,7 +212,12 @@ impl App {
     }
 
     pub(crate) fn wear_fail_note(&self, m: usize) -> Option<&'static str> {
-        self.wear_failed.iter().any(|f| self.models[m].items.contains(&f.0)).then_some("Couldn't wear this")
+        let items = &self.models[m].items;
+        // Never show a stale "Couldn't wear this" badge on a card that is now confirmed worn.
+        if self.host_worn.as_ref().is_some_and(|w| items.iter().any(|i| w.contains(i))) {
+            return None;
+        }
+        self.wear_failed.iter().any(|f| items.contains(&f.0)).then_some("Couldn't wear this")
     }
 
     /// The host's own record of what the edited character wears (the takeover's base look: the player's outfit plus
@@ -249,6 +254,17 @@ impl App {
         let set = items.map(|v| v.into_iter().collect::<HashSet<u32>>());
         if set.is_none() {
             self.host_pairs = None;
+        }
+        if let Some(ref worn) = set {
+            let before = self.wear_failed.len();
+            self.wear_failed.retain(|(id, _)| !worn.contains(id));
+            if self.wear_failed.len() != before {
+                self.dirty = true;
+            }
+            if matches!(&self.view.status, TryOnStatus::Failed(q) if worn.contains(&q.item)) {
+                self.view.status = TryOnStatus::Idle;
+                self.dirty = true;
+            }
         }
         if set != self.host_worn {
             self.host_worn = set;
@@ -879,6 +895,17 @@ impl App {
         // Hair: the "Any colour" chip (a colour wheel instead of cards; Modmee, KLVS and Z-ROX)
         if area == Area::Hair && words.is_empty() && crate::hair_colour_panel::enabled() {
             counts.entry(crate::hair_colour_panel::CHIP.to_string()).or_insert(0);
+        }
+        // Hair: the "Hair Shape" chip (live strand grooming sliders; Hair Studio MIT port)
+        if area == Area::Hair && words.is_empty() && crate::hair_shape_panel::enabled() {
+            counts.entry(crate::hair_shape_panel::CHIP.to_string()).or_insert(0);
+        }
+        // Tattoos: the "Freeform Ink" chip (live freeform skin-projection tattoos; stays active during search)
+        if area == Area::Tattoos
+            && crate::freeform_tattoo_panel::enabled()
+            && (words.is_empty() || self.freeform_tattoo_shown())
+        {
+            counts.entry(crate::freeform_tattoo_panel::CHIP.to_string()).or_insert(0);
         }
         // Add-on tab: customizer panels registered by loaded add-ons
         if area == Area::Addon && words.is_empty() {

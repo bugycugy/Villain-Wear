@@ -278,6 +278,11 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
     }
     // `hair_colour = on|off` (default on): Hair tab any colour, Modmee's colour sets (findings/DY-hair-colour.md; KLVS and Z-ROX)
     crate::hair_colour::configure(cfg_text);
+    // `hair_shape = on|off` (default on): Hair tab live strand shaping (Hair Studio MIT math port)
+    crate::hair_shape::configure(cfg_text);
+    // `freeform_tattoos = on|off` & `tattoo_shops = on|off` (default on): Nosee Ink GPL-3.0 freeform ink & 2 tattoo shops
+    crate::freeform_tattoo::configure(cfg_text);
+    crate::tattoo_shops::configure(cfg_text);
     // `skin_tone = on|off` (default on): Body tab skin tone, Modmee's skin presets (KLVS and Z-ROX)
     crate::skin_tone::ENABLED.store(cac_body_pure::skin::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
     // `walk_style` and `body_presets` = on|off (default on): Body tab walking style and named body presets (Modmee 0.41.1)
@@ -775,6 +780,9 @@ impl DressLink for CollLink<'_> {
     }
     fn dress_pairs(&mut self, look: &[u32], vars: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
         crate::coll_dress::dress_pairs(look, vars)
+    }
+    fn applied_pairs(&mut self, seq: u32) -> Option<Vec<(u32, u32)>> {
+        crate::coll_dress::applied_pairs(seq)
     }
     /// A worn item's category from the worn lists (def+0x54); else the item record's (+0x54 of the 0x58-byte record the
     /// type table lookup finds, its +0x50 checked to be the item; INFERRED to be the same def layout, findings/B #15).

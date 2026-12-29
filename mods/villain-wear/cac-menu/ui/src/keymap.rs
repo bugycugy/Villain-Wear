@@ -392,6 +392,18 @@ pub fn bind_reserved(vk: u16) -> bool {
         || [VK_F3, VK_C, VK_V, VK_NUMPAD4, VK_NUMPAD6, VK_NUMPAD8, VK_NUMPAD2, VK_ADD, VK_SUBTRACT, VK_MULTIPLY].contains(&vk)
 }
 
+/// A key a rebindable hotkey (`Settings -> Keys`, `Hotkeys::parse`) must not take: fixed menu-navigation keys only.
+/// Numpad keys (`Numpad -`, `Numpad +`, `Numpad 0..9`, `Numpad *`) are allowed for hotkeys (camera orbit/zoom yields
+/// any numpad key bound to a hotkey); clashes between hotkeys are checked separately by `Hotkeys::rebind`.
+pub fn hotkey_reserved(vk: u16) -> bool {
+    if matches!(vk, VK_V | 0xDC) {
+        return false;
+    }
+    key_of(vk, false).is_some()
+        || key_of(vk, true).is_some()
+        || matches!(vk, 0x08 | 0x0D | 0x1B | 0x25..=0x28)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +418,9 @@ mod tests {
         assert_eq!(bind_action("nope"), None);
         assert!(bind_reserved(VK_F3) && bind_reserved(0x09) && bind_reserved(VK_NUMPAD4) && bind_reserved(0xDC));
         assert!(!bind_reserved(0x75), "F6 is free");
+        assert!(!hotkey_reserved(VK_SUBTRACT), "Numpad - is bindable as a hotkey");
+        assert!(!hotkey_reserved(VK_ADD) && !hotkey_reserved(VK_NUMPAD4) && !hotkey_reserved(VK_MULTIPLY));
+        assert!(hotkey_reserved(0x09) && hotkey_reserved(0x1B) && hotkey_reserved(0x0D));
     }
 
     #[test]

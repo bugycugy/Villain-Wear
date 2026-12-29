@@ -33,12 +33,13 @@ pub const DEFAULT_HOLD_SAVE_KEY: u16 = 0x2D;
 pub const DEFAULT_CLEAN_KEY: u16 = 0x78;
 
 /// Key names besides letters, digits and F-keys.
-pub const KEY_NAMES: [(&str, u16); 31] = [
+pub const KEY_NAMES: [(&str, u16); 34] = [
     ("backslash", 0xDC), ("slash", 0xBF), ("comma", 0xBC), ("period", 0xBE), ("backtick", 0xC0), ("minus", 0xBD),
     ("equals", 0xBB), ("lbracket", 0xDB), ("rbracket", 0xDD), ("semicolon", 0xBA), ("quote", 0xDE), ("space", 0x20),
     ("tab", 0x09), ("home", 0x24), ("end", 0x23), ("pgup", 0x21), ("pgdn", 0x22), ("insert", 0x2D), ("delete", 0x2E),
     ("numpad*", 0x6A), ("numpad+", 0x6B), ("numpad-", 0x6D), ("numpad/", 0x6F), ("numpad.", 0x6E), ("numpad0", 0x60),
     ("numpad1", 0x61), ("numpad2", 0x62), ("numpad3", 0x63), ("numpad4", 0x64), ("numpad5", 0x65), ("numpad6", 0x66),
+    ("numpad7", 0x67), ("numpad8", 0x68), ("numpad9", 0x69),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +221,11 @@ impl Hotkeys {
         let mut keys: Vec<u16> = self.studio_key.into_iter().collect();
         keys.extend([self.compare_key, self.section_cam_key, self.focus_key, self.save_key, self.restore_key, self.hold_save_key]);
         keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k))
+    }
+
+    /// True when any configured hotkey uses `vk`.
+    pub fn uses_key(&self, vk: u16) -> bool {
+        Action::ALL.into_iter().any(|a| self.key(a) == Some(vk))
     }
 
     /// A key the overlay receives, as the key the shared keymap knows: the configured focus / save key becomes the
@@ -469,6 +475,9 @@ pub fn capturing() -> bool {
 /// A key for display: the config name, upper-cased for names.
 pub fn pretty_key(vk: u16) -> String {
     let s = format_key(vk);
+    if let Some(rest) = s.strip_prefix("numpad") {
+        return format!("Numpad {rest}");
+    }
     if s.len() > 1 && s.chars().all(|c| c.is_ascii_lowercase()) {
         let mut c = s.chars();
         c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
@@ -665,5 +674,12 @@ mod tests {
         assert_eq!(format_key(0xE3), "0xE3");
         assert_eq!(pretty_key(0xDC), "Backslash");
         assert_eq!(pretty_key(0x72), "F3");
+        assert_eq!(pretty_key(0x6D), "Numpad -");
+        assert_eq!(pretty_key(0x67), "Numpad 7");
+        assert_eq!(parse_key_name("numpad-"), Some(0x6D));
+        assert_eq!(parse_key_name("numpad9"), Some(0x69));
+        let h = Hotkeys::default().rebind(Action::Restore, 0x6D, none).unwrap();
+        assert_eq!(h.restore_key, 0x6D);
+        assert!(h.uses_key(0x6D));
     }
 }

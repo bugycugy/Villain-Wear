@@ -59,6 +59,38 @@ enum Level {
 const MODEL_FAVS_FILE: &str = "villain-wear-model-favourites.txt";
 
 static LEVEL: OnceLock<Level> = OnceLock::new();
+static OPEN_TATTOOS_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tattoo shop trigger (script thread): opens Villain Wear straight into the Freeform Ink panel.
+pub(crate) fn request_open_tattoos() {
+    OPEN_TATTOOS_REQ.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn freeform_part_camera(part_idx: usize) -> (crate::section_cam::View, f32) {
+    use crate::section_cam::View;
+    match part_idx {
+        0 | 1 => (View::TattooTorso, 0.0),
+        2 => (View::TattooTorso, 90.0),
+        3 => (View::TattooTorso, -90.0),
+        4 | 5 => (View::TattooBack, 180.0),
+        6 => (View::Neck, 0.0),
+        7 => (View::Face, 0.0),
+        8 => (View::Head, 0.0),
+        9..=11 => (View::TattooArm, 90.0),
+        12 => (View::Hand, 90.0),
+        13..=15 => (View::TattooArm, -90.0),
+        16 => (View::Hand, -90.0),
+        17 => (View::TattooLeg, 90.0),
+        18 | 19 => (View::TattooLeg, 35.0),
+        20 => (View::TattooLeg, 145.0),
+        21 => (View::Feet, 30.0),
+        22 => (View::TattooLeg, -90.0),
+        23 | 24 => (View::TattooLeg, -35.0),
+        25 => (View::TattooLeg, -145.0),
+        26 => (View::Feet, -30.0),
+        _ => (View::TattooTorso, 0.0),
+    }
+}
 
 /// Mod load: the overlay level from the render config (`mode`). True for canvas mode, which the animation wheel needs.
 pub(crate) fn configure_level(text: &str) -> bool {
@@ -329,6 +361,8 @@ pub fn start(catalog: Arc<Catalog>) {
             hooks::on_close();
             crate::eye_colour::menu_closed();
             crate::hair_colour::on_menu_closed();
+            crate::hair_shape::on_menu_closed();
+            crate::freeform_tattoo::on_menu_closed();
             crate::addon_host::panels_menu_closed();
             crate::face_swap::cancel_all_previews();
             pswap_trial_closed();
@@ -941,7 +975,12 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         crate::capture::test_ui_tick(presenter.app_mut());
         let key_toggle = SINK.take_toggle();
         let suite_toggle = crate::capture::test_menu_toggle(presenter.is_open());
-        if key_toggle || suite_toggle {
+        let shop_open_tattoos = OPEN_TATTOOS_REQ.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if shop_open_tattoos && presenter.is_open() {
+            presenter.app_mut().open_freeform_tattoos();
+            presenter.wake();
+        }
+        if key_toggle || suite_toggle || (shop_open_tattoos && !presenter.is_open()) {
             // the menu's key (or the test suite) wins over a wheel on screen
             wheel.close(&mut presenter, "menu_key");
             if presenter.is_open() {
@@ -981,6 +1020,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                     _ => {}
                 }
                 crate::focus_session::open();
+                if shop_open_tattoos {
+                    presenter.app_mut().open_freeform_tattoos();
+                }
                 pad_prev = SINK.pad().buttons;
                 let _ = SINK.take_sdl_presses();
             }
@@ -1057,6 +1099,11 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 if pv == crate::section_cam::View::Upper {
                     menu_ovr = crate::section_cam::pack_aim_override_ext(0.0, Some(0.58), -0.045, false);
                 }
+                pv
+            } else if app.freeform_tattoo_shown() {
+                let part = cac_body_pure::freeform_tattoo::lock().cam_focus_part.unwrap_or(0);
+                let (pv, pf) = freeform_part_camera(part);
+                facing = pf;
                 pv
             } else if matches!(app.tab, cac_ui::app::Tab::Face | cac_ui::app::Tab::Eyes) || app.fur_colour_mask_only() {
                 facing = 0.0;
@@ -1187,6 +1234,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 crate::eye_colour::menu_closed();
                 crate::skin_tone::menu_closed();
                 crate::hair_colour::on_menu_closed();
+                crate::hair_shape::on_menu_closed();
+                crate::freeform_tattoo::on_menu_closed();
                 crate::addon_host::panels_menu_closed();
                 crate::face_swap::cancel_all_previews();
                 body_mesh_dirty = false;
@@ -1296,7 +1345,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             }
             let shift = hooks::shift_held(&SINK);
             crate::hotkeys::on_key(e.vk, e.down);
-            cam_keys.apply(e.vk, e.down);
+            if !crate::key_binds::uses_key(e.vk) && !crate::hotkeys::taken(e.vk) {
+                cam_keys.apply(e.vk, e.down);
+            }
             if let Some(i) = [0x26u16, 0x28, 0x25, 0x27].iter().position(|&v| v == e.vk) {
                 arrows_held[i] = e.down;
             }
@@ -1998,6 +2049,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         hooks::on_close();
         crate::eye_colour::menu_closed();
         crate::hair_colour::on_menu_closed();
+        crate::hair_shape::on_menu_closed();
+        crate::freeform_tattoo::on_menu_closed();
         crate::addon_host::panels_menu_closed();
         crate::face_swap::cancel_all_previews();
         pswap_trial_closed();

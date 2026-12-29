@@ -74,6 +74,8 @@ impl App {
             face_sliders: crate::face_panel::FacePanel::new(),
             eye_sliders: crate::face_panel::FacePanel::eyes(),
             hair_colour: crate::hair_colour_panel::HairColourPanel::new(),
+            hair_shape: crate::hair_shape_panel::HairShapePanel::new(),
+            freeform_tattoo: crate::freeform_tattoo_panel::FreeformTattooPanel::new(),
             garment_dye: crate::garment_dye_panel::GarmentDyePanel::new(),
             garment_dye_open: false,
             last_clothing_item: None,
@@ -655,6 +657,8 @@ impl App {
         self.face_sliders.clear_drag();
         self.eye_sliders.release_preview();
         self.hair_colour.clear_drag();
+        self.hair_shape.clear_drag();
+        self.freeform_tattoo.clear_drag();
         self.addon_panel.clear_drag();
         self.fur_colour.close();
         self.grillz_color.close();
@@ -674,6 +678,8 @@ impl App {
         self.face_search_focus = false;
         self.clear_face_preview();
         let _ = cac_body_pure::haircol::revert_unworn_all();
+        let _ = cac_body_pure::hair_shape::revert_unworn_all();
+        let _ = cac_body_pure::freeform_tattoo::revert_unworn_all();
         cac_body_pure::garment_rgb::lock().trials = Some(false);
         // the preview copy stops animating (the DLL also stops it when the copy goes)
         crate::anims_panel::apply(crate::anims_panel::Act::Stop);
@@ -685,6 +691,17 @@ impl App {
 
     /// The host changed something the open page shows.
     pub fn redraw(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Jumps straight to the Tattoos tab's "Freeform Ink" panel (e.g. from a tattoo parlor interaction).
+    pub fn open_freeform_tattoos(&mut self) {
+        self.set_tab(Tab::Tattoos);
+        self.search.clear();
+        self.search_focus = false;
+        self.zone = Zone::Grid;
+        self.set_category(Some(crate::freeform_tattoo_panel::CHIP.to_string()));
+        self.refresh();
         self.dirty = true;
     }
 

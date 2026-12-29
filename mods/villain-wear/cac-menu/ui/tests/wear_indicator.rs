@@ -167,3 +167,18 @@ fn wear_turns_the_pill_to_worn_until_the_next_change() {
     r.key(cac_ui::app::Key::Undo);
     assert_ne!(r.app.look_chip().0, "Worn");
 }
+
+#[test]
+fn late_host_worn_clears_stale_couldnt_wear_badge() {
+    let mut r = Rig::new(&[5]);
+    r.app.set_host_worn(Some(vec![5]));
+    let c = r.cap();
+    r.click_card(c);
+    // Let the 12 s wear-confirm deadline expire while host_worn still lacks item 1 (Cap).
+    r.idle(12_500);
+    assert_eq!(r.app.card_wear_note(c), Some("Couldn't wear this"));
+    // Once host_worn confirms Cap (1) actually arrived, the stale red badge clears immediately.
+    r.app.set_host_worn(Some(vec![5, 1]));
+    assert!(r.app.card_worn(c));
+    assert_eq!(r.app.card_wear_note(c), None);
+}

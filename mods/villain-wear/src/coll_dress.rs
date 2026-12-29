@@ -103,6 +103,7 @@ struct Job {
     asked: u32,
     refused: u32,
     look: Vec<u32>,
+    pairs: Vec<(u32, u32)>,
 }
 
 /// A look built and requested ahead (the card capture's next card), not applied: a later post of the same look and
@@ -117,6 +118,15 @@ struct Pre {
     since: u64,
     asked: u32,
     refused: u32,
+    pairs: Vec<(u32, u32)>,
+}
+
+/// Exact `(item, variant)` pairs actually inserted into the last applied outfit collection (keyed by `seq`), so the
+/// takeover records ground truth instead of re-querying `dress_pairs` after a lazy twin materialized mid-flight.
+static APPLIED_PAIRS: Mutex<Option<(u32, Vec<(u32, u32)>)>> = Mutex::new(None);
+
+pub fn applied_pairs(seq: u32) -> Option<Vec<(u32, u32)>> {
+    APPLIED_PAIRS.try_lock().ok().and_then(|g| g.as_ref().filter(|(s, _)| *s == seq).map(|(_, p)| p.clone()))
 }
 
 /// A prefetched look not used in this long is let go.
@@ -723,6 +733,15 @@ fn build_ahead(st: &State, want: &Want, now: u64) -> Option<Pre> {
     let (mut pairs, _) = pl::with_vars_over(&want.look, &want.vars, st.player.as_deref().unwrap_or_default());
     pl::fix_fur_default_vars(&mut pairs, &crate::no_default_var);
     crate::add_items::twin_pairs(&mut pairs, pl::edited_body(), "build_ahead");
+    if crate::add_items::flush_crossfit_wants_now() {
+        crate::add_items::twin_pairs(&mut pairs, pl::edited_body(), "build_ahead");
+    }
+    {
+        let mut seen = Vec::with_capacity(pairs.len());
+        pairs.retain(|(i, _)| {
+            if seen.contains(i) { false } else { seen.push(*i); true }
+        });
+    }
     let (c, refused, ref_all) = insert_pairs(&pairs)?;
     let asked = pairs.len() as u32;
     // the parlor copy losing her own head / body pieces: not built ahead (the post itself checks and reports)
@@ -731,7 +750,7 @@ fn build_ahead(st: &State, want: &Want, now: u64) -> Option<Pre> {
         return None;
     }
     let key = request_coll(b, c)?;
-    Some(Pre { ped: want.ped, look: want.look.clone(), vars: want.vars.clone(), coll: c, key, since: now, asked, refused })
+    Some(Pre { ped: want.ped, look: want.look.clone(), vars: want.vars.clone(), coll: c, key, since: now, asked, refused, pairs })
 }
 
 /// A new collection holding `pairs`: (collection, pieces it refused, their items). None: not made (released).
@@ -798,6 +817,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
         let How::Request { key } = job.how;
         let (seq, coll, since, asked, refused) = (job.seq, job.coll, job.since, job.asked, job.refused);
         let look = job.look.clone();
+        let pairs = job.pairs.clone();
         match invoke(nat::HAS_OUTFIT_REQUEST_LOADED, &[key.0, key.1]) {
             None => {
                 st.job = None;
@@ -862,6 +882,9 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
                         if let Ok(mut l) = DRESSED_LOOK.lock() {
                             *l = look;
                         }
+                        if let Ok(mut ap) = APPLIED_PAIRS.lock() {
+                            *ap = Some((seq, pairs));
+                        }
                         COPY_DRESSED.fetch_add(1, Relaxed);
                         FIRST_APPLIED.store(true, Relaxed);
                         answer(seq, DressAnswer::Applied { asked, refused });
@@ -914,7 +937,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     if st.pre.as_ref().is_some_and(|p| p.ped == want.ped && p.look == want.look && p.vars == want.vars) {
         let p = st.pre.take().expect("checked");
         emit("coll_prefetch_used", &[("seq", seq.to_string()), ("pieces", p.asked.to_string()), ("ahead_ms", now.saturating_sub(p.since).to_string())]);
-        st.job = Some(Job { seq, coll: p.coll, how: How::Request { key: p.key }, since: now, asked: p.asked, refused: p.refused, look: p.look.clone() });
+        st.job = Some(Job { seq, coll: p.coll, how: How::Request { key: p.key }, since: now, asked: p.asked, refused: p.refused, look: p.look.clone(), pairs: p.pairs });
         return;
     }
     if let Some(why) = REFUSED.lock().ok().and_then(|r| r.clone()) {
@@ -957,6 +980,9 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     let (mut pairs, known) = pl::with_vars_over(&want.look, &want.vars, st.player.as_deref().unwrap_or_default());
     let fixed = pl::fix_fur_default_vars(&mut pairs, &crate::no_default_var);
     crate::add_items::twin_pairs(&mut pairs, pl::edited_body(), "preview");
+    if crate::add_items::flush_crossfit_wants_now() {
+        crate::add_items::twin_pairs(&mut pairs, pl::edited_body(), "preview");
+    }
     // Deduplicate by item id after twin/eye/skin rewrites (e.g. if both `9b098d4e` and `fffb00c0` were present).
     {
         let mut seen = Vec::with_capacity(pairs.len());
@@ -1080,7 +1106,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
             return answer(seq, DressAnswer::Failed("the collection has no request key".into()));
         };
         emit("coll_requested", &[("seq", seq.to_string()), ("request", rq.to_string()), ("key", format!("{}:{}", pl::hex64(key.0), pl::hex64(key.1)))]);
-        st.job = Some(Job { seq, coll: c, how: How::Request { key }, since: now, asked, refused, look: want.look.clone() });
+        st.job = Some(Job { seq, coll: c, how: How::Request { key }, since: now, asked, refused, look: want.look.clone(), pairs });
         return;
     }
     // without the game's request routine: the force apply natives (Modmee apply_mode 0), at once
@@ -1101,6 +1127,9 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
             emit("coll_applied", &kv);
             if let Ok(mut l) = DRESSED_LOOK.lock() {
                 *l = want.look.clone();
+            }
+            if let Ok(mut ap) = APPLIED_PAIRS.lock() {
+                *ap = Some((seq, pairs));
             }
             COPY_DRESSED.fetch_add(1, Relaxed);
             FIRST_APPLIED.store(true, Relaxed);

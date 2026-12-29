@@ -282,7 +282,15 @@ pub fn ui_apply(i: usize) -> bool {
     };
     let ov = {
         let s = shared::lock();
-        laid_on(&p, s.female, &s.base, &leads)
+        let mut ov = laid_on(&p, s.female, &s.base, &leads);
+        // Applying a preset whose recorded size matches the target character's own size keeps `ov.size = None`
+        // so the Size slider remains at Default rather than actively overriding stock matrices.
+        if let (Some(sz), Some(own)) = (ov.size, s.own_size) {
+            if (sz - own).abs() <= 0.002 {
+                ov.size = None;
+            }
+        }
+        ov
     };
     shared::ui_apply(&ov)
 }
@@ -462,5 +470,41 @@ mod tests {
         (s.enabled, s.ready, s.female, s.own_size, s.ov) = (false, false, None, None, Overrides::new());
         s.base.clear();
         s.bodies.clear();
+    }
+
+    #[test]
+    fn ui_apply_drops_size_override_when_matching_target_own_size() {
+        let _one = shared::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, _, _) = ids();
+        let mut ov_same = Overrides::new();
+        ov_same.size = Some(0.985);
+        ov_same.set(a, Some(0.5));
+        let mut ov_diff = Overrides::new();
+        ov_diff.size = Some(1.10);
+        *lock() = PresetShared {
+            enabled: true,
+            list: vec![
+                Preset { name: "OwnSized".into(), female: Some(true), ov: ov_same },
+                Preset { name: "Taller".into(), female: Some(true), ov: ov_diff },
+            ],
+            leads: Default::default(),
+            sel: None,
+            rev: 0,
+            saved_rev: 0,
+        };
+        {
+            let mut s = shared::lock();
+            (s.enabled, s.ready, s.female, s.own_size) = (true, true, Some(true), Some(0.985));
+            s.base = vec![(a, 0.0)];
+            s.ov = Overrides::new();
+        }
+        assert!(ui_apply(0));
+        assert_eq!(shared::lock().ov.size, None, "matching own_size stays Default (None)");
+        assert!(ui_apply(1));
+        assert_eq!(shared::lock().ov.size, Some(1.10), "non-default size is preserved");
+        lock().enabled = false;
+        let mut s = shared::lock();
+        (s.enabled, s.ready, s.female, s.own_size, s.ov) = (false, false, None, None, Overrides::new());
+        s.base.clear();
     }
 }

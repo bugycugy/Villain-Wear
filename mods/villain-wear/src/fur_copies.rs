@@ -1291,6 +1291,19 @@ fn registry_value(base: usize, table: usize, key: u64) -> Option<[u64; 4]> {
     Some(v)
 }
 
+/// Opens a loose resource file (`.zdd`, `.zbn`, `.zdr`, etc.) via RawStreamer (`[0x7BC7FC0]`, vtable `+0x2A8`)
+/// and registers a streaming slot for it (`RegisterStreamingFile` `0x258E220`). Script thread only, after boot.
+pub(crate) fn register_loose_file(base: usize, path: &Path) -> Result<u32, String> {
+    if base == 0 {
+        return Err("game base unavailable".into());
+    }
+    let streamer = crate::mem::u64(base + RAW_STREAMER).unwrap_or(0) as usize;
+    if streamer == 0 {
+        return Err("RawStreamer not ready".into());
+    }
+    register_file(base, streamer, path)
+}
+
 /// RawStreamer path -> file id, then a streaming slot for it. Returns the slot.
 fn register_file(base: usize, streamer: usize, path: &Path) -> Result<u32, String> {
     let s = path.to_str().ok_or("path not UTF-8")?;

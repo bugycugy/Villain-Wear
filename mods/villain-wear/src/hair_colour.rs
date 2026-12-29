@@ -1163,7 +1163,11 @@ pub fn tick() {
         st.checked = true;
         if let Some(s) = SITES.iter().find(|s| {
             let mut b = vec![0u8; s.bytes.len()];
-            !(crate::mem::bytes(base + s.rva, &mut b) && b == s.bytes)
+            let exact = crate::hook::original_bytes(base + s.rva, &mut b) && b == s.bytes;
+            let entry_detoured = matches!(s.what, "alloc16" | "look_get")
+                && crate::mem::bytes(base + s.rva, &mut b)
+                && crate::hook::call_site_ok(&b, s.bytes);
+            !(exact || entry_detoured)
         }) {
             refuse(st, &format!("Any colour needs the game version this was read from ({} at {:#x} differs). The Hair Color cards still work.", s.what, s.rva));
             return;

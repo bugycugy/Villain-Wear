@@ -115,7 +115,8 @@ fn site_is(base: usize, rva: usize, want: &[u8]) -> bool {
     let mut b = [0u8; 32];
     debug_assert!(want.len() <= b.len());
     let slice = &mut b[..want.len()];
-    crate::hook::original_bytes(base + rva, slice) && slice == want
+    (crate::hook::original_bytes(base + rva, slice) && slice == want)
+        || (crate::mem::bytes(base + rva, slice) && crate::hook::call_site_ok(slice, want))
 }
 
 fn sort_site_ok(base: usize) -> bool {

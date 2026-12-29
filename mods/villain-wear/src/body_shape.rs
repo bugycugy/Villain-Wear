@@ -20,7 +20,7 @@
 //! Runs on the game's script thread, from `vise_link::tick`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{LazyLock, Mutex};
 
 use cac_body_pure as bp;
@@ -39,6 +39,53 @@ pub(crate) fn world_open() -> bool {
 }
 /// The ped the last tick wrote to (0 = none), for logs and tests.
 pub static TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free player ped + active size bits published by `apply_saved_to_player` for per-frame reinforcement
+/// (`frame_tick_size`), preventing single-frame movement/physics snaps back to stock `own_size` between script ticks.
+static FRAME_SIZE_PED: AtomicUsize = AtomicUsize::new(0);
+static FRAME_SIZE_BITS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn publish_frame_size(ped: usize, size: Option<f32>) {
+    match size.filter(|s| s.is_finite() && *s >= bp::CC_MIN_SIZE && ped >= 0x10000) {
+        Some(sz) => {
+            FRAME_SIZE_PED.store(ped, Release);
+            FRAME_SIZE_BITS.store(sz.to_bits(), Release);
+        }
+        None => {
+            FRAME_SIZE_BITS.store(0, Release);
+            FRAME_SIZE_PED.store(0, Release);
+        }
+    }
+}
+
+/// Pure lock-free, guarded memory reinforcement of the played character's active whole-body size on every game frame
+/// (`frame.rs` and `pswap::wears::tick_now`). Zero locks, zero game natives; verifies live player ped pointer,
+/// `WORLD_OPEN`, `!save_loading`, `!cutscene_playing`, and `size >= CC_MIN_SIZE` before writing.
+pub(crate) fn frame_tick_size() {
+    if !ENABLED.load(Relaxed) || !WORLD_OPEN.load(Relaxed) || crate::vise_link::cutscene_playing() {
+        return;
+    }
+    let bits = FRAME_SIZE_BITS.load(Acquire);
+    if bits == 0 {
+        return;
+    }
+    let ped = FRAME_SIZE_PED.load(Acquire);
+    if ped < 0x10000 {
+        return;
+    }
+    let sz = f32::from_bits(bits);
+    if !sz.is_finite() || sz < bp::CC_MIN_SIZE {
+        return;
+    }
+    let base = crate::preview_copy::base();
+    if base == 0 || crate::vise_link::save_loading(base) {
+        return;
+    }
+    if rd(base + RVA_PLAYER_PED) != Some(ped) {
+        return;
+    }
+    let _ = write_size(ped, sz);
+}
 
 struct Site {
     rva: usize,
@@ -125,9 +172,19 @@ pub fn note_with(what: &str, detail: impl FnOnce() -> String) {
     crate::probe_live::emit_lazy("body_", what, detail);
 }
 
+fn site_bytes_ok(live: &[u8; 16], want: &[u8; 16]) -> bool {
+    live == want || crate::hook::call_site_ok(live, want)
+}
+
 fn site_ok(base: usize, s: &Site) -> bool {
     let mut b = [0u8; 16];
-    crate::mem::bytes(base + s.rva, &mut b) && b == s.bytes
+    (crate::hook::original_bytes(base + s.rva, &mut b) && b == s.bytes)
+        || (crate::mem::bytes(base + s.rva, &mut b) && site_bytes_ok(&b, &s.bytes))
+}
+
+fn site_detoured(base: usize, s: &Site) -> bool {
+    let mut b = [0u8; 16];
+    crate::mem::bytes(base + s.rva, &mut b) && b != s.bytes && crate::hook::call_site_ok(&b, &s.bytes)
 }
 
 fn rd(a: usize) -> Option<usize> {
@@ -578,6 +635,7 @@ fn save_file(model: u64, ov: &bp::Overrides, own: Option<f32>) {
 
 fn disable(why: &str) {
     ENABLED.store(false, Relaxed);
+    publish_frame_size(0, None);
     let mut g = shared::lock();
     g.enabled = false;
     g.ready = false;
@@ -696,6 +754,7 @@ const PLAYER_SETTLE_MS: u64 = 250;
 /// Applies confirmed (saved-via-Wear) body morphs to the real played character ped and same-model cutscene clones.
 fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, now: u64) {
     if !open || player < 0x10000 {
+        publish_frame_size(0, None);
         crate::hair_hit::set_player(0, None);
         return;
     }
@@ -938,13 +997,19 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
         }
     }
     if p.ov.ctl.is_empty() && p.ov.size.is_none() {
+        publish_frame_size(0, None);
         p.clones.clear();
         return;
     }
     if !in_cutscene {
         if let Some(sz) = want_size {
             p.written_size |= write_size(player, sz).changed;
+            publish_frame_size(player, Some(sz));
+        } else {
+            publish_frame_size(0, None);
         }
+    } else {
+        publish_frame_size(0, None);
     }
     let dresses = PLAYER_DRESSES.load(Relaxed);
     if p.dresses != dresses {
@@ -1389,7 +1454,8 @@ pub fn tick() {
         g.enabled = true;
         g.reason.clear();
         drop(g);
-        note("enabled", "sites checked");
+        let detoured = site_detoured(base, &S_SET_FLOAT_PARAM) || site_detoured(base, &S_ENTITY_FROM_ID);
+        note("enabled", if detoured { "sites checked (detoured)" } else { "sites checked" });
     }
     let now = crate::preview_copy::now_ms();
     // nothing is written (and nothing is readable as "ours") while the game loads or fades
@@ -2402,5 +2468,27 @@ mod tests {
         FORCE_RESTORE_PLAYER.store(false, Release);
         FORCE_RESTORE_COPY.store(false, Release);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_bytes_ok_accepts_heavyweight_and_other_call_detours() {
+        assert!(site_bytes_ok(&S_SET_FLOAT_PARAM.bytes, &S_SET_FLOAT_PARAM.bytes));
+
+        // Kerosene HeavyWeight hookSetter(): FF 25 00 00 00 00 <u64 target> 90 90
+        let mut hw = [0u8; 16];
+        hw[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        hw[6..14].copy_from_slice(&0x0000_7FF7_1234_5678u64.to_le_bytes());
+        hw[14] = 0x90;
+        hw[15] = 0x90;
+        assert!(site_bytes_ok(&hw, &S_SET_FLOAT_PARAM.bytes));
+
+        // Relative jump detour (PengVIn / VISE / MinHook)
+        let mut rel = S_SET_FLOAT_PARAM.bytes;
+        rel[..5].copy_from_slice(&[0xE9, 0x10, 0x20, 0x30, 0x00]);
+        assert!(site_bytes_ok(&rel, &S_SET_FLOAT_PARAM.bytes));
+
+        // Wrong build prologue must still fail
+        let bad = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xC0, 0x48, 0x8B, 0xF9, 0xC3];
+        assert!(!site_bytes_ok(&bad, &S_SET_FLOAT_PARAM.bytes));
     }
 }

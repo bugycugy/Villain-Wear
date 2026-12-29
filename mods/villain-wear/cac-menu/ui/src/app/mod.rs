@@ -664,6 +664,10 @@ pub struct App {
     pub(crate) eye_sliders: crate::face_panel::FacePanel,
     /// The Hair tab's "Any colour" chip: colour wheel (`hair_colour = on`; findings/DY-hair-colour.md).
     pub(crate) hair_colour: crate::hair_colour_panel::HairColourPanel,
+    /// The Hair tab's "Hair Shape" chip: live strand grooming sliders (`hair_shape = on`).
+    pub(crate) hair_shape: crate::hair_shape_panel::HairShapePanel,
+    /// The Tattoos tab's "Freeform Ink" chip: freeform skin-projection tattoo studio (`freeform_tattoos = on`).
+    pub(crate) freeform_tattoo: crate::freeform_tattoo_panel::FreeformTattooPanel,
     pub(crate) garment_dye: crate::garment_dye_panel::GarmentDyePanel,
     garment_dye_open: bool,
     last_clothing_item: Option<u32>,

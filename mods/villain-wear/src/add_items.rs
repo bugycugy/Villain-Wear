@@ -1835,12 +1835,30 @@ fn add_crossfit(
 /// Drains up to `CROSSFIT_WANTS_PER_TICK` queued `(item, rig)` wants and materializes each item plus its root-first
 /// ancestor chain (`Owns` -> `Inherits`/`OwnsBare`) via `add_shared_item`.
 fn crossfit_wants_tick(base: usize) {
+    let _ = crossfit_wants_tick_inner(base, true);
+}
+
+/// Script thread (`coll_dress`): synchronously materializes any queued `CROSSFIT_WANTS` right before building a
+/// preview/build-ahead collection, so the very first dress uses the remeshed crossfit twin immediately without
+/// flashing the un-remeshed mesh or triggering a redundant `TakeoverCmd::Refresh`.
+pub fn flush_crossfit_wants_now() -> bool {
+    if mode() != Mode::On || !crossfit_wants_pending() {
+        return false;
+    }
+    let base = crate::preview_copy::base();
+    if base == 0 || crate::vise_link::save_loading(base) {
+        return false;
+    }
+    crossfit_wants_tick_inner(base, false)
+}
+
+fn crossfit_wants_tick_inner(base: usize, notify_refresh: bool) -> bool {
     let batch: Vec<(u32, al::CrossfitRig)> = match CROSSFIT_WANTS.lock() {
         Ok(mut w) if !w.is_empty() => {
             let n = w.len().min(CROSSFIT_WANTS_PER_TICK);
             w.drain(..n).collect()
         }
-        _ => return,
+        _ => return false,
     };
     let c = match calls(base) {
         Ok(c) => c,
@@ -1858,7 +1876,7 @@ fn crossfit_wants_tick(base: usize) {
                     ev("add_items_crossfit_refused", &[("item", hex32(item)), ("rig", rig.as_str().into()), ("why", why.clone())]);
                 }
             }
-            return;
+            return false;
         }
     };
     let planned = al::PLANNED_CROSSFIT.read().map(|p| p.clone()).unwrap_or_default();
@@ -1962,8 +1980,11 @@ fn crossfit_wants_tick(base: usize) {
         if let Ok(mut g) = al::LIVE_CROSSFIT.write() {
             *g = live;
         }
-        crate::probe_logic::bump_takeover_pick();
+        if notify_refresh {
+            crate::probe_logic::bump_takeover_pick();
+        }
     }
+    added_any
 }
 
 /// Script thread (`pack_hold`), when a pack of the title's is in: builds the female items for its fur items at once,

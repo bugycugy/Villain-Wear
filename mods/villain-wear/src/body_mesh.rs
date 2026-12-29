@@ -27,6 +27,8 @@ pub const BUILTIN_TSV: &str = include_str!("../data/villain-wear-body-meshes.tsv
 pub const LATE_APPLY_MAX: u8 = 3;
 /// Cooldown between late-apply retries (ms).
 const LATE_APPLY_GAP_MS: u64 = 1_500;
+/// Sustained `already_worn` hold required before resetting `LateApplyState.tries`.
+const LATE_APPLY_STABLE_MS: u64 = 8_000;
 
 /// Bumped on every Body-Mesh Swap change so `pswap::wears` and `skin_tone` react immediately.
 pub static BODY_MESH_GEN: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +41,7 @@ struct LateApplyState {
     key: (usize, usize, u64, u64),
     tries: u8,
     next_ms: u64,
+    stable_since: Option<u64>,
 }
 
 impl LateApplyState {
@@ -56,11 +59,16 @@ impl LateApplyState {
             self.key = key;
             self.tries = 0;
             self.next_ms = 0;
+            self.stable_since = None;
         }
         if already_worn {
-            self.tries = 0;
+            let since = *self.stable_since.get_or_insert(now);
+            if now.saturating_sub(since) >= LATE_APPLY_STABLE_MS {
+                self.tries = 0;
+            }
             return false;
         }
+        self.stable_since = None;
         if self.tries >= LATE_APPLY_MAX || now < self.next_ms {
             return false;
         }
@@ -79,6 +87,7 @@ struct LeadBodyState {
     /// Recently cleared/replaced items so `overlay_body_mesh` scrubs stale swapped pieces back to stock.
     last_cleared: BodyMeshSelection,
     pending_pack: [Option<u64>; 2],
+    pack_ready: bool,
     late: LateApplyState,
 }
 
@@ -88,7 +97,8 @@ impl LeadBodyState {
             committed: BodyMeshSelection::stock(),
             last_cleared: BodyMeshSelection::stock(),
             pending_pack: [None, None],
-            late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0 },
+            pack_ready: true,
+            late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0, stable_since: None },
         }
     }
 }
@@ -260,7 +270,7 @@ fn entry_needs_pack(item: u32, owner: u64) -> bool {
 
 fn register_pack_owner_if_needed(item: u32, owner: u64) {
     let b = base();
-    if owner == 0 || b == 0 || item_known_in_metaped(b, item) {
+    if owner == 0 || b == 0 {
         return;
     }
     let owners = crate::pack_hold::owners();
@@ -276,13 +286,9 @@ fn register_pack_owner_if_needed(item: u32, owner: u64) {
 
 fn sync_pack_pins(st: &mut State, who: usize) {
     let sel = st.leads[who].committed;
-    let b = base();
     for (slot_idx, pair) in [sel.upper, sel.lower].into_iter().enumerate() {
         let desired = pair.and_then(|(item, owner)| {
             if !entry_needs_pack(item, owner) {
-                return None;
-            }
-            if b != 0 && item_known_in_metaped(b, item) {
                 return None;
             }
             register_pack_owner_if_needed(item, owner);
@@ -291,6 +297,7 @@ fn sync_pack_pins(st: &mut State, who: usize) {
         });
         st.leads[who].pending_pack[slot_idx] = desired;
     }
+    st.leads[who].pack_ready = base() == 0 || is_selection_pack_ready(sel);
 }
 
 fn is_selection_pack_ready(sel: BodyMeshSelection) -> bool {
@@ -681,22 +688,43 @@ pub fn tick() {
         return;
     }
 
-    let (committed, cleared) = {
+    let (committed, cleared, waiting_ready) = {
         let st = ST.lock().unwrap_or_else(|e| e.into_inner());
         (
             [st.leads[LUCIA].committed, st.leads[JASON].committed],
             [st.leads[LUCIA].last_cleared, st.leads[JASON].last_cleared],
+            [!st.leads[LUCIA].pack_ready, !st.leads[JASON].pack_ready],
         )
     };
 
-    // Keep pack-resident active body meshes requested via `pack_hold`.
+    // Unconditionally keep pack-resident active body meshes pinned via `pack_hold` even after
+    // `item_known_in_metaped` becomes true so `DROP_MS` (30 s) never evicts the donor pack.
     for sel in &committed {
         for (item, owner) in [sel.upper, sel.lower].into_iter().flatten() {
-            if entry_needs_pack(item, owner) && !item_known_in_metaped(b, item) {
+            if entry_needs_pack(item, owner) {
                 register_pack_owner_if_needed(item, owner);
                 crate::pack_hold::note_needed([item]);
             }
         }
+    }
+
+    // Re-trigger Studio refresh the moment a pending donor body-mesh pack finishes streaming in.
+    let mut became_ready = false;
+    for who in 0..2 {
+        if waiting_ready[who] && is_selection_pack_ready(committed[who]) {
+            if let Ok(mut st) = ST.try_lock() {
+                if st.leads[who].committed == committed[who] && !st.leads[who].pack_ready {
+                    st.leads[who].pack_ready = true;
+                    became_ready = true;
+                }
+            }
+        }
+    }
+    if became_ready {
+        BODY_MESH_GEN.fetch_add(1, AcqRel);
+        crate::pswap::wears::invalidate_face_caches();
+        crate::skin_tone::notify_face_swap();
+        crate::probe_logic::MAT_OVERRIDE_DIRTY.store(true, Relaxed);
     }
 
     // Bounded late-apply on the live player ped outside Studio / cutscenes / loads.

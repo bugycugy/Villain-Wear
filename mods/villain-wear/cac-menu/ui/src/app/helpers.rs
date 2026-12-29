@@ -160,8 +160,10 @@ pub(super) fn body_face_unworn() -> bool {
     drop(wk);
     let addon = cac_body_pure::addon_panel::any_dirty();
     let hair = cac_body_pure::haircol::has_unworn_for(cac_body_pure::haircol::JASON)
-        || cac_body_pure::haircol::has_unworn_for(cac_body_pure::haircol::LUCIA);
-    body || face || jiggle || eyes || skin || walk || addon || hair
+        || cac_body_pure::haircol::has_unworn_for(cac_body_pure::haircol::LUCIA)
+        || cac_body_pure::hair_shape::has_unworn();
+    let tattoos = cac_body_pure::freeform_tattoo::has_unworn();
+    body || face || jiggle || eyes || skin || walk || addon || hair || tattoos
 }
 
 /// A worn chip's name: the catalog's, else `Item XXXXXXXX` (also for items no catalog lists).

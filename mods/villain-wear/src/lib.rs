@@ -76,9 +76,12 @@ mod fitness;
 mod story_body;
 mod story_body_logic;
 mod face_sculpt;
+pub(crate) mod freeform_tattoo;
+pub(crate) mod tattoo_shops;
 pub(crate) mod body_mesh;
 pub(crate) mod face_swap;
 mod hair_colour;
+pub(crate) mod hair_shape;
 mod skin_tone;
 mod skin_tone_logic;
 mod skin_match_logic;
@@ -527,7 +530,10 @@ impl NativeMod for VillainWearMod {
         eye_save_guard::unload();
         face_mesh::unload();
         face_sculpt::unload();
+        freeform_tattoo::unload();
+        tattoo_shops::unload();
         hair_hit::unload();
+        hair_shape::unload();
         grillz::unload();
         mesh_patch::unload();
         garment_rgb::unload();
@@ -781,7 +787,7 @@ mod unload_parity_tests {
         const WINDOWS_ONLY: &[&str] = &["iris_native", "tex_native"];
         const LINUX_FULL_UNLOADS: &[&str] = &[
             "addon_host", "mat_override", "pack_hold", "add_items", "eye_save_guard", "face_mesh",
-            "face_sculpt", "hair_hit", "grillz", "mesh_patch", "garment_rgb", "frame", "pswap",
+            "face_sculpt", "freeform_tattoo", "tattoo_shops", "hair_hit", "hair_shape", "grillz", "mesh_patch", "garment_rgb", "frame", "pswap",
             "section_cam", "item_alias", "item_tables", "fur_copies", "skin_tone", "lead_inventory",
             "tattoo_stack", "world_freeze", "preview_copy", "truekeys_compat",
         ];

@@ -142,6 +142,10 @@ mod story_body;
 mod story_body_logic;
 #[path = "../../src/face_sculpt.rs"]
 mod face_sculpt;
+#[path = "../../src/freeform_tattoo.rs"]
+pub(crate) mod freeform_tattoo;
+#[path = "../../src/tattoo_shops.rs"]
+pub(crate) mod tattoo_shops;
 #[path = "../../src/body_mesh.rs"]
 pub(crate) mod body_mesh;
 #[path = "../../src/face_swap.rs"]
@@ -150,6 +154,8 @@ pub(crate) mod face_swap;
 mod face_mesh;
 #[path = "../../src/hair_colour.rs"]
 mod hair_colour;
+#[path = "../../src/hair_shape.rs"]
+pub(crate) mod hair_shape;
 #[path = "../../src/strand_zones_logic.rs"]
 mod strand_zones_logic;
 #[allow(dead_code)]
@@ -388,6 +394,9 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, reserved: *m
         gate_feed::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         STOP.store(true, std::sync::atomic::Ordering::Release);
         iris_native::mark_unloading();
+        hair_shape::mark_unloading();
+        freeform_tattoo::mark_unloading();
+        tattoo_shops::mark_unloading();
         tex_native::set_enabled(false);
         vise_link::mark_unloading();
         world_freeze::unload();

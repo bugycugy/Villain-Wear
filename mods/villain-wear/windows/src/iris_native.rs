@@ -1446,11 +1446,12 @@ fn way2_step_actor(
     }
 
     // Decide desired eye item: restore `0x9035_5d25` when cleared, or equip synthetic donor eye when colour is ready.
+    let settle = if is_copy { Duration::from_millis(150) } else { Duration::from_millis(600) };
     let target_item = if want_rgb.is_none() {
         if wearing_synthetic { Some(JASON_EYE) } else { None }
     } else if ready_key != 0
-        && st.way2.bodies[idx].steady_since.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(600))
-        && !st.way2.bodies[idx].puts.over()
+        && st.way2.bodies[idx].steady_since.is_some_and(|t| now.duration_since(t) >= settle)
+        && (is_copy || !st.way2.bodies[idx].puts.over())
     {
         let syn_id = way2_ensure_item(st, base, ready_key, load_gen);
         match syn_id {
@@ -1469,6 +1470,10 @@ fn way2_step_actor(
     let is_restore = item_to_equip == JASON_EYE;
     let may = if is_restore {
         st.way2.bodies[idx].backs.may(now)
+    } else if is_copy {
+        // Preview copy rebuilds outfits on every headwear/garment preview: allow brisk re-equip without
+        // hitting the 3-round live-player cap.
+        st.way2.bodies[idx].puts.next_at.is_none_or(|t| now >= t)
     } else {
         st.way2.bodies[idx].puts.may(now)
     };
@@ -1486,6 +1491,8 @@ fn way2_step_actor(
 
     if is_restore {
         st.way2.bodies[idx].backs.asked(now);
+    } else if is_copy {
+        st.way2.bodies[idx].puts.next_at = Some(now + Duration::from_millis(250));
     } else {
         st.way2.bodies[idx].puts.asked(now);
     }
@@ -1588,11 +1595,13 @@ fn step_actor(
         if lease.next_check.is_some_and(|next| now < next) {
             return;
         }
-        lease.next_check = Some(now + Duration::from_millis(if lease.set { 500 } else { 100 }));
+        // Monitor preview copy more briskly (100 ms) so headwear/garment outfit rebuilds rebind custom eyes
+        // immediately without flashing standard eyes.
+        lease.next_check = Some(now + Duration::from_millis(if lease.set && !is_copy { 500 } else { 100 }));
         let scan_res = scan_ped_eye(base, ped, lease.entry, lease.stock_entry);
         let Ok((live, _, stock_e)) = scan_res else {
-            // 1.0 s grace window during staged outfit rebuilds on the same ped owner (`iris_surface.inc` `missing_until`).
-            if lease.set && ped_appearance(base, ped).is_ok_and(|ap| lease.eye.same_ped_owner(&ap)) {
+            // 1.0 s grace window during staged outfit rebuilds on the same ped (even across `dh`/`tag` changes).
+            if lease.set && ped_appearance(base, ped).is_ok_and(|ap| ap.ped == lease.eye.ap.ped) {
                 let until = *lease.missing_until.get_or_insert_with(|| now + MISSING_GRACE);
                 if now < until {
                     lease.next_check = Some(now + Duration::from_millis(50));
@@ -1610,7 +1619,7 @@ fn step_actor(
         let is_syn_live = crate::eye_save_guard::is_synthetic_eye(live.item);
         if lease.set
             && !lease.eye.same_mats(&live)
-            && lease.eye.same_ped_owner(&live.ap)
+            && live.ap.ped == lease.eye.ap.ped
             && !live.all_entry(lease.stock_entry)
             && !live.all_entry(lease.entry)
             && !is_syn_live
@@ -1624,8 +1633,11 @@ fn step_actor(
         lease.missing_until = None;
 
         if !lease.eye.same_mats(&live) {
+            // Headwear/clothing previews rebuild the ped's appearance (`dh`/`tag` and material descriptors change
+            // on the same ped). Hand off directly to the new descriptors without tearing down the warm texture
+            // lease or charging exponential `EyeAgain` backoff, and rebind on this same tick.
             let allow_handoff = lease.set
-                && lease.eye.same_ped_owner(&live.ap)
+                && live.ap.ped == lease.eye.ap.ped
                 && is_independent(base, &live)
                 && (stock_e == lease.stock_entry || is_syn_live);
             if allow_handoff {

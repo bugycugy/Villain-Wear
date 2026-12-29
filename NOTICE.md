@@ -86,6 +86,11 @@ All modules of Villain Wear — including `src/section_cam.rs` — are licensed 
   stock black ramp layout check, per-ped hair handle walk, and colour wheel UI method from **Modmee Character Editor
   v0.31.0 by KLVS and Z-ROX** (GPL-3.0-or-later, https://github.com/Modmee/modmee-character-editor; `haircol.inc`,
   `haircol_game.inc`), re-implemented from verified binary facts, credit "KLVS and Z-ROX".
+- Hair Shape strand grooming (`cac-menu/body-pure/src/hair_shape.rs`, `src/hair_shape.rs`, `cac-menu/ui/src/hair_shape_panel.rs`):
+  strand `.zsm` graphics/system-page layout, 7-slider strand shaping maths (`groom.hpp`: Length, Ends Curl, Curl Start,
+  Volume, Waves, Stiffness), piece role classifier, derived rest-length/leash/AABB updates, and Windows GPU buffer
+  refresh routine addresses ported from **Hair Studio** (MIT, Copyright (c) 2026 Askelad7d,
+  https://github.com/Heliumrich/hair-studio).
 - In-memory mesh patch (`src/mesh_patch.rs`, `src/mesh_patch_logic.rs`):
   ped draw handler -> appearance -> element array walk (`cm_walk`), resource allocation
   range search (`fm_res_range`), 0x4042 vertex block header/stream-table parsing (`fm_parse`), and in-place vertex
@@ -105,6 +110,14 @@ All modules of Villain Wear — including `src/section_cam.rs` — are licensed 
 - TrueKeys coexistence (`src/truekeys_compat.rs`, `src/truekeys_compat_logic.rs`, `windows/src/input/hooks.rs`):
   hook-site boundaries and cursor-sync message ID cross-checked against **FiveNine/truekeys** (GPL-3.0,
   https://github.com/FiveNine/truekeys) and verified directly against the 1.0.2.1 title binary; no code copied.
+- Freeform tattoos & tattoo shop opening (`cac-menu/body-pure/src/freeform_assets.rs`,
+  `cac-menu/body-pure/src/freeform_tattoo.rs`): body skin UV mesh (`NINK` v1) extraction, geodesic unrolling & ARAP
+  relaxation, limb-wrap cylindrical projection, UV texel rasterizer with island continuity, ink palette discovery and
+  recolouring, custom image-to-tattoo conversion, `.ttpf` tattoo decoding, read-only RPF9 reader, and tattoo-shop
+  doorway/room collision & emptied interior prefab patches ported from **Nosee Ink** by **NoseeMods** (GPL-3.0,
+  <https://github.com/NoseeMods/nosee-ink>; `yerlesim.h`, `tuval.h`, `boya.h`, `resim.h`, `oyun_deseni.h`, `rpf.h`,
+  `kurulum.h`, `nosee_ink.cpp`, `rpf9.py`, `govde.py`, `kapi_ac.py`, `oda_bosalt.py`). RPF9 format layout follows
+  **vicerpf** (`docs/FORMAT.md`, MIT, <https://github.com/0x000NULL/vicerpf>).
 
 Suggested credits line (body sliders): "Body shape sliders: method and routines by KLVS and Z-ROX (Modmee); control names by SixNG."
 

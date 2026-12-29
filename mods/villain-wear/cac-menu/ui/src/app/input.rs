@@ -221,6 +221,26 @@ impl App {
                     continue;
                 }
             }
+            if self.hair_shape_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset) {
+                self.device = Device::Pad;
+                if self.hair_shape.key(*k) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            if self.freeform_tattoo_shown()
+                && self.zone == Zone::Grid
+                && !self.panel_open
+                && !self.search_focus
+                && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset)
+            {
+                self.device = Device::Pad;
+                self.freeform_tattoo.set_query(&self.search);
+                if self.freeform_tattoo.key(*k) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
             if self.garment_dye_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
                 self.device = Device::Pad;
                 if *k == Key::Back {
@@ -385,6 +405,8 @@ impl App {
         let color_overlay_open = self.garment_dye_shown()
             || self.grillz_color_shown()
             || self.hair_colour_shown()
+            || self.hair_shape_shown()
+            || self.freeform_tattoo_shown()
             || self.fur_colour_shown()
             || self.addon_panel_shown().is_some();
         if !input.mouse_down || color_overlay_open {
@@ -434,6 +456,20 @@ impl App {
         if self.hair_colour_shown() && !self.panel_open {
             let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
             body_used = self.hair_colour.update(self.geo.grid, &self.fur_palettes, m, input.mouse_down, input.click, input.wheel);
+            if body_used {
+                self.dirty = true;
+            }
+        }
+        if self.hair_shape_shown() && !self.panel_open {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.hair_shape.update(self.geo.grid, m, input.mouse_down, input.click);
+            if body_used {
+                self.dirty = true;
+            }
+        }
+        if self.freeform_tattoo_shown() && !self.panel_open {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.freeform_tattoo.update(self.geo.grid, &self.search, m, input.mouse_down, input.click, input.wheel);
             if body_used {
                 self.dirty = true;
             }
@@ -984,6 +1020,8 @@ impl App {
             self.face_sliders.clear_drag();
             self.eye_sliders.release_preview();
             self.hair_colour.clear_drag();
+            self.hair_shape.clear_drag();
+            self.freeform_tattoo.clear_drag();
             self.addon_panel.clear_drag();
             self.pending_click = None;
             self.ctl_focus = None;
@@ -1026,6 +1064,7 @@ impl App {
         if self.category != c {
             self.fur_colour.close();
             self.grillz_color.close();
+            self.freeform_tattoo.clear_drag();
             self.category = c;
             self.focus = 0;
             self.pad_grid_armed = false;

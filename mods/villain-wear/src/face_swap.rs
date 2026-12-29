@@ -40,6 +40,9 @@ pub const JASON: usize = 1;
 pub const LATE_APPLY_MAX: u8 = 3;
 /// Cooldown between late-apply retries (ms).
 const LATE_APPLY_GAP_MS: u64 = 1_500;
+/// Sustained `already_worn` hold required before resetting `LateApplyState.tries`, preventing
+/// unbounded ping-pong if an external trigger strips the face right after apply.
+const LATE_APPLY_STABLE_MS: u64 = 8_000;
 /// Maximum search radius for `pick_from_nearest_npc` (metres).
 const NEAREST_NPC_RADIUS_M: f32 = 15.0;
 
@@ -57,11 +60,13 @@ pub(crate) struct LateApplyState {
     key: (usize, usize, u64, u64),
     tries: u8,
     next_ms: u64,
+    stable_since: Option<u64>,
 }
 
 impl LateApplyState {
     /// Checks whether a bounded late-apply may fire now for `(ped, who, load_gen, face_gen)`.
-    /// Resets retry count whenever the identity tuple changes; returns `true` at most `LATE_APPLY_MAX` times.
+    /// Resets retry count whenever the identity tuple changes or after `LATE_APPLY_STABLE_MS` of
+    /// continuous `already_worn`; returns `true` at most `LATE_APPLY_MAX` times per oscillation.
     pub(crate) fn step(
         &mut self,
         ped: usize,
@@ -76,11 +81,16 @@ impl LateApplyState {
             self.key = key;
             self.tries = 0;
             self.next_ms = 0;
+            self.stable_since = None;
         }
         if already_worn {
-            self.tries = 0;
+            let since = *self.stable_since.get_or_insert(now);
+            if now.saturating_sub(since) >= LATE_APPLY_STABLE_MS {
+                self.tries = 0;
+            }
             return false;
         }
+        self.stable_since = None;
         if self.tries >= LATE_APPLY_MAX || now < self.next_ms {
             return false;
         }
@@ -100,6 +110,9 @@ struct LeadFaceState {
     preview: Option<FaceSwapSpec>,
     /// True when the user explicitly staged "Stock Face" in the Studio over a committed swap (pending Wear).
     preview_stock: bool,
+    /// True once the staged Studio `preview`'s donor pack is resident in MetaPed (prevents posting unloaded
+    /// Story NPC heads to `coll_dress` before `pack_hold in` finishes).
+    preview_pack_ready: bool,
     /// Most recently cleared or replaced non-stock spec for this lead so `overlay_face` can scrub
     /// stale donor `head`/`face_part`/`teeth` back to stock when restoring stock or switching donors.
     last_cleared: Option<FaceSwapSpec>,
@@ -123,17 +136,19 @@ impl State {
                     committed: None,
                     preview: None,
                     preview_stock: false,
+                    preview_pack_ready: true,
                     last_cleared: None,
                     pending_pack: None,
-                    late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0 },
+                    late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0, stable_since: None },
                 },
                 LeadFaceState {
                     committed: None,
                     preview: None,
                     preview_stock: false,
+                    preview_pack_ready: true,
                     last_cleared: None,
                     pending_pack: None,
-                    late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0 },
+                    late: LateApplyState { key: (0, 0, 0, 0), tries: 0, next_ms: 0, stable_since: None },
                 },
             ],
         }
@@ -343,9 +358,6 @@ fn register_pack_owner_if_needed(spec: &FaceSwapSpec) {
     if spec.owner_model == 0 || base() == 0 {
         return;
     }
-    if item_known_in_metaped(base(), spec.head.0) {
-        return;
-    }
     let owners = crate::pack_hold::owners();
     let hashes = spec.item_hashes();
     if hashes.iter().any(|h| !owners.contains_key(h)) {
@@ -359,23 +371,18 @@ fn register_pack_owner_if_needed(spec: &FaceSwapSpec) {
 }
 
 /// Maintains at most one pinned preview donor model per lead and immediately releases the previous preview pin
-/// when switching or cancelling.
+/// when switching or cancelling. Always refreshes `pack_hold` for active `owner_model != 0` items even after
+/// `item_known_in_metaped` becomes true so `pack_hold` never drops the donor pack after `DROP_MS` (30 s).
 fn sync_pack_pin(st: &mut State, who: usize) {
     let preview_spec = st.leads[who].preview.clone();
     let committed_spec = st.leads[who].committed.clone();
     let chosen = preview_spec.as_ref().or(committed_spec.as_ref());
-    let desired_owner = chosen.and_then(|s| {
-        if s.owner_model == 0 {
-            return None;
-        }
-        let b = base();
-        if b != 0 && item_known_in_metaped(b, s.head.0) {
-            return None;
-        }
-        Some(s.owner_model)
-    });
+    let desired_owner = chosen.and_then(|s| (s.owner_model != 0).then_some(s.owner_model));
     let prev_owner = st.leads[who].pending_pack;
     st.leads[who].pending_pack = desired_owner;
+    st.leads[who].preview_pack_ready = preview_spec
+        .as_ref()
+        .is_none_or(|p| p.owner_model == 0 || base() == 0 || is_pack_ready(p));
 
     // Immediately replace or clear hover pin when preview changes so switching never accumulates donor pins.
     if let Some(ref p) = preview_spec {
@@ -501,11 +508,11 @@ pub fn set_preview(who: usize, spec: Option<FaceSwapSpec>) {
         return;
     }
     let clean = spec.filter(|s| is_safe_spec_for_lead(who, s));
-    let changed = {
+    let (changed, ready_now) = {
         let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded_locked(&mut st);
         if st.leads[who].preview == clean && !st.leads[who].preview_stock {
-            false
+            (false, false)
         } else {
             let prev = st.leads[who].preview.take();
             if prev.is_some() {
@@ -514,10 +521,12 @@ pub fn set_preview(who: usize, spec: Option<FaceSwapSpec>) {
             st.leads[who].preview_stock = false;
             st.leads[who].preview = clean;
             sync_pack_pin(&mut st, who);
-            true
+            (true, st.leads[who].preview_pack_ready)
         }
     };
-    if changed {
+    // Defer the Studio preview re-dress until `face_swap::tick()` confirms `pack_hold` finished streaming the
+    // donor pack into MetaPed, preventing `takeover_coll_worn` drops and untextured/black head meshes.
+    if changed && ready_now {
         bump_gen_and_notify();
     }
 }
@@ -745,31 +754,30 @@ fn overlay_state_for(who: usize, blocking: bool) -> (Option<FaceSwapSpec>, Optio
         return (None, None);
     }
     let studio = crate::preview_copy::WANT.load(Relaxed);
+    let pick_active = |lead: &LeadFaceState| -> Option<FaceSwapSpec> {
+        if studio {
+            if lead.preview_stock {
+                None
+            } else if let Some(ref p) = lead.preview {
+                if p.owner_model == 0 || base() == 0 || lead.preview_pack_ready {
+                    Some(p.clone())
+                } else {
+                    lead.committed.clone()
+                }
+            } else {
+                lead.committed.clone()
+            }
+        } else {
+            lead.committed.clone()
+        }
+    };
     if blocking {
         let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded_locked(&mut st);
-        let active = if studio {
-            if st.leads[who].preview_stock {
-                None
-            } else {
-                st.leads[who].preview.clone().or_else(|| st.leads[who].committed.clone())
-            }
-        } else {
-            st.leads[who].committed.clone()
-        };
-        (active, st.leads[who].last_cleared.clone())
+        (pick_active(&st.leads[who]), st.leads[who].last_cleared.clone())
     } else {
         let Ok(st) = ST.try_lock() else { return (None, None) };
-        let active = if studio {
-            if st.leads[who].preview_stock {
-                None
-            } else {
-                st.leads[who].preview.clone().or_else(|| st.leads[who].committed.clone())
-            }
-        } else {
-            st.leads[who].committed.clone()
-        };
-        (active, st.leads[who].last_cleared.clone())
+        (pick_active(&st.leads[who]), st.leads[who].last_cleared.clone())
     }
 }
 
@@ -1150,14 +1158,18 @@ pub fn tick() {
     if b == 0 || crate::vise_link::save_loading(b) {
         return;
     }
-    let (active_packs, committed_pair, cleared_pair) = {
+    let (active_packs, waiting_previews, committed_pair, cleared_pair) = {
         let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded_locked(&mut st);
         let mut packs: Vec<FaceSwapSpec> = Vec::new();
+        let mut waiting: [Option<FaceSwapSpec>; 2] = [None, None];
         for who in 0..2 {
             if let Some(ref p) = st.leads[who].preview {
                 if p.owner_model != 0 {
                     packs.push(p.clone());
+                    if !st.leads[who].preview_pack_ready {
+                        waiting[who] = Some(p.clone());
+                    }
                 }
             }
             if let Some(ref c) = st.leads[who].committed {
@@ -1168,17 +1180,36 @@ pub fn tick() {
         }
         (
             packs,
+            waiting,
             [st.leads[LUCIA].committed.clone(), st.leads[JASON].committed.clone()],
             [st.leads[LUCIA].last_cleared.clone(), st.leads[JASON].last_cleared.clone()],
         )
     };
 
-    // Keep committed/previewed pack-only donor faces requested via pack_hold.
+    // Unconditionally refresh `pack_hold` for active committed/previewed donor faces even when already
+    // known in MetaPed so `pack_hold` never releases the donor pack after `DROP_MS` (30 s) on lead switches,
+    // cutscenes, or streaming transitions (prevents pitch-black untextured heads).
     for spec in &active_packs {
-        if !item_known_in_metaped(b, spec.head.0) {
-            register_pack_owner_if_needed(spec);
-            crate::pack_hold::note_needed(spec.item_hashes());
+        register_pack_owner_if_needed(spec);
+        crate::pack_hold::note_needed(spec.item_hashes());
+    }
+
+    // Wake Studio preview & skin match the moment a pack-only donor head becomes resident in MetaPed.
+    let mut preview_became_ready = false;
+    for (who, maybe_spec) in waiting_previews.iter().enumerate() {
+        if let Some(spec) = maybe_spec {
+            if is_pack_ready(spec) {
+                if let Ok(mut st) = ST.try_lock() {
+                    if st.leads[who].preview.as_ref() == Some(spec) && !st.leads[who].preview_pack_ready {
+                        st.leads[who].preview_pack_ready = true;
+                        preview_became_ready = true;
+                    }
+                }
+            }
         }
+    }
+    if preview_became_ready {
+        bump_gen_and_notify();
     }
 
     // Bounded late-apply: gated off during Studio menu, cutscenes, loads, saves, or other active dresses.
@@ -1570,5 +1601,23 @@ mod tests {
         assert_eq!(live, vec![(LUCIA_HEAD, BASE_VAR), (LUCIA_FACE, BASE_VAR), (LUCIA_TEETH, BASE_VAR)]);
 
         reset_global_state();
+    }
+
+    #[test]
+    fn late_apply_requires_sustained_stability_before_resetting_retry_cap() {
+        let mut st = LateApplyState::default();
+        assert!(st.step(0x1000, LUCIA, 1, 1, false, 1_000));
+        // Brief 500 ms worn blip must NOT reset retry counter (prevents oscillation ping-pong).
+        assert!(!st.step(0x1000, LUCIA, 1, 1, true, 1_500));
+        assert!(st.step(0x1000, LUCIA, 1, 1, false, 2_600));
+        assert!(!st.step(0x1000, LUCIA, 1, 1, true, 3_000));
+        assert!(st.step(0x1000, LUCIA, 1, 1, false, 4_200));
+        // Cap reached (LATE_APPLY_MAX == 3): stays capped across another short blip.
+        assert!(!st.step(0x1000, LUCIA, 1, 1, true, 5_000));
+        assert!(!st.step(0x1000, LUCIA, 1, 1, false, 7_000));
+        // Sustained stability >= LATE_APPLY_STABLE_MS resets retry cap.
+        assert!(!st.step(0x1000, LUCIA, 1, 1, true, 10_000));
+        assert!(!st.step(0x1000, LUCIA, 1, 1, true, 10_000 + LATE_APPLY_STABLE_MS));
+        assert!(st.step(0x1000, LUCIA, 1, 1, false, 20_000));
     }
 }

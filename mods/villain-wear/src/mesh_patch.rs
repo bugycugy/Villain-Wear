@@ -601,7 +601,7 @@ fn blocks_under_budget(
 }
 
 /// A hair handle to its instance (Modmee hc_inst; findings/DY-hair-colour.md).
-fn hair_inst(b: usize, handle: u32) -> Option<usize> {
+pub(crate) fn hair_inst(b: usize, handle: u32) -> Option<usize> {
     if handle == u32::MAX {
         return None;
     }
@@ -696,7 +696,7 @@ fn strand_blocks_for(base: usize, pieces: &[(u32, Vec<u32>)], vmas: &mem::Vmas, 
 }
 
 /// Every pool ped's strand-block pointers (via hair instances -> grooms), except `ours` (shared-user check).
-fn others_wearing_strands(ours: &[usize], base: usize) -> Option<HashSet<usize>> {
+pub(crate) fn others_wearing_strands(ours: &[usize], base: usize) -> Option<HashSet<usize>> {
     let peds = crate::preview_copy::live_peds_shared(base)?;
     let groom_vt = base.wrapping_add(RVA_GROOM_VT);
     let mut out = HashSet::new();
@@ -742,6 +742,47 @@ fn say_strand_once(st: &mut State, block: usize, act: &'static str, kv: &[(&str,
     let mut v: Vec<(&str, String)> = vec![("act", act.into()), ("block", format!("{block:#x}"))];
     v.extend_from_slice(kv);
     ev("mesh_patch_strand", &v);
+}
+
+/// Hands off an active cross-body hair strand patch's untouched original bytes to `hair_shape`,
+/// removing the `mesh_patch` entry so `hair_shape` becomes the single writer for that block.
+pub(crate) fn handoff_strand_orig(block: usize) -> Option<(usize, Vec<u8>)> {
+    let d = DATA.get().and_then(|o| o.as_ref())?;
+    let mut st = STATE.try_lock().ok()?;
+    let idx = st.ours.iter().position(|o| {
+        o.block == block && !o.is_mix && d.rows[o.row].kind == Kind::Strand && ml::is_hair_row(&d.rows[o.row])
+    })?;
+    let o = st.ours.swap_remove(idx);
+    Some((o.at.saturating_sub(o.block), o.orig))
+}
+
+/// Computes the cross-body retargeted strand points (`0x44` section) for a head-hair groom whose
+/// stock bytes match an indexed hair row for `rig`, or `None` when no hair retarget row applies.
+pub(crate) fn retarget_hair_points(hdr: &[u8; ml::HDR], stock_pts: &[u8], rig: Rig) -> Option<Vec<u8>> {
+    if !ON.load(Relaxed) {
+        return None;
+    }
+    let d = DATA.get().and_then(|o| o.as_ref())?;
+    let cfg = CFG.lock().ok().and_then(|g| *g)?;
+    if !cfg.strands {
+        return None;
+    }
+    let (body, n) = ml::body_at(Kind::Strand, hdr)?;
+    if stock_pts.len() != 8 * n as usize || !d.lookup.has(Kind::Strand, n) {
+        return None;
+    }
+    let key = ml::key_hash(Kind::Strand, hdr, stock_pts);
+    let i = d.lookup.find(&d.rows, Kind::Strand, n, &key, || ml::sha256(stock_pts)).ok()?;
+    let row = &d.rows[i];
+    if !ml::is_hair_row(row) || row.rig != rig {
+        return None;
+    }
+    let lp = d.load_payload(i)?;
+    if ml::is_fr1_to_mr1_hair_row(row) {
+        Some(ml::clear_fr1_to_mr1_hair_strands(&lp.payload, row.n))
+    } else {
+        ml::plan(row, &cfg, &lp.payload, None, body).ok().map(|(_, bytes)| bytes)
+    }
 }
 
 /// Every pool ped's worn model pointers, except `ours` (the shared check).
@@ -1171,6 +1212,10 @@ pub fn tick() {
     st.last_chest_sig = chest_sig;
     let mut keep = Vec::new();
     for mut o in st.ours.drain(..) {
+        if !o.is_mix && d.rows[o.row].kind == Kind::Strand && ml::is_hair_row(&d.rows[o.row]) && crate::hair_shape::owns_block(o.block) {
+            // `hair_shape` took single-writer ownership of this head-hair strand block; yield without restoring.
+            continue;
+        }
         let strand_geo_ok = o.is_mix
             || d.rows[o.row].kind != Kind::Strand
             || found_at.contains(&o.block)
@@ -1377,6 +1422,9 @@ pub fn tick() {
     let mut wrote_hair_strand = false;
     for sc in &strand_found {
         let c = &sc.cand;
+        if crate::hair_shape::owns_block(c.at) {
+            continue;
+        }
         if !has_active_row_for(d, c.kind, c.n, fc_live, any_mr1) {
             continue;
         }

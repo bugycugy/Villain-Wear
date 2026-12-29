@@ -18,6 +18,18 @@ pub(crate) fn asset_roots() -> Vec<std::path::PathBuf> {
     dll_dir.into_iter().chain(std::iter::once(assets)).collect()
 }
 
+/// Discovers the `<game>` folder holding `packs.rpf` and `game_scarlett_master.exe`, cached once per process.
+pub(crate) fn game_dir() -> Option<std::path::PathBuf> {
+    static CACHED: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            crate::native_engine::game_roots()
+                .into_iter()
+                .find(|p| p.join("packs.rpf").is_file() && p.join("game_scarlett_master.exe").is_file())
+        })
+        .clone()
+}
+
 
 /// The texture override (`tex_native`): fur-mask zone colours, mask eyes and stamps and add-on BC7 patches, drawn by
 /// swapping the player's materials onto recoloured copies of the title's textures. Lead eye colours are `iris`'s

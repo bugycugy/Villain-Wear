@@ -28,6 +28,10 @@ struct Calls {
     undrawn: Vec<u32>,
     /// (piece, other): putting the piece on pushes the other, of another slot, off.
     displace: Vec<(u32, u32)>,
+    /// Pairs actually inserted at `post(seq, ...)` time, before any mid-flight twin materialization.
+    applied: Vec<(u32, Vec<(u32, u32)>)>,
+    /// While true, `poll` returns `Pending` so tests can mutate `kids` between `post` and `Applied`.
+    hold_poll: bool,
 }
 
 impl Calls {
@@ -47,12 +51,17 @@ impl DressLink for Link {
     fn ready(&mut self, _: usize) -> Result<(), String> {
         Ok(())
     }
-    fn post(&mut self, _: u32, _: usize, look: &[u32]) {
+    fn post(&mut self, seq: u32, _: usize, look: &[u32]) {
         let mut c = self.0.borrow_mut();
         c.posts.push(look.to_vec());
-        c.wearing = look.iter().map(|&i| c.kid(i)).collect();
+        let pairs: Vec<(u32, u32)> = look.iter().map(|&i| (c.kid(i), DEFAULT_PACK)).collect();
+        c.wearing = pairs.iter().map(|p| p.0).collect();
+        c.applied.push((seq, pairs));
     }
     fn poll(&mut self, _: u32) -> DressAnswer {
+        if self.0.borrow().hold_poll {
+            return DressAnswer::Pending;
+        }
         DressAnswer::Applied { asked: 3, refused: 0 }
     }
     fn category(&mut self, _: u8, item: u32) -> Option<u32> {
@@ -61,6 +70,10 @@ impl DressLink for Link {
     fn dress_pairs(&mut self, look: &[u32], _: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
         let c = self.0.borrow();
         Some(look.iter().map(|&i| (c.kid(i), DEFAULT_PACK)).collect())
+    }
+    fn applied_pairs(&mut self, seq: u32) -> Option<Vec<(u32, u32)>> {
+        let c = self.0.borrow();
+        c.applied.iter().rev().find(|(s, _)| *s == seq).map(|(_, p)| p.clone())
     }
     fn load_pieces(&mut self, _: usize, pairs: &[(u32, u32)]) -> u32 {
         let mut c = self.0.borrow_mut();
@@ -633,6 +646,47 @@ fn crossfit_items_are_rescued_from_misfit_and_exempted_from_direct_equip() {
     step_once(&mut t, &mut lines, 700);
     assert_eq!(calls.borrow().posts.len(), posts_before_bad, "uncovered misfit must not be dressed");
     assert!(lines.iter().any(|l| l.starts_with("takeover_misfit ") && l.contains("item=77000003")), "{lines:#?}");
+
+    // Restore global state
+    al::set_planned_crossfit(prev_planned);
+    *al::LIVE_CROSSFIT.write().unwrap() = prev_live;
+    EDITED_BODY.store(prev_body, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn mid_flight_crossfit_twin_materialization_does_not_drop_refresh() {
+    use crate::add_items_logic::{self as al, CrossfitRig, FurKind, LiveCrossfit, PlannedCrossfit};
+    let _g = lock();
+    const MALE_TOP: u32 = 0x7700_0012;
+    const CF_CHILD: u32 = al::CROSSFIT_FIRST + 78;
+
+    let prev_body = EDITED_BODY.swap(2, std::sync::atomic::Ordering::Relaxed); // Female
+    let prev_planned = al::PLANNED_CROSSFIT.read().unwrap().clone();
+    let prev_live = al::LIVE_CROSSFIT.read().unwrap().clone();
+
+    al::set_planned_crossfit(vec![PlannedCrossfit { item: MALE_TOP, rig: CrossfitRig::Female, kind: FurKind::Owns }]);
+
+    let mut r = Run::settled(HAT, &[HEAD, TOP, SHOES], 60);
+    let posts_before = r.counts().0;
+
+    // 1) Pick MALE_TOP while its Crossfit twin has not materialized yet; hold poll Pending so post finishes before twin appears.
+    r.calls.borrow_mut().hold_poll = true;
+    r.t.adopt_styled(Some((1, MALE_TOP)), 0);
+    r.run(200);
+    assert_eq!(r.counts().0, posts_before + 1, "first dress posted raw item before twin materialized: {:#?}", r.lines);
+    assert!(r.calls.borrow().wearing.contains(&MALE_TOP), "copy initially wears raw un-remeshed item");
+
+    // 2) Twin materializes mid-flight while the first dress is still pending; queue Refresh.
+    al::LIVE_CROSSFIT.write().unwrap().push(LiveCrossfit { item: MALE_TOP, rig: CrossfitRig::Female, id: CF_CHILD });
+    r.refresh(&[(MALE_TOP, CF_CHILD)]);
+
+    // 3) First dress completes (Applied), then Refresh runs: applied_pairs(seq) reports raw MALE_TOP so Refresh MUST re-dress CF_CHILD.
+    r.calls.borrow_mut().hold_poll = false;
+    r.run(3_000);
+    assert_eq!(r.said("takeover_refresh_unchanged"), 0, "must not drop refresh as unchanged when twin materialized mid-flight: {:#?}", r.lines);
+    assert!(r.said("takeover_refresh") >= 1, "must re-dress with newly materialized crossfit twin: {:#?}", r.lines);
+    assert!(r.counts().0 >= posts_before + 2, "crossfit refresh must post a new whole collection: {:#?}", r.lines);
+    assert!(r.calls.borrow().wearing.contains(&CF_CHILD), "copy must now wear crossfit twin {:08x}, wearing={:x?}", CF_CHILD, r.calls.borrow().wearing);
 
     // Restore global state
     al::set_planned_crossfit(prev_planned);

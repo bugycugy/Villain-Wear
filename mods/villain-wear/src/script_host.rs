@@ -179,6 +179,9 @@ pub(crate) fn step(thread: usize, frame: u32, tls_block: impl FnOnce(usize) -> O
             let _ = std::panic::catch_unwind(crate::walk_style::on_save_load);
             let _ = std::panic::catch_unwind(crate::undress::on_save_load);
             let _ = std::panic::catch_unwind(crate::hair_colour::on_save_load);
+            let _ = std::panic::catch_unwind(crate::hair_shape::on_save_load);
+            let _ = std::panic::catch_unwind(crate::freeform_tattoo::on_save_load);
+            let _ = std::panic::catch_unwind(crate::tattoo_shops::on_save_load);
             let _ = std::panic::catch_unwind(crate::face_sculpt::on_save_load);
             let _ = std::panic::catch_unwind(crate::skin_tone::on_save_load);
             let _ = std::panic::catch_unwind(crate::size_guard::on_save_load);
@@ -259,6 +262,9 @@ const FEATURES: &[(&str, fn())] = &[
     ("body_shape", crate::body_shape::tick),
     ("face_sculpt", crate::face_sculpt::tick),
     ("hair_colour", crate::hair_colour::tick),
+    ("hair_shape", crate::hair_shape::tick),
+    ("freeform_tattoo", crate::freeform_tattoo::tick),
+    ("tattoo_shops", crate::tattoo_shops::tick),
     ("skin_tone", crate::skin_tone::tick),
     ("walk_style", crate::walk_style::tick),
     ("body_presets", crate::body_presets::tick),

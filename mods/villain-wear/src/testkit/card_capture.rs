@@ -348,8 +348,9 @@ fn make_queue() {
                 },
                 category: it.category.clone(),
                 variation: it.variant.as_deref().and_then(cc::clean_variation),
-                // Fur items are unisex on both bodies (cac_core::fur), so keep them capturable on female leads too.
-                gender: if fur_set.contains(&it.id) {
+                // Fur items are unisex on both bodies (cac_core::fur), and explicit `card_capture_only` queues
+                // (Crossfit cross-body clothing remeshes + targeted retakes) bypass the catalog gender gate.
+                gender: if fur_set.contains(&it.id) || ONLY.get().is_some_and(|o| !o.is_empty()) {
                     0
                 } else {
                     match it.gender {

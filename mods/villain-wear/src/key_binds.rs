@@ -32,10 +32,15 @@ static CLEAN_TOGGLES: AtomicU32 = AtomicU32::new(0);
 /// Mod load: the keys from the render config `cfg`, with the Settings page's own choices over them.
 pub fn install(cfg: &str) -> Vec<String> {
     let chosen = crate::beside(ms::FILE).and_then(|p| ms::read_existing(&p)).unwrap_or_default();
-    let (keys, warnings) = Hotkeys::parse(&format!("{cfg}\n{chosen}"), keymap::bind_reserved);
+    let (keys, warnings) = Hotkeys::parse(&format!("{cfg}\n{chosen}"), keymap::hotkey_reserved);
     let host: &'static [Action] = if crate::hotkeys::HOST_ACTIONS { &Action::IN_HOTKEY_EDITOR } else { &[] };
     hotkey_cfg::install(keys, host);
     warnings
+}
+
+/// True when any configured hotkey in `Settings -> Keys` uses `vk`.
+pub fn uses_key(vk: u16) -> bool {
+    hotkeys().uses_key(vk)
 }
 
 /// The keys in use.
@@ -52,7 +57,7 @@ pub fn hotkeys() -> Hotkeys {
 /// A key the open studio received: true when the Settings page's rebinding took it. A new key is kept in the settings
 /// file.
 pub fn capture(vk: u16, down: bool) -> bool {
-    match hotkey_cfg::with_live(|l| l.on_key(vk, down, |k| keymap::bind_reserved(k) || crate::hotkeys::taken(k))).unwrap_or(Captured::Pass) {
+    match hotkey_cfg::with_live(|l| l.on_key(vk, down, |k| keymap::hotkey_reserved(k) || crate::hotkeys::taken(k))).unwrap_or(Captured::Pass) {
         Captured::Pass => false,
         Captured::Used => true,
         Captured::Bound(a, vk) => {

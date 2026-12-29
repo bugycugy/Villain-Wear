@@ -703,7 +703,7 @@ impl Takeover {
                             self.single_swap = left;
                         }
                         None => {
-                            self.coll_pairs = dress.dress_pairs(&job.look, &job.vars);
+                            self.coll_pairs = dress.applied_pairs(job.seq).or_else(|| dress.dress_pairs(&job.look, &job.vars));
                             self.single_swap.clear();
                         }
                     }

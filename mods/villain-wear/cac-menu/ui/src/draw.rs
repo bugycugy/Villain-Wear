@@ -617,6 +617,8 @@ impl App {
             let (name, count) = if *i >= self.cats.len() {
                 ("All".to_string(), String::new())
             } else if self.cats[*i].0 == crate::hair_colour_panel::CHIP
+                || self.cats[*i].0 == crate::hair_shape_panel::CHIP
+                || self.cats[*i].0 == crate::freeform_tattoo_panel::CHIP
                 || (self.tab == Tab::Addon && cac_body_pure::addon_panel::find_by_chip(&self.cats[*i].0).is_some())
             {
                 (self.cats[*i].0.clone(), String::new())
@@ -678,7 +680,9 @@ impl App {
         }
         let n = self.results.len();
         let outfits_chip = self.category.as_deref().is_some_and(crate::models::is_outfit_category);
-        let count = if outfits_chip {
+        let count = if self.freeform_tattoo_shown() {
+            String::new()
+        } else if outfits_chip {
             // the Outfits chip counts outfits (its placeholder card is none)
             let k = self.results.iter().filter(|&&m| !self.models[m].items.iter().any(|i| cac_core::outfits::is_placeholder(*i))).count();
             match k {
@@ -731,6 +735,18 @@ impl App {
         if self.hair_colour_shown() {
             // the Hair tab's "Any colour" chip: the colour wheel instead of cards
             self.hair_colour.draw(g, geo.grid, self.fur_palettes(), self.device == Device::Pad);
+            g.unclip();
+            return;
+        }
+        if self.hair_shape_shown() {
+            // the Hair tab's "Hair Shape" chip: live strand grooming sliders
+            self.hair_shape.draw(g, geo.grid, self.device == Device::Pad);
+            g.unclip();
+            return;
+        }
+        if self.freeform_tattoo_shown() {
+            // the Tattoos tab's "Freeform Ink" chip: freeform skin-projection tattoo studio
+            self.freeform_tattoo.draw(g, geo.grid, &self.search, self.device == Device::Pad);
             g.unclip();
             return;
         }

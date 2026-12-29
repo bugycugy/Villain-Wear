@@ -555,6 +555,8 @@ impl App {
                 *c != "All"
                     && *c != models::FUR_OUTFITS_CHIP
                     && *c != crate::hair_colour_panel::CHIP
+                    && *c != crate::hair_shape_panel::CHIP
+                    && *c != crate::freeform_tattoo_panel::CHIP
                     && !(self.tab == Tab::Addon && cac_body_pure::addon_panel::find_by_chip(c).is_some())
             })
         };
@@ -688,7 +690,7 @@ impl App {
                 }
             }
         }
-        if self.results.is_empty() && self.area().is_some() && !self.hair_colour_shown() && !self.garment_dye_shown() && !self.grillz_color_shown() && !self.fur_colour_shown() && self.addon_panel_shown().is_none() {
+        if self.results.is_empty() && self.area().is_some() && !self.hair_colour_shown() && !self.hair_shape_shown() && !self.freeform_tattoo_shown() && !self.garment_dye_shown() && !self.grillz_color_shown() && !self.fur_colour_shown() && self.addon_panel_shown().is_none() {
             let gy = g.grid.y + 150.0;
             g.empty_btns.push(Rect::new(x0 + iw / 2.0 - 170.0, gy, 340.0, 56.0));
         }
@@ -1157,7 +1159,7 @@ impl App {
                 }
             }
             if g.grid.contains(x, y) {
-                if self.fur_colour_shown() || self.hair_colour_shown() || self.garment_dye_shown() || self.grillz_color_shown() || self.addon_panel_shown().is_some() {
+                if self.fur_colour_shown() || self.hair_colour_shown() || self.hair_shape_shown() || self.freeform_tattoo_shown() || self.garment_dye_shown() || self.grillz_color_shown() || self.addon_panel_shown().is_some() {
                     return Hit::Panel;
                 }
                 // the strip lies in the grid (under its card's row), scrolled and clipped with it

@@ -827,6 +827,7 @@ impl BodyPanel {
         let knob = if !live { STEEL_HI } else if self.drag == Some(r) { CHAMPAGNE_HI } else if changed { CHAMPAGNE } else { MIST };
         g.circle(tr.x + tr.w * t, tr.y + 3.0, 9.0, knob);
         let text = match r {
+            Row::Size if v.ov.size.is_none() => "Default".to_string(),
             Row::Size => format!("{:.3}x", pos),
             Row::Bounce(_) => format!("{:.2}", pos),
             Row::Skin(i) => sk::value_text_own(i, pos, sk::lock().own),
@@ -934,7 +935,8 @@ impl BodyPanel {
                 let (_, lo, hi) = v.track(r);
                 let mut pos = lo + t * (hi - lo);
                 let own_pos = v.own_at(r);
-                if (pos - own_pos).abs() <= SNAP * (hi - lo) {
+                let snap_frac = if r == Row::Size { 0.035 } else { SNAP };
+                if (pos - own_pos).abs() <= snap_frac * (hi - lo) {
                     Self::put(r, None);
                 } else {
                     if r == Row::Size {

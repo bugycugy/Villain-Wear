@@ -22,6 +22,8 @@ pub mod garment_dye_panel;
 pub mod grillz_color_panel;
 pub mod addon_panel;
 pub mod hair_colour_panel;
+pub mod hair_shape_panel;
+pub mod freeform_tattoo_panel;
 pub mod camera_ui;
 pub mod canvas;
 pub mod capture_cache;

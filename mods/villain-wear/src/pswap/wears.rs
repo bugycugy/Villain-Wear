@@ -1538,7 +1538,7 @@ impl Lead {
             if owners_outfit(self.index, &pieces) {
                 return None;
             }
-            let beneath_pieces = crate::body_mesh::beneath(self.index, &pieces);
+            let beneath_pieces = crate::body_mesh::beneath(self.index, &crate::face_swap::beneath(self.index, &pieces));
             if self.index == 0 {
                 if lucias_body(&beneath_pieces) || part_of_hers(&beneath_pieces) {
                     return None;
@@ -4519,6 +4519,8 @@ pub(crate) fn tick_now() {
     if base == 0 || crate::vise_link::save_loading(base) {
         return;
     }
+    // Reinforce active player whole-body scale in the world-update frame hook as well as `frame.rs`.
+    let _ = crate::guard::guarded(crate::body_shape::frame_tick_size);
     if TICKS.fetch_add(1, Relaxed) == 0 {
         say(format_args!("the every-frame hook runs"));
     }

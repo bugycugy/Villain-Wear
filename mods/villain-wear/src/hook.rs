@@ -403,6 +403,89 @@ pub fn hook_entry_skippable_chainable(entry: usize, prologue: &[u8], before: Bef
     Err(format!("{what}: bytes at {entry:#x} differ"))
 }
 
+/// Call-through trampoline for [`hook_entry_detour_chainable`]: executes the position-independent `prologue`
+/// bytes and jumps to `resume` (`entry + prologue.len()`).
+fn detour_trampoline(prologue: &[u8], resume: usize) -> Vec<u8> {
+    let mut tramp = Vec::with_capacity(prologue.len() + 14);
+    tramp.extend_from_slice(prologue);
+    tramp.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    tramp.extend_from_slice(&(resume as u64).to_le_bytes());
+    tramp
+}
+
+/// 14-byte register-transparent absolute jump (`jmp qword ptr [rip+0]; <target>`) placed in near memory when
+/// `detour` lies outside `rel32` reach of `entry`.
+fn abs_jmp_stub(target: usize) -> [u8; 14] {
+    let mut b = [0u8; 14];
+    b[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    b[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    b
+}
+
+/// Full call-through entry detour fallback when [`host_has_detours`] is false, also chaining in front of any
+/// supported foreign detour already placed at `entry`.
+///
+/// `prologue` must consist of whole, position-independent instructions totalling at least 5 bytes.
+/// On `Ok((patch, chained))`, `original` is already populated (`Ordering::Release`) with either the allocated
+/// trampoline (`!chained`) or the previous detour target (`chained`) before `patch` is written live.
+pub fn hook_entry_detour_chainable(
+    entry: usize,
+    prologue: &[u8],
+    detour: usize,
+    original: &AtomicUsize,
+    what: &'static str,
+) -> Result<(Patch, bool), String> {
+    if prologue.len() < 5 {
+        return Err(format!("{what}: prologue < 5 bytes"));
+    }
+    if detour == 0 {
+        return Err(format!("{what}: null detour"));
+    }
+    let mut found = vec![0u8; prologue.len().max(14)];
+    if !crate::mem::bytes(entry, &mut found) {
+        found.truncate(prologue.len());
+        if !crate::mem::bytes(entry, &mut found) {
+            return Err(format!("{what}: unreadable at {entry:#x}"));
+        }
+    }
+    if found.len() >= prologue.len() && &found[..prologue.len()] == prologue {
+        let mut buf = detour_trampoline(prologue, entry + prologue.len());
+        let (tramp, disp) = match rel32(entry + 5, detour) {
+            Ok(disp) => (alloc_sealed(entry, &buf)?, disp),
+            Err(_) => {
+                // `detour` is outside ±2 GiB of `entry`: pack a 14-byte near relay into the same stub page.
+                let relay_off = (buf.len() + 15) & !15;
+                buf.resize(relay_off, 0xCC);
+                buf.extend_from_slice(&abs_jmp_stub(detour));
+                let base = alloc_sealed(entry, &buf)?;
+                let disp = rel32(entry + 5, base + relay_off)?;
+                (base, disp)
+            }
+        };
+        let mut jump = vec![0xE9];
+        jump.extend(disp);
+        jump.resize(prologue.len(), 0x90);
+        original.store(tramp, Ordering::Release);
+        return Ok((Patch { at: entry, expected: prologue.to_vec(), new: jump, what }, false));
+    }
+    if let Some(det) = decode_foreign_detour(entry, &found, what)? {
+        let needs_rel32 = matches!(det.kind, ForeignDetourKind::Rel32 | ForeignDetourKind::RipRelIndirect);
+        let target = if needs_rel32 && rel32(entry + 5, detour).is_err() {
+            alloc_sealed(entry, &abs_jmp_stub(detour))?
+        } else {
+            detour
+        };
+        let patch = build_chain_patch(entry, &found, &det, target, what)?;
+        original.store(det.target, Ordering::Release);
+        return Ok((patch, true));
+    }
+    Err(format!(
+        "{what}: bytes at {entry:#x} are {:02x?}, expected {:02x?} (or jmp detour)",
+        &found[..found.len().min(16)],
+        &prologue[..prologue.len().min(16)]
+    ))
+}
+
 pub fn hook_entry_rbx(entry: usize, prologue: &[u8], before: BeforeRbx, what: &'static str) -> Result<Patch, String> {
     if prologue.len() < 5 {
         return Err(format!("{what}: prologue < 5 bytes"));
@@ -1187,6 +1270,102 @@ mod thunk_tests {
         // Non-detour mismatch rejected
         let bad = [0xCCu8; 19];
         let err = hook_entry_after_chainable(bad.as_ptr() as usize, &long_prologue, after_cb, "pose").unwrap_err();
+        assert!(err.contains("or jmp detour"), "unexpected error: {err}");
+        unsafe { libc::munmap(page, 4096) };
+    }
+
+    #[test]
+    fn detour_trampoline_runs_original_and_chainable_sets_original_on_foreign_detours() {
+        static ORIG_SLOT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn add_ten_detour(x: usize) -> usize {
+            let orig: unsafe extern "win64" fn(usize) -> usize =
+                unsafe { std::mem::transmute(ORIG_SLOT.load(Ordering::Acquire)) };
+            unsafe { orig(x) + 10 }
+        }
+        // Real executable page proving `detour_trampoline` preserves Win64 ABI and resumes at `entry + prologue.len()`.
+        let page = unsafe {
+            libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let entry = page as usize;
+        // mov rax, rcx (3B); add rax, 5 (4B) => 7-byte position-independent prologue; shl rax, 1 (3B); ret (1B).
+        let routine = [0x48u8, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x05, 0x48, 0xD1, 0xE0, 0xC3];
+        let prologue = &routine[..7];
+        let tramp = detour_trampoline(prologue, entry + prologue.len());
+        assert_eq!(tramp.len(), prologue.len() + 14);
+        assert_eq!(&tramp[..prologue.len()], prologue);
+        assert_eq!(&tramp[prologue.len()..prologue.len() + 6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(
+            u64::from_le_bytes(tramp[prologue.len() + 6..].try_into().unwrap()) as usize,
+            entry + prologue.len()
+        );
+        let relay = abs_jmp_stub(add_ten_detour as *const () as usize);
+        let mut jump = vec![0xE9];
+        jump.extend(rel32(entry + 5, entry + 0x200).unwrap());
+        jump.resize(prologue.len(), 0x90);
+        unsafe {
+            std::ptr::copy_nonoverlapping(routine.as_ptr(), page as *mut u8, routine.len());
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), page as *mut u8, jump.len());
+            std::ptr::copy_nonoverlapping(tramp.as_ptr(), (entry + 0x100) as *mut u8, tramp.len());
+            std::ptr::copy_nonoverlapping(relay.as_ptr(), (entry + 0x200) as *mut u8, relay.len());
+            assert_eq!(libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_EXEC), 0);
+        }
+        ORIG_SLOT.store(entry + 0x100, Ordering::Release);
+        let hooked = unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(entry) };
+        // (7 + 5) * 2 + 10 = 34
+        assert_eq!(unsafe { hooked(7) }, 34);
+
+        // Chaining onto foreign 14-byte `jmp [rip+0]` and 12-byte `movabs rax; jmp rax` succeeds directly and
+        // publishes the previous target in `original` (`Release`).
+        crate::mem::read_snapshot_now();
+        let orig = AtomicUsize::new(0xDEAD);
+        let foreign_target = entry + 0x300;
+        let detour_addr = add_ten_detour as *const () as usize;
+        let mut abs_foreign = [0x90u8; 16];
+        abs_foreign[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        abs_foreign[6..14].copy_from_slice(&(foreign_target as u64).to_le_bytes());
+        let (patch, chained) = hook_entry_detour_chainable(abs_foreign.as_ptr() as usize, prologue, detour_addr, &orig, "det").unwrap();
+        assert!(chained);
+        assert_eq!(orig.load(Ordering::Acquire), foreign_target);
+        assert_eq!(patch.new.len(), 14);
+        assert_eq!(&patch.new[..6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(patch.new[6..14].try_into().unwrap()) as usize, detour_addr);
+
+        let orig2 = AtomicUsize::new(0xBEEF);
+        let mut mov_foreign = [0x90u8; 16];
+        mov_foreign[..2].copy_from_slice(&[0x48, 0xB8]);
+        mov_foreign[2..10].copy_from_slice(&(foreign_target as u64).to_le_bytes());
+        mov_foreign[10..12].copy_from_slice(&[0xFF, 0xE0]);
+        let (patch2, chained2) = hook_entry_detour_chainable(mov_foreign.as_ptr() as usize, prologue, detour_addr, &orig2, "det").unwrap();
+        assert!(chained2);
+        assert_eq!(orig2.load(Ordering::Acquire), foreign_target);
+        assert_eq!(patch2.new.len(), 12);
+        assert_eq!(u64::from_le_bytes(patch2.new[2..10].try_into().unwrap()) as usize, detour_addr);
+
+        // Chaining onto 5-byte `jmp rel32` with a nearby detour succeeds without allocating a relay.
+        let orig3 = AtomicUsize::new(0);
+        let mut rel_foreign = [0x90u8; 16];
+        let rel_site = rel_foreign.as_ptr() as usize;
+        rel_foreign[0] = 0xE9;
+        rel_foreign[1..5].copy_from_slice(&0x100i32.to_le_bytes());
+        let near_detour = rel_site + 0x200;
+        let (patch3, chained3) = hook_entry_detour_chainable(rel_site, prologue, near_detour, &orig3, "det").unwrap();
+        assert!(chained3);
+        assert_eq!(orig3.load(Ordering::Acquire), rel_site + 5 + 0x100);
+        assert_eq!(patch3.new[0], 0xE9);
+        assert_eq!(jmp_target(rel_site, &patch3.new), near_detour);
+
+        // Unhooked prologue tries `alloc_sealed` (host unavailable in unit test) without clobbering `original`.
+        let orig4 = AtomicUsize::new(0xCAFE);
+        let clean_site = [0x48u8, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        let err = hook_entry_detour_chainable(clean_site.as_ptr() as usize, prologue, detour_addr, &orig4, "det").unwrap_err();
+        assert!(err.contains("host unavailable"), "unexpected error: {err}");
+        assert_eq!(orig4.load(Ordering::Acquire), 0xCAFE);
+
+        // Short prologue and mismatched bytes fail cleanly.
+        assert!(hook_entry_detour_chainable(clean_site.as_ptr() as usize, &[0x90; 4], detour_addr, &orig4, "det").is_err());
+        let bad = [0xCCu8; 16];
+        let err = hook_entry_detour_chainable(bad.as_ptr() as usize, prologue, detour_addr, &orig4, "det").unwrap_err();
         assert!(err.contains("or jmp detour"), "unexpected error: {err}");
         unsafe { libc::munmap(page, 4096) };
     }

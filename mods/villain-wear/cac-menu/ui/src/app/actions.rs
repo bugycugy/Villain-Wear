@@ -323,14 +323,20 @@ impl App {
             });
             let _ = cac_body_pure::haircol::ui_keep_for(l);
             cac_body_pure::haircol::commit_wear(l);
+            let _ = cac_body_pure::hair_shape::commit_wear(l);
+            let _ = cac_body_pure::freeform_tattoo::commit_wear(l);
             cac_body_pure::garment_rgb::lock().trials = Some(true);
             self.worn_mark = true;
             self.note("Wearing this look on your character...", Tone::Active);
         } else {
             if closing {
                 let _ = cac_body_pure::haircol::revert_unworn_all();
+                let _ = cac_body_pure::hair_shape::revert_unworn_all();
+                let _ = cac_body_pure::freeform_tattoo::revert_unworn_all();
             } else {
                 cac_body_pure::haircol::ui_drop_trial();
+                let _ = cac_body_pure::hair_shape::revert_unworn_all();
+                let _ = cac_body_pure::freeform_tattoo::revert_unworn_all();
             }
             cac_body_pure::garment_rgb::lock().trials = Some(false);
             // the menu closes without it: a Full reset not worn is not the next Wear's
@@ -649,6 +655,8 @@ impl App {
         self.confirm_delete = None;
         // the hair colour and garment dyes tried since (Random's or kept-not-worn) go too
         let _ = cac_body_pure::haircol::revert_unworn_all();
+        let _ = cac_body_pure::hair_shape::revert_unworn_all();
+        let _ = cac_body_pure::freeform_tattoo::revert_unworn_all();
         cac_body_pure::garment_rgb::lock().trials = Some(false);
         if self.view.committed != start {
             self.set_look(start, true);

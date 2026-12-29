@@ -1432,6 +1432,16 @@ impl App {
         self.tab == Tab::Hair && self.category.as_deref() == Some(crate::hair_colour_panel::CHIP)
     }
 
+    /// The Hair tab's "Hair Shape" chip is selected: the strand grooming sliders stand where the cards would.
+    pub(crate) fn hair_shape_shown(&self) -> bool {
+        self.tab == Tab::Hair && self.category.as_deref() == Some(crate::hair_shape_panel::CHIP)
+    }
+
+    /// The Tattoos tab's "Freeform Ink" chip is selected: the freeform skin tattoo studio stands where the cards would.
+    pub fn freeform_tattoo_shown(&self) -> bool {
+        self.tab == Tab::Tattoos && self.category.as_deref() == Some(crate::freeform_tattoo_panel::CHIP)
+    }
+
     pub(crate) fn garment_dye_shown(&self) -> bool {
         Self::dye_tab(self.tab) && self.garment_dye_open && crate::garment_dye_panel::enabled()
     }

@@ -66,6 +66,11 @@ pub trait DressLink {
     fn dress_pairs(&mut self, _look: &[u32], _vars: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
         None
     }
+    /// Exact `(item, variant)` pairs actually inserted for whole-outfit `seq`, avoiding a stale re-query of
+    /// `dress_pairs` if a lazy twin materialized between `post_vars` and `Applied`.
+    fn applied_pairs(&mut self, _seq: u32) -> Option<Vec<(u32, u32)>> {
+        None
+    }
 }
 
 /// No whole-outfit dressing (the wardrobe's own copy, the tests of the piece-by-piece path).

@@ -15,11 +15,11 @@ pub const KNOWN_KEYS: &[&str] = &[
     "card_capture_retake", "card_capture_retake_since", "card_capture_salon", "card_capture_session",
     "card_capture_settle_ms", "card_capture_skip", "card_capture_slow_time_scale", "card_capture_stream_check",
     "card_capture_target", "cards_per_row", "character_hooks", "clean_key", "compare_key", "dress_gate", "experimental_sliders", "eye_tint_scope",
-    "face_sculpt", "focus_key", "frame_hook", "frame_work", "fur_capture", "fur_copies", "furry_aggro",
+    "face_sculpt", "focus_key", "frame_hook", "frame_work", "freeform_tattoos", "fur_capture", "fur_copies", "furry_aggro",
     "furry_aggro_radius_m", "furry_aggro_source", "furry_aggro_task", "furry_hostility", "furry_hostility_anger", "furry_hostility_armed",
     "furry_hostility_npc", "furry_hostility_npc_radius_m", "furry_hostility_police",
     "furry_hostility_police_radius_m", "furry_hostility_star", "furry_hostility_unverified", "garment_studio",
-    "gate_feed", "grillz_fix", "grillz_tint", "hair_colour", "hair_hit", "hold_exposure", "hold_save_key", "jiggle", "keep_it_on", "keep_wear_look", "key_binds",
+    "gate_feed", "grillz_fix", "grillz_tint", "hair_colour", "hair_hit", "hair_shape", "hold_exposure", "hold_save_key", "jiggle", "keep_it_on", "keep_wear_look", "key_binds",
     "look_swap", "mask_vignette", "mask_vignette_mesh", "mask_vignette_strength", "match_body", "menu_block_calls",
     "menu_block_notifications", "menu_calm", "menu_do_not_disturb", "merge_styles", "mesh_patch",
     "mesh_patch_clamp_mm", "mesh_patch_header", "mesh_patch_strands", "minimap_zoom", "mode", "model_swap",
@@ -35,7 +35,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "script_host_skip", "section_cam", "section_cam_key", "shop_cam_log", "show_fur_tab", "show_garment_studio", "skin_tone",
     "story_body_repair", "story_clean_npc", "story_jason_moves", "story_lucia_moves", "story_swap_places", "strand_zones",
     "studio_adapter", "studio_key", "studio_lighting", "studio_lights", "studio_pad", "studio_portrait", "studio_ui", "takeover_cycle_s",
-    "takeover_items", "test_suite", "test_suite_delay_s", "texture_override", "tint_test", "tint_test_value",
+    "takeover_items", "tattoo_shops", "test_suite", "test_suite_delay_s", "texture_override", "tint_test", "tint_test_value",
     "tint_test_view", "truekeys_compat", "walk_style", "world_freeze", "world_freeze_time_scale",
 ];
 

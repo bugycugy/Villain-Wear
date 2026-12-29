@@ -332,6 +332,9 @@ unsafe extern "win64" fn tick(_regs: *mut Regs) {
                 log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in pswap::wears::paused_tick", fault.code, fault.address, fault.data));
             }
         }
+        // Per-frame reinforcement of active player whole-body scale (lock-free, guarded memory write only)
+        // so movement/physics matrix updates never snap back to stock `own_size` between script ticks.
+        let _ = guard::guarded(crate::body_shape::frame_tick_size);
         // the self-test probes (probe_e0 / probe_hat; `active` is false unless one is switched on and armed)
         if crate::probe_live::active() {
             if let Err(fault) = guard::guarded(crate::probe_live::tick) {
