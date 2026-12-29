@@ -80,7 +80,7 @@ Her şeyi canlı önizlemede deneyin, ardından görünümü uygulamak için **W
 ### Windows
 1. Oyunu kapatın ve zip dosyasını istediğiniz bir yere çıkarın.
 2. **`install.bat`** dosyasını çalıştırıp **`mods`** klasörünüzü gösterin. Ayarlarınız korunur.
-3. **İsteğe bağlı:** HD kart görselleri için gelen soruyu kabul edin veya daha sonra `download-assets.bat` dosyasını çalıştırın. Görseller yoksa kartlarda adlar görünür.
+3. **Şiddetle önerilir:** **Asset Pack** (ek dosya paketi) indirme sorusunu kabul edin veya daha sonra `download-assets.bat` dosyasını çalıştırın. Paket; HD kart görsellerini, erkek/NPC saçlarını Lucia'ya, kadın saçlarını da Jason'a oturtan **bedenler arası saç modellerini** (`villain-wear-meshpatch`) ve ek stil çeşitlerini kurar.
 4. Oyunu başlatın ve **`F3`** tuşuna basın.
 
 <details>
@@ -95,8 +95,12 @@ Her şeyi canlı önizlemede deneyin, ardından görünümü uygulamak için **W
 ### Linux
 1. Oyunu kapatın.
 2. Mod klasörünüzü açın; genellikle `~/.local/share/PengVIn/mods` yolundadır. Varsa içindeki `villain-wear` klasörünü silin, ardından arşivi buraya çıkarın. Kayıtlı görünümleriniz ve ayarlarınız başka bir yerde tutulur ve korunur.
-3. Villain Wear henüz açık değilse **Mods** (Modlar) sekmesinden açın.
-4. Oyunu başlatın ve **`F5`** tuşuna basın.
+3. **Şiddetle önerilir:** **[villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)** paketini (~209 MB) indirin ve `villain-wear-captures-cutout`, `villain-wear-meshpatch` ile `villain-wear-styles.tsv` öğelerini `<mods>/.pengvin/data/villain-wear/` (veya `<mods>/villain-wear-assets/`) içine koyun.
+4. Villain Wear henüz açık değilse **Mods** (Modlar) sekmesinden açın.
+5. Oyunu başlatın ve **`F5`** tuşuna basın.
+
+> [!IMPORTANT]
+> **Asset Pack paketini ([villain-wear-assets](https://github.com/Villain-GH/villain-wear-assets)) indirin:** Herkese önerilir. `villain-wear-meshpatch` olmadan karşı cinsiyetin saç modelleri **Fits my body** (Bedenime uyanlar) seçeneği açıkken gizlenir (**Fits my body** seçeneğini kapatırsanız bunları uyarlanmamış hâlde kullanabilirsiniz; saç diğer kafada iç içe geçebilir veya havada kalabilir) ve kartlarda önizleme görselleri yerine yalnızca adlar görünür.
 
 <details>
 <summary>Gereksinimler, özel mod klasörü ve yerleşik sürüme dönüş</summary>
