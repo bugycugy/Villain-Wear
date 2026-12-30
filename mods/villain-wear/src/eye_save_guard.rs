@@ -409,6 +409,31 @@ pub(crate) fn stats() -> (u64, u64, u64) {
     )
 }
 
+/// What `stats` showed when `log_new` last wrote.
+static LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// From a tick (never from the save thread, where nothing may be logged): writes what the guard did since the last call, so
+/// a log shows that saves went through it and how many mod-only pieces went back to the stock ones.
+pub(crate) fn log_new() {
+    let now = stats();
+    let now = [now.0, now.1, now.2];
+    let before = [LOGGED[0].load(Relaxed), LOGGED[1].load(Relaxed), LOGGED[2].load(Relaxed)];
+    if now == before {
+        return;
+    }
+    for (slot, value) in LOGGED.iter().zip(now) {
+        slot.store(value, Relaxed);
+    }
+    crate::log(&format!(
+        "eye_save_guard: a save was written: {} outfit(s) read so far, {} mod-only eye or face piece(s) put back to the stock ones (+{}), {} outfit(s) not as expected (+{})",
+        now[0],
+        now[1],
+        now[1] - before[1],
+        now[2],
+        now[2] - before[2]
+    ));
+}
+
 /// Attempts to restore the original vtable pointer at unload and drain any in-flight save call.
 /// If another mod chained in front of our vtable slot, leaves the hook intact and pins the module safely.
 pub(crate) fn unload() {

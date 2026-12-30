@@ -2871,6 +2871,11 @@ pub fn on_save_load() {
     HANDED_ACTIVE.store(false, Release);
     FACE_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     FACE_WAIT_NONEMPTY.store(false, Release);
+    EARLY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    EARLY_NONEMPTY.store(false, Release);
+    for last in &EARLY_LAST {
+        last.store(0, Relaxed);
+    }
     PIECES_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     GUARDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *WEARS_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2881,7 +2886,7 @@ pub fn on_save_load() {
     }
     LOOKS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     body_give_back(None, false);
-    let mut states: Vec<u32> = Vec::new();
+    let mut states: Vec<u32> = EARLY_STATES.lock().unwrap_or_else(|e| e.into_inner()).drain(..).map(|(st, _)| st).collect();
     for looks in [&EYE_LOOKS, &FACE_LOOKS, &WARDROBE_LOOKS] {
         let mut made = looks.lock().unwrap_or_else(|e| e.into_inner());
         states.extend(made.iter().filter_map(|&(_, st, _)| (st != 0).then_some(st)));
@@ -3143,6 +3148,83 @@ pub(crate) fn right_face(pieces: &mut Vec<(u32, u32)>, index: usize) -> bool {
     )
 }
 
+/// What `face_look` makes of `whole`: the eye colour, the head chosen in the menu, Face Swap and the body mesh put on,
+/// Lucia's own brows and lashes put right, and a missing eye, brows or lashes put back. `tag` names the look in the log;
+/// `quiet`: nothing is logged (the early request in `prefetch_tick` asks for the same pieces).
+fn face_pieces(lead: &Lead, whole: &Pieces, eyes: bool, head: Option<(Pieces, Option<(u32, u32)>)>, tag: u32, quiet: bool) -> Pieces {
+    let base = BASE.load(Relaxed);
+    let eye_on = eyes && crate::add_items::EYE_ON.load(Relaxed);
+    let note = |args: std::fmt::Arguments<'_>| {
+        if !quiet {
+            say(args);
+        }
+    };
+    let raw_eye = fallback_eye_for(lead, base, whole);
+    let (mut pieces, restored_eye) = normalize_face_eyes(
+        whole,
+        eyes,
+        eye_on,
+        lead.wearing(),
+        raw_eye,
+        &|id| item_is_eye(base, id),
+        &crate::add_items::eye_swap,
+        &crate::add_items_logic::parent_of_added_child,
+    );
+    if let Some((kept, hair)) = head {
+        let with = crate::player_wear::with_chosen_head(&pieces, &kept, hair);
+        if with != pieces {
+            let new: Pieces = with.iter().copied().filter(|p| !pieces.contains(p)).collect();
+            note(format_args!("{}: look {:08x} gets the hair and face chosen in the menu: {} of {} pieces go, on go: {}", lead.name, tag, pieces.iter().filter(|p| !with.contains(p)).count(), pieces.len(), shown(&new)));
+            pieces = with;
+        }
+    }
+    if !lead.wearing() && crate::face_swap::lead_on_own_body(lead.index) {
+        if let Some(spec) = crate::face_swap::active_for_nonblocking(lead.index) {
+            crate::face_swap::overlay_face_nonblocking(lead.index, &mut pieces);
+            if eye_on {
+                if let Some((f, _)) = spec.face_part {
+                    if let Some(swapped) = crate::add_items::eye_swap(f) {
+                        for p in &mut pieces {
+                            if p.0 == f {
+                                p.0 = swapped;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !lead.wearing() && crate::body_mesh::lead_on_own_body(lead.index) {
+        crate::body_mesh::overlay_body_mesh_nonblocking(lead.index, &mut pieces);
+    }
+    if right_face(&mut pieces, lead.index) {
+        let new: Pieces = pieces.iter().copied().filter(|p| !whole.contains(p)).collect();
+        note(format_args!("{}: look {:08x} holds Lucia's brows or lashes on another head, the right ones go on: {}", lead.name, tag, shown(&new)));
+    }
+    if let Some(eff_eye) = restored_eye {
+        note(format_args!(
+            "{}: restored missing eye 0x{:08x} onto look {:08x} (save dropped synthetic eye child)",
+            lead.name, eff_eye, tag
+        ));
+    }
+    let item_ids: Vec<u32> = pieces.iter().map(|p| p.0).collect();
+    if let Some(brow) = crate::probe_logic::missing_lead_brows(&item_ids, &|id| item_is_brow(base, id)) {
+        pieces.push((brow, crate::add_items_logic::DEFAULT_VAR));
+        note(format_args!(
+            "{}: restored missing base brows 0x{:08x} onto look {:08x}",
+            lead.name, brow, tag
+        ));
+    }
+    if let Some(lash) = crate::probe_logic::missing_lead_lashes(&item_ids, &|id| item_is_lash(base, id)) {
+        pieces.push((lash, crate::add_items_logic::DEFAULT_VAR));
+        note(format_args!(
+            "{}: restored missing base lashes 0x{:08x} onto look {:08x}",
+            lead.name, lash, tag
+        ));
+    }
+    pieces
+}
+
 /// The look with the face put right: the head's own brows and lashes for Lucia's, and with `eyes` the player's eye colour
 /// (or the eye item a saved look is missing because a previous save dropped a runtime-only `0xfffb00c0+` eye child).
 /// `head`: what the player chose besides clothes (`player_wear::chosen_head`), put on too.
@@ -3183,69 +3265,7 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         }
     }
     let whole = look_pieces(asked).filter(|p| !p.is_empty())?;
-    let raw_eye = fallback_eye_for(lead, base, &whole);
-    let (mut pieces, restored_eye) = normalize_face_eyes(
-        &whole,
-        eyes,
-        eye_on,
-        lead.wearing(),
-        raw_eye,
-        &|id| item_is_eye(base, id),
-        &crate::add_items::eye_swap,
-        &crate::add_items_logic::parent_of_added_child,
-    );
-    if let Some((kept, hair)) = head {
-        let with = crate::player_wear::with_chosen_head(&pieces, &kept, hair);
-        if with != pieces {
-            let new: Pieces = with.iter().copied().filter(|p| !pieces.contains(p)).collect();
-            say(format_args!("{}: look {:08x} gets the hair and face chosen in the menu: {} of {} pieces go, on go: {}", lead.name, key.0, pieces.iter().filter(|p| !with.contains(p)).count(), pieces.len(), shown(&new)));
-            pieces = with;
-        }
-    }
-    if !lead.wearing() && crate::face_swap::lead_on_own_body(lead.index) {
-        if let Some(spec) = crate::face_swap::active_for_nonblocking(lead.index) {
-            crate::face_swap::overlay_face_nonblocking(lead.index, &mut pieces);
-            if eye_on {
-                if let Some((f, _)) = spec.face_part {
-                    if let Some(swapped) = crate::add_items::eye_swap(f) {
-                        for p in &mut pieces {
-                            if p.0 == f {
-                                p.0 = swapped;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !lead.wearing() && crate::body_mesh::lead_on_own_body(lead.index) {
-        crate::body_mesh::overlay_body_mesh_nonblocking(lead.index, &mut pieces);
-    }
-    if right_face(&mut pieces, lead.index) {
-        let new: Pieces = pieces.iter().copied().filter(|p| !whole.contains(p)).collect();
-        say(format_args!("{}: look {:08x} holds Lucia's brows or lashes on another head, the right ones go on: {}", lead.name, key.0, shown(&new)));
-    }
-    if let Some(eff_eye) = restored_eye {
-        say(format_args!(
-            "{}: restored missing eye 0x{:08x} onto look {:08x} (save dropped synthetic eye child)",
-            lead.name, eff_eye, key.0
-        ));
-    }
-    let item_ids: Vec<u32> = pieces.iter().map(|p| p.0).collect();
-    if let Some(brow) = crate::probe_logic::missing_lead_brows(&item_ids, &|id| item_is_brow(base, id)) {
-        pieces.push((brow, crate::add_items_logic::DEFAULT_VAR));
-        say(format_args!(
-            "{}: restored missing base brows 0x{:08x} onto look {:08x}",
-            lead.name, brow, key.0
-        ));
-    }
-    if let Some(lash) = crate::probe_logic::missing_lead_lashes(&item_ids, &|id| item_is_lash(base, id)) {
-        pieces.push((lash, crate::add_items_logic::DEFAULT_VAR));
-        say(format_args!(
-            "{}: restored missing base lashes 0x{:08x} onto look {:08x}",
-            lead.name, lash, key.0
-        ));
-    }
+    let pieces = face_pieces(lead, &whole, eyes, head, key.0, false);
     if pieces == whole {
         // the look of another head may only be readable later
         if !whole.iter().any(|p| crate::story_body_logic::lucias_brows_or_lashes(p.0)) {
@@ -3279,6 +3299,116 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
     drop(made);
     request_look_async(state_used);
     Some(ptr as u64)
+}
+
+/// Outfits the title puts together with a lead's own head in them, as the merge hook sees them: (lead index, the pieces,
+/// their hash). The pieces `face_look` will add to such an outfit are asked for at once (`early_tick`): the title dresses
+/// once the files of its own outfit are in, and with ours in as well the face look goes on in that very dress
+/// (`HandOver::Now`) and the ped is not dressed twice.
+static EARLY: Mutex<Vec<(usize, Pieces, u64)>> = Mutex::new(Vec::new());
+static EARLY_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// What the outfit last queued for each lead hashed to: the same outfit is not asked for again.
+static EARLY_LAST: [AtomicU64; settings::LEADS] = [const { AtomicU64::new(0) }; settings::LEADS];
+/// The composer states the early requests live in, with the frames until each is given back.
+static EARLY_STATES: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+/// As long as `HANDED` waits for files: at a load every piece of the save's outfit streams in.
+const EARLY_HOLD_TICKS: usize = HANDED_WAIT_TICKS;
+/// States of ours the early requests keep at most (two per outfit: the player's face and the partner's head; both leads
+/// at a load).
+const EARLY_STATES_MAX: usize = 6;
+static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The lead whose own head is in `pieces`: 0 Lucia, 1 Jason.
+fn lead_of_head(pieces: &[(u32, u32)]) -> Option<usize> {
+    lead_head_eye_pair(pieces).map(|(own, _)| usize::from(own == JASON_EYE_ITEM))
+}
+
+/// The hash `EARLY_LAST` keeps for an outfit of lead `index`.
+fn early_hash(index: usize, pieces: &[(u32, u32)]) -> u64 {
+    pieces.iter().fold(0xcbf2_9ce4_8422_2325 ^ index as u64, |h, p| (h ^ (u64::from(p.0) << 32 | u64::from(p.1))).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Merge hook: the title puts a state together from `base` and the states `ids` laid over it. When that is a lead's whole
+/// outfit, it is queued for `early_tick`. Cheap: the other states are only read for an outfit with a lead's head in it.
+fn early_queue(base: &[(u32, u32)], ids: &[u32], items_of: &dyn Fn(u32) -> Pieces) {
+    let Some(index) = lead_of_head(base).filter(|&i| LEADS[i].known()) else {
+        return;
+    };
+    let mut whole: Pieces = ids.iter().flat_map(|&id| items_of(id)).collect();
+    let rest: Pieces = base.iter().copied().filter(|p| !whole.contains(p)).collect();
+    whole.extend(rest);
+    let hash = early_hash(index, &whole);
+    if EARLY_LAST[index].swap(hash, Relaxed) == hash {
+        return;
+    }
+    if let Ok(mut q) = EARLY.try_lock() {
+        if q.len() >= 4 {
+            q.remove(0);
+        }
+        q.push((index, whole, hash));
+        EARLY_NONEMPTY.store(true, Release);
+    }
+}
+
+/// Every frame outside cutscenes: gives back the early states that have waited long enough, and asks for the files of the
+/// pieces the face look will add to the next outfit queued, the way the dress will want them: the player's (eye colour)
+/// and the partner's or pause page's (the head chosen in the menu). Nothing is dressed here; an ask that came to nothing
+/// leaves the dress as it was (the title's outfit first, ours once its files are in).
+fn early_tick() {
+    let due: Vec<u32> = match EARLY_STATES.try_lock() {
+        Ok(mut held) => {
+            let mut due = Vec::new();
+            held.retain_mut(|(state, left)| {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    due.push(*state);
+                }
+                *left != 0
+            });
+            due
+        }
+        Err(_) => Vec::new(),
+    };
+    release_states(&due);
+    if !EARLY_NONEMPTY.load(Acquire) || !on_game_thread() {
+        return;
+    }
+    if EARLY_STATES.try_lock().map_or(true, |held| held.len() + 2 > EARLY_STATES_MAX) {
+        return;
+    }
+    let Some((index, whole, hash)) = EARLY.try_lock().ok().and_then(|mut q| {
+        let first = (!q.is_empty()).then(|| q.remove(0));
+        EARLY_NONEMPTY.store(!q.is_empty(), Release);
+        first
+    }) else {
+        return;
+    };
+    let lead = &LEADS[index];
+    let eyes = lead.wearing() || (!crate::eye_colour::is_global_scope() && crate::add_items::EYE_ON.load(Relaxed));
+    let chosen = crate::player_wear::chosen_head(lead.key);
+    for (who, eyes, head) in [("the player", eyes, None), ("the partner", false, chosen)] {
+        if who == "the partner" && head.is_none() {
+            continue;
+        }
+        let pieces = face_pieces(lead, &whole, eyes, head, hash as u32, true);
+        let extra: Pieces = pieces.iter().copied().filter(|p| !whole.contains(p)).collect();
+        if extra.is_empty() {
+            continue;
+        }
+        // the same extra pieces file under the same name: one entry of the game's pool for them, however often asked
+        let filed = (early_hash(index, &extra) as u32) ^ 0x5a5a_001a;
+        let Some((state, _)) = make_look(&extra, filed, None, false) else {
+            continue;
+        };
+        request_look_async(state);
+        match EARLY_STATES.try_lock() {
+            Ok(mut held) => held.push((state, EARLY_HOLD_TICKS)),
+            Err(_) => release_states(&[state]),
+        }
+        if EARLY_SAID.fetch_add(1, Relaxed) < 40 {
+            say(format_args!("face: {}'s files for {} asked for before the title dresses: {} pieces: {}", lead.name, who, extra.len(), shown(&extra)));
+        }
+    }
 }
 
 /// Puts `pieces` together into a new look of ours under the game's composer lock: a fresh state, every piece added,
@@ -3547,7 +3677,7 @@ fn face_wait_tick() {
     if !FACE_WAIT_NONEMPTY.load(Acquire) {
         return;
     }
-    let ready: Vec<(u64, usize)> = {
+    let ready: Vec<(u64, usize, usize)> = {
         let Ok(mut w) = FACE_WAIT.try_lock() else { return };
         if w.is_empty() {
             FACE_WAIT_NONEMPTY.store(false, Release);
@@ -3570,7 +3700,7 @@ fn face_wait_tick() {
             } else if !crate::preview_copy::ped_there(crate::preview_copy::base(), *ped as usize, *model) {
                 "the ped is gone"
             } else {
-                ready.push((*ped, *look));
+                ready.push((*ped, *look, HANDED_WAIT_TICKS - *left));
                 return false;
             };
             say(format_args!("face: ped {ped:#x} does not get their outfit with the right face in it: {why}"));
@@ -3581,7 +3711,8 @@ fn face_wait_tick() {
         }
         ready
     };
-    for (ped, look) in ready {
+    for (ped, look, waited) in ready {
+        say(format_args!("face: ped {ped:#x}: the files of look {:#010x} came in after {waited} frames", mem::u32(look).unwrap_or(0)));
         HANDING.store(true, Relaxed);
         dress_in(ped, look, "their outfit with the right face in it");
         HANDING.store(false, Relaxed);
@@ -3613,9 +3744,10 @@ fn handed_tick() {
         }
         *h = (!resident && left > 1 && ped == local_player()).then_some((ped, look, left.saturating_sub(1)));
         HANDED_ACTIVE.store(h.is_some(), Release);
-        (resident && ped == local_player()).then_some((ped, look))
+        (resident && ped == local_player()).then_some((ped, look, HANDED_WAIT_TICKS - left))
     };
-    if let Some((ped, look)) = ready {
+    if let Some((ped, look, waited)) = ready {
+        say(format_args!("  the files of look {:#010x} came in after {waited} frames", mem::u32(look).unwrap_or(0)));
         HANDING.store(true, Relaxed);
         dress_in(ped, look, if is_eye_made(look) { "their outfit with the right face in it" } else { "the title's outfit on the character played" });
         HANDING.store(false, Relaxed);
@@ -3969,6 +4101,9 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
         if entry < 0x1_0000 { Vec::new() } else { state_items(entry) }
     };
     let base = items_of(ids[0]);
+    if what == "merge" {
+        early_queue(&base, &ids[1..], &items_of);
+    }
     let said = MERGES_SAID.fetch_add(1, Relaxed) < 300;
     if said {
         let others: Vec<String> = ids[1..].iter().map(|id| format!("{id:#x} [{}]", shown(&items_of(*id)))).collect();
@@ -4530,10 +4665,12 @@ pub(crate) fn tick_now() {
     }
     let _in_tick = InTickGuard;
     crate::dress_gate::sync_keep_wear_look();
+    crate::eye_save_guard::log_new();
     gate_make_pending();
     gate_repair_tick();
     let in_cutscene = crate::vise_link::cutscene_playing();
     if !in_cutscene {
+        early_tick();
         handed_tick();
         face_wait_tick();
     }
@@ -5615,6 +5752,24 @@ mod retry_tests {
         let (deduped, _) = normalize_face_eyes(&npc_both, true, false, true, Some((NPC_EYE, 0x1234)), &is_eye, &swap, &parent);
         assert_eq!(deduped.iter().filter(|&&(id, _)| id == NPC_EYE).count(), 1);
         assert!(!deduped.iter().any(|&(id, _)| id == LUCIA_EYE_ITEM));
+    }
+
+    #[test]
+    fn the_lead_of_an_outfit_is_the_one_whose_head_is_in_it() {
+        assert_eq!(lead_of_head(&[(JASON_HEAD_ITEM, 1), (5, 6)]), Some(1));
+        assert_eq!(lead_of_head(&[(5, 6), (LUCIA_HEAD_ITEM, 1)]), Some(0));
+        assert_eq!(lead_of_head(&[(5, 6)]), None);
+        assert_eq!(lead_of_head(&[(JASON_HEAD_ITEM, 1), (LUCIA_HEAD_ITEM, 1)]), None);
+        assert_eq!(lead_of_head(&[]), None);
+    }
+
+    #[test]
+    fn an_outfit_hashes_the_same_each_time_and_apart_from_another() {
+        let a: Pieces = vec![(1, 2), (3, 4)];
+        assert_eq!(early_hash(1, &a), early_hash(1, &a));
+        assert_ne!(early_hash(1, &a), early_hash(0, &a));
+        assert_ne!(early_hash(1, &a), early_hash(1, &[(1, 2), (3, 5)]));
+        assert_ne!(early_hash(1, &a), early_hash(1, &[(3, 4), (1, 2)]));
     }
 
     #[test]
