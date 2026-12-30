@@ -276,6 +276,19 @@ pub fn zone_dirty(seen: &ZoneSeen, want_tone: i32, want_warmth: i32) -> bool {
     seen.wrong || seen.tone.unwrap_or(0) != want_tone || seen.warmth.unwrap_or(0) != want_warmth
 }
 
+/// The stacks of a rebuild to give back: those of the zones not put in an appearance (`put`), each once, none that is also
+/// `held` (a stack some appearance slot still shows) and none that is not an address.
+pub fn unpublished(made: &[usize; ZONES], put: &[bool; ZONES], held: &[usize]) -> Vec<usize> {
+    let mut free = Vec::with_capacity(ZONES);
+    for z in 0..ZONES {
+        let s = made[z];
+        if !put[z] && s >= 0x10000 && !held.contains(&s) && !free.contains(&s) {
+            free.push(s);
+        }
+    }
+    free
+}
+
 /// The first 64 KiB-aligned address from `start` in each gap between the sorted mapped `ranges` where `len` bytes fit,
 /// the block ending at or below `limit`.
 pub fn free_slots(ranges: &[(usize, usize)], start: usize, len: usize, limit: usize) -> impl Iterator<Item = usize> + '_ {
@@ -429,6 +442,20 @@ mod tests {
         assert_eq!(l.check(1, (6, 0), 100.8), Go::Now);
         assert_eq!(l.check(2, (5, 0), 100.8), Go::Now);
         assert_eq!(l.check(1, (6, 0), 111.0), Go::Now);
+    }
+
+    #[test]
+    fn only_unpublished_stacks_are_given_back() {
+        let made = [0x10_0000, 0x20_0000, 0x30_0000, 0, 0x50_0000];
+        // zone 1 put in the appearance, zone 3 made nothing
+        let put = [false, true, false, false, false];
+        assert_eq!(unpublished(&made, &put, &[]), vec![0x10_0000, 0x30_0000, 0x50_0000]);
+        // one a slot shows is kept
+        assert_eq!(unpublished(&made, &put, &[0x30_0000]), vec![0x10_0000, 0x50_0000]);
+        // none put in: all that are addresses, a repeated one once
+        let twice = [0x10_0000, 0x10_0000, 0x1000, 0, 0x20_0000];
+        assert_eq!(unpublished(&twice, &[false; ZONES], &[]), vec![0x10_0000, 0x20_0000]);
+        assert!(unpublished(&made, &[true; ZONES], &[]).is_empty());
     }
 
     #[test]

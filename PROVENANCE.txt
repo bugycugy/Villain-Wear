@@ -1,4 +1,4 @@
-Villain Wear 0.2.6-rc.1 - corresponding source for both release binaries
+Villain Wear 0.2.6-rc.2 - corresponding source for both release binaries
 ===================================================================
 License: GPL-3.0-or-later (LICENSE). Third-party notices: mods/villain-wear/NOTICE.md,
 mods/villain-wear/NOTICE-Z-ROX.md, THIRD-PARTY-LICENSES.txt, RUST-STD-COPYRIGHT.txt.
@@ -6,8 +6,8 @@ mods/villain-wear/NOTICE-Z-ROX.md, THIRD-PARTY-LICENSES.txt, RUST-STD-COPYRIGHT.
 Source revision
   repository   : the author's fork of PengVIn (https://github.com/lobomfz/PengVIn).
                  The commit is not pushed to that repository; this archive is its published form.
-  commit       : e193cd3f07aba8e7d7b20d677f223cf7ae0fcfdf
-  subject      : Villain Wear 0.2.6-rc.1: Bound the menu's undo history and let go of idle head copies
+  commit       : 0e8f3f030548a2433a7b95efd72e8b0eb617c6a3
+  subject      : Villain Wear 0.2.6-rc.2: Give back the skin stacks a tone rebuild never used
   this archive : git archive of that commit, paths mods/villain-wear, crates/pengvin-mod, LICENSE,
                  rust-toolchain.toml, rustfmt.toml, clippy.toml; plus the files listed under
                  "Added for publication".
@@ -17,12 +17,12 @@ Source revision
   Cargo.lock   : the commit's lock file cut down by Cargo to the packages these members use, with
                  the same versions, so that builds with --locked work.
 
-Binaries this corresponds to (GitHub release v0.2.6-rc.1 of Villain-GH/Villain-Wear)
-  Linux   Villain-Wear-v0.2.6-rc.1-Linux.tar.gz : villain-wear/libvillain_wear.so
+Binaries this corresponds to (GitHub release v0.2.6-rc.2 of Villain-GH/Villain-Wear)
+  Linux   Villain-Wear-v0.2.6-rc.2-Linux.tar.gz : villain-wear/libvillain_wear.so
           Built from the tag by .github/workflows/ci.yml, x86-64-v2. Its checksum is in the release's
           SHA256SUMS-Linux.txt, and `gh attestation verify` shows where it was built.
-  Windows Villain-Wear-v0.2.6-rc.1.zip : villain-wear.dll (also attached on its own)
-          sha256 1833d401aeac7f2f7b2a3b5fb6b2a4366668be7c7f9a014d8cd12c8f1f1233c3
+  Windows Villain-Wear-v0.2.6-rc.2.zip : villain-wear.dll (also attached on its own)
+          sha256 6dc8fa0a7149657c79b005f6659d3c34dae23411fc2bd30a151daac9e5d68532
           Built from the commit with mods/villain-wear/windows/build.sh (output cac_menu.dll,
           renamed villain-wear.dll).
 
