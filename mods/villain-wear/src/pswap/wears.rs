@@ -53,7 +53,6 @@ const WRAPPER_DRESS_SITE: usize = 0x019e_4ec8;
 const EVERY_FRAME_SITE: usize = 0x021f_1fe4;
 const EVERY_FRAME_TARGET: usize = 0x00c4_ce10;
 const DEFAULT_LOOK: usize = 0x05b5_6080;
-const REQUEST_METAPED_ASSET: usize = 0x007a_0e80;
 const IS_RESIDENT: usize = 0x019e_4dd0;
 const OUTFIT_REQUEST: usize = 0x0279_93d0;
 const OWNER_SCRIPT: i32 = 6;
@@ -632,9 +631,9 @@ fn request_look_async(state: u32) {
 #[repr(C, align(16))]
 struct Align16<const N: usize>([u8; N]);
 
-/// Non-blocking, fault-guarded look asset request (`RequestMetaPedAsset`, `+0x007a_0e80`).
-/// Replaces blocking `LOAD_LOOK` (`+0x05ba_fa20`), which trips `int3` (`0x80000003`) when the streaming scratch buffer
-/// lock is held.
+/// Non-blocking, fault-guarded look asset request (`RequestMetaPedAsset`, `+0x007a_0e80`), held until the next save
+/// load (`look_request`). Replaces blocking `LOAD_LOOK` (`+0x05ba_fa20`), which trips `int3` (`0x80000003`) when the
+/// streaming scratch buffer lock is held.
 fn ask_files(_number: u32, look: usize) {
     if look < 0x1_0000 || BASE.load(Relaxed) == 0 {
         return;
@@ -643,15 +642,7 @@ fn ask_files(_number: u32, look: usize) {
     if !mem::bytes(look, &mut key.0[..12]) {
         return;
     }
-    let mut out = Align16([0u8; 32]);
-    let pos = Align16([0u8; 16]);
-    let (done, failed) = (Align16([0u8; 32]), Align16([0u8; 32]));
-    type RequestMetaPedAsset = unsafe extern "win64" fn(*mut u8, *const u8, u32, *const u8, *const u8, *const u8);
-    // SAFETY: RequestMetaPedAsset with aligned local key, zeroed position and delegate blocks; fault-guarded.
-    let f: RequestMetaPedAsset = unsafe { std::mem::transmute(at(REQUEST_METAPED_ASSET)) };
-    let _ = crate::guard::guarded(|| unsafe {
-        f(out.0.as_mut_ptr(), key.0.as_ptr(), 0, pos.0.as_ptr(), done.0.as_ptr(), failed.0.as_ptr());
-    });
+    let _ = crate::look_request::ask(crate::look_request::SESSION, &key.0);
 }
 
 /// Asks the game to dress the ped at `player` in the whole look at `look` (DirectEquipItem mode 2 with the look's

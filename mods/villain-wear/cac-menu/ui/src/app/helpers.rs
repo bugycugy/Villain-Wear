@@ -1,5 +1,16 @@
 use super::*;
 
+/// Looks kept to step back or forward over, per lead; the oldest goes first (a look is a few KB).
+const STEPS_MAX: usize = 100;
+
+/// Adds a look to the undo or redo steps, keeping at most `STEPS_MAX`.
+pub(super) fn push_step(steps: &mut Vec<Appearance>, look: Appearance) {
+    if steps.len() >= STEPS_MAX {
+        steps.remove(0);
+    }
+    steps.push(look);
+}
+
 pub(super) fn build_fur_picker_view<'a>(
     palettes: &'a cac_core::fur_palette::PaletteTable,
     colourways: &cac_core::colourway::ColourwayBook,
@@ -238,6 +249,19 @@ mod unique_name_tests {
         assert_eq!(move_entry(&mut v, 0, false), Some(1));
         assert_eq!(v, ['a', 'b', 'c']);
         assert_eq!(move_entry(&mut v, 7, false), None);
+    }
+
+    #[test]
+    fn the_steps_keep_the_newest_and_drop_the_oldest() {
+        let mut steps = Vec::new();
+        for n in 0..STEPS_MAX + 5 {
+            let mut look = Appearance::new();
+            look.height_cm = Some(n as f32);
+            push_step(&mut steps, look);
+        }
+        assert_eq!(steps.len(), STEPS_MAX);
+        assert_eq!(steps[0].height_cm, Some(5.0));
+        assert_eq!(steps[STEPS_MAX - 1].height_cm, Some((STEPS_MAX + 4) as f32));
     }
 
     #[test]

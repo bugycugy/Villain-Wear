@@ -156,8 +156,6 @@ static MENU: Mutex<Option<(bool, String)>> = Mutex::new(None);
 struct Key([u8; 16]);
 #[repr(C, align(32))]
 struct Block32([u8; 32]);
-#[repr(C, align(16))]
-struct Pos16([u8; 16]);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -550,16 +548,9 @@ fn resident(k: &Key) -> Option<bool> {
     crate::guard::guarded(|| f(p)).ok().map(|r| r != 0)
 }
 
+/// Asks for the look's files; the request is held until the next save load (`look_request`).
 fn ask_files(k: &Key) -> bool {
-    let b = base();
-    let f: extern "win64" fn(*mut u8, *const u8, u32, *const u8, *const u8, *const u8) = unsafe { std::mem::transmute(b + S_REQUEST.rva) };
-    let mut out = Block32([0; 32]);
-    let pos = Pos16([0; 16]);
-    let (a, c) = (Block32([0; 32]), Block32([0; 32]));
-    let (o, kp, pp, ap, cp) = (out.0.as_mut_ptr(), k.0.as_ptr(), pos.0.as_ptr(), a.0.as_ptr(), c.0.as_ptr());
-    // SAFETY: RequestMetaPedAsset (bytes checked) with our key, zeroed aligned position and delegate blocks (as the
-    // probe's request and Kerosene's requestPiece); guarded.
-    crate::guard::guarded(|| f(o, kp, 0, pp, ap, cp)).is_ok()
+    crate::look_request::ask(crate::look_request::SESSION, &k.0)
 }
 
 /// 1 taken, 0 not yet, 2 no outfit record yet, -1 a fault.

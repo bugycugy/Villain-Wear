@@ -454,7 +454,7 @@ impl App {
         if let Some(prev) = self.undo.pop() {
             self.look_actions.push(Btn::Undo);
             self.wear_state_reset();
-            self.redo.push(self.view.committed.clone());
+            push_step(&mut self.redo, self.view.committed.clone());
             self.last_committed = prev.clone();
             self.backend.set_committed(prev);
             self.variant_sel.clear();
@@ -471,7 +471,7 @@ impl App {
         if let Some(next) = self.redo.pop() {
             self.look_actions.push(Btn::Redo);
             self.wear_state_reset();
-            self.undo.push(self.view.committed.clone());
+            push_step(&mut self.undo, self.view.committed.clone());
             self.last_committed = next.clone();
             self.backend.set_committed(next);
             self.variant_sel.clear();

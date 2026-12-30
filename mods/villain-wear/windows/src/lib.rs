@@ -282,6 +282,8 @@ mod add_items;
 #[allow(dead_code)]
 #[path = "../../src/add_items_logic.rs"]
 mod add_items_logic;
+#[path = "../../src/look_request.rs"]
+mod look_request;
 #[path = "../../src/pack_hold.rs"]
 mod pack_hold;
 #[allow(dead_code)]

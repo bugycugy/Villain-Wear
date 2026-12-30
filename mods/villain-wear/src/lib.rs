@@ -137,6 +137,7 @@ mod mask_vignette;
 mod mask_vignette_logic;
 mod add_items;
 mod add_items_logic;
+mod look_request;
 mod pack_hold;
 mod pack_hold_logic;
 mod mesh_patch;

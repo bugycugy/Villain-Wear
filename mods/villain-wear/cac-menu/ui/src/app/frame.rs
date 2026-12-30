@@ -105,7 +105,7 @@ impl App {
         }
         // undo bookkeeping: a committed look the interface did not set itself is a new undo step
         if self.view.committed != self.last_committed {
-            self.undo.push(std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
+            push_step(&mut self.undo, std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
             self.redo.clear();
             self.dirty = true;
         }
@@ -464,7 +464,7 @@ impl App {
 
     pub(super) fn set_look(&mut self, look: Appearance, push_undo: bool) {
         if push_undo {
-            self.undo.push(self.view.committed.clone());
+            push_step(&mut self.undo, self.view.committed.clone());
             self.redo.clear();
         }
         self.last_committed = look.clone();

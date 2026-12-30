@@ -5,7 +5,7 @@
 //! used (its card pointed at in the menu, in the menu's look, or worn on the player) the owner's look is asked for:
 //!
 //! - look route (Kerosene looks.cpp, MIT): DEFAULT_LOOK 0x5B56080(out16, model number, 0) -> RequestMetaPedAsset
-//!   0x7A0E80, IsMetaPedAssetResident 0x19E4DD0 polled; renewed while used, nothing to release;
+//!   0x7A0E80, IsMetaPedAssetResident 0x19E4DD0 polled; renewed while used, released with the owner (`look_request`);
 //! - model route (Modmee 0.31.0 creator.inc hold_outfit, KLVS and Z-ROX, GPL-3.0-or-later), after
 //!   `pack_hold_logic::LOOK_FALLBACK_MS`: ArchetypeFromHash 0xBF810 -> PED_OUTFIT_LIST 0xFB4C70 -> PED_OUTFIT_ID 0x75E940
 //!   -> MODEL_REQUEST 0x7A0F90 (flags 6), polled with 0x32AC60, released with 0x52D56F0.
@@ -100,7 +100,7 @@ struct Key([u8; 16]);
 struct Block32([u8; 32]);
 
 /// 12-byte outfit request returned by `+0x027946F0` / `+0x007A0E80` (ExtendedShops v1.1.2, GPL-3.0).
-/// Padded to 16 and aligned as `Key`, the input `ask_look` gives the same request routine.
+/// Padded to 16 and aligned as `Key`, the input `look_request::ask` gives the same request routine.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 struct DirectOutfitReq {
@@ -245,6 +245,7 @@ pub fn unload() {
 /// Save-load teardown: release every held model request and clear cached pack/look state immediately.
 pub fn on_save_load(base: usize) {
     MERGED_KIT.store(false, Relaxed);
+    crate::look_request::release_all();
     if PARLOR_BY.swap(0, Relaxed) != 0 {
         crate::log("pack_hold parlor: cs_mandy pack let go on save_load");
     }
@@ -397,6 +398,7 @@ pub fn tick() {
     let s = &mut *s;
     if SHUTDOWN.load(Relaxed) || !ON.load(Relaxed) {
         if SHUTDOWN.load(Relaxed) {
+            crate::look_request::release_all();
             if let Ok(mut bodies) = BODIES.try_lock() {
                 for (owner, m) in bodies.iter_mut().filter_map(Option::take) {
                     release_model(b, m);
@@ -693,7 +695,7 @@ fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
                     }
                 }
                 let k = s.looks[&owner];
-                let ok = ask_look(b, &k);
+                let ok = crate::look_request::ask(owner, &k);
                 if !ok {
                     look_fault("RequestMetaPedAsset");
                 }
@@ -730,6 +732,7 @@ fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
             }
             Act::Release { owner, why } => {
                 s.key_reads.clear(owner);
+                crate::look_request::release_holder(owner);
                 if let Some(m) = s.models.remove(&owner) {
                     release_model(b, m);
                 }
@@ -820,7 +823,7 @@ fn retry_keys(s: &mut State, b: usize, now: u64) {
             Ok(k) => {
                 s.key_reads.clear(owner);
                 s.looks.insert(owner, k);
-                let ok = ask_look(b, &k);
+                let ok = crate::look_request::ask(owner, &k);
                 if !ok {
                     look_fault("RequestMetaPedAsset");
                 }
@@ -837,18 +840,6 @@ fn retry_keys(s: &mut State, b: usize, now: u64) {
             }
         }
     }
-}
-
-fn ask_look(b: usize, k: &[u8; 16]) -> bool {
-    let f: extern "win64" fn(*mut u8, *const u8, u32, *const u8, *const u8, *const u8) = unsafe { std::mem::transmute(b + S_REQUEST.rva) };
-    let key = Key(*k);
-    let mut out = Block32([0; 32]);
-    let pos = Key([0; 16]);
-    let (a, c) = (Block32([0; 32]), Block32([0; 32]));
-    let (o, kp, pp, ap, cp) = (out.0.as_mut_ptr(), key.0.as_ptr(), pos.0.as_ptr(), a.0.as_ptr(), c.0.as_ptr());
-    // SAFETY: RequestMetaPedAsset (bytes checked) with our key, zeroed aligned position and delegate blocks (as
-    // appearance.rs ask_files and Kerosene's requestPiece); guarded.
-    crate::guard::guarded(|| f(o, kp, 0, pp, ap, cp)).is_ok()
 }
 
 fn look_resident(b: usize, k: &[u8; 16]) -> Option<bool> {
@@ -1000,7 +991,7 @@ fn ask_direct_outfit(b: usize, owner: u64) -> Option<DirectOutfitReq> {
         *const u8,
         *const u8,
     ) -> *mut u8 = unsafe { std::mem::transmute(b + S_REQUEST.rva) };
-    // the routine writes a 32-byte result, as `ask_look` gives it
+    // the routine writes a 32-byte result, as `look_request::ask` gives it
     let mut out = Block32([0; 32]);
     let zero = Key([0; 16]);
     let (on_loaded, on_failed) = (Block32([0; 32]), Block32([0; 32]));

@@ -733,6 +733,12 @@ fn restore_other_heads(st: &mut State, keep_blob: Option<usize>) {
     }
 }
 
+/// Lets go of the copies of heads we hold nothing in: only the one at `keep`, a head still holding our sculpt and a head
+/// waiting for the renderer to be asked again are kept (a copy is the head's vertex words, decoded as well).
+fn drop_idle_heads(st: &mut State, keep: Option<usize>) {
+    st.heads.retain(|&at, h| Some(at) == keep || h.mine || h.refresh_due);
+}
+
 fn restore_shared_head(st: &mut State, blob_at: usize) {
     let Some(h) = st.heads.get_mut(&blob_at) else { return };
     if !h.mine {
@@ -795,6 +801,7 @@ fn apply_to_ped(
         return;
     };
     restore_other_heads(st, Some(blob_at));
+    drop_idle_heads(st, Some(blob_at));
 
     // Ensure original vertex snapshot is cached
     if !st.heads.contains_key(&blob_at) {
@@ -1007,6 +1014,7 @@ pub fn on_character_switch() {
     clear_sculpt_mesh_blocking();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     restore_other_heads(&mut st, None);
+    drop_idle_heads(&mut st, None);
     st.found = None;
     st.missed = None;
     st.shared_cache = None;
@@ -1227,9 +1235,31 @@ mod tests {
         assert!(st.shared_roots.is_empty());
         assert_eq!(st.last_shared_check_ms, 0);
         assert!(st.ours.is_empty());
-        assert!(st.heads.get(&blob.addr).is_some_and(|h| !h.mine));
+        assert!(st.heads.is_empty(), "the restored head's copy must be let go");
         assert!(st.quiet_until_ms >= before_ms.saturating_add(SWITCH_QUIET_MS));
         *st = State::default();
+    }
+
+    #[test]
+    fn idle_heads_are_let_go_but_ours_and_waiting_ones_stay() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let words = vec![0x1111_0000_0000_0001u64, 0x2222_0000_0000_0002];
+        let blobs: Vec<FakeBlob> = (0..4).map(|_| FakeBlob::new(true, 0, &words)).collect();
+        let mut st = State::default();
+        for (i, b) in blobs.iter().enumerate() {
+            let mut h = make_cached_head(b, words.clone(), words.clone());
+            h.mine = i == 1;
+            h.refresh_due = i == 2;
+            st.heads.insert(b.addr, h);
+        }
+        drop_idle_heads(&mut st, Some(blobs[3].addr));
+        let mut kept: Vec<usize> = st.heads.keys().copied().collect();
+        kept.sort_unstable();
+        let mut want = vec![blobs[1].addr, blobs[2].addr, blobs[3].addr];
+        want.sort_unstable();
+        assert_eq!(kept, want);
+        drop_idle_heads(&mut st, None);
+        assert_eq!(st.heads.len(), 2, "only the head holding our sculpt and the one waiting for the renderer are left");
     }
 
     #[test]
