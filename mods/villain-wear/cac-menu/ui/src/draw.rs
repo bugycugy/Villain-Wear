@@ -447,7 +447,7 @@ impl App {
                 continue; // a hidden tab (e.g. add-on not loaded or gated)
             }
             let (tab, fallback, ic) = TABS[i];
-            let label = Self::tab_label(tab, fallback);
+            let label = self.rail_label(tab, fallback);
             let sel = tab == self.tab;
             let hover = self.hit == Hit::Tab(i);
             if sel {
@@ -535,6 +535,14 @@ impl App {
 
     fn draw_browser(&self, g: &mut Gfx) {
         let geo = &self.geo;
+        // the Keep makeup on card beside the panel (Makeup tab): the Settings page's row, floating over the stage
+        if let Some(r) = geo.keep_makeup {
+            let v = cac_core::menu_settings::snapshot().0.get(cac_core::menu_settings::KEEP_MAKEUP);
+            crate::settings_panel::draw_option(g, r, cac_core::menu_settings::KEEP_MAKEUP, v);
+            if self.hit == Hit::KeepMakeup {
+                g.stroke(r, RADIUS, 2.0, CHAMPAGNE.faded(0.6));
+            }
+        }
         // search
         let focused = self.search_focus;
         let hov = self.hit == Hit::Search;

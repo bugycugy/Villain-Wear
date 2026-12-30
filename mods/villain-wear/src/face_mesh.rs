@@ -1033,7 +1033,8 @@ pub fn tick() {
     if target_ped != 0 {
         if !face_on {
             apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, 0, &fp::Values::default(), &[], false, now); // switched off: what we wrote is put back
-        } else if let Some(target_model) = crate::face_sculpt::model_of(target_ped) {
+        } else if let Some(raw_model) = crate::face_sculpt::model_of(target_ped) {
+            let target_model = values_model_of(raw_model);
             if fm::values_fit(vals_model, Some(target_model)) {
                 apply_to_ped(&mut st, base, target_ped, player_ped, copy_ped, target_model, &vals, &warp, bind_for_sculpt, now);
             } else if fm::any_active(&vals, &warp) {
@@ -1041,6 +1042,12 @@ pub fn tick() {
             }
         }
     }
+}
+
+/// The model the face values of a ped of model `raw` are kept for: `face_sculpt` loads and the menu edits them under the
+/// person a lead plays as (Protagonist Swap) rather than under the lead's own key, as the body sliders are (`body_key`).
+fn values_model_of(raw: u64) -> u64 {
+    crate::body_shape::body_key(raw)
 }
 
 /// Clears cached head/sharing scans, restores any heads we sculpted, clears `SCULPT_MESH`,
@@ -1112,6 +1119,28 @@ mod tests {
             }
         }
         raw
+    }
+
+    #[test]
+    fn a_lead_playing_as_another_person_has_that_persons_face_values() {
+        let _pswap_guard = crate::pswap::settings::LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::pswap::settings::snapshot();
+        crate::pswap::settings::set_character(0, 0);
+        crate::pswap::settings::set_restore(false);
+        // as themself: the values are Lucia's and fit her ped
+        let lucia = cac_core::LUCIA_KEY;
+        assert_eq!(values_model_of(lucia), lucia);
+        assert!(fm::values_fit(lucia, Some(values_model_of(lucia))));
+        // as another person: `face_sculpt` keeps the values under that person, and they fit the lead's ped
+        crate::pswap::settings::set_character(0, 1);
+        let person = crate::pswap::settings::character(0).key;
+        assert!(person != 0 && person != lucia);
+        assert_eq!(values_model_of(lucia), person);
+        assert!(fm::values_fit(person, Some(values_model_of(lucia))), "the sliders apply to Lucia's ped");
+        assert!(!fm::values_fit(lucia, Some(values_model_of(lucia))), "Lucia's own are not the ones in use");
+        // another model is untouched
+        assert_eq!(values_model_of(0x1234_5678_9abc_def0), 0x1234_5678_9abc_def0);
+        crate::pswap::settings::restore_snapshot(&saved);
     }
 
     #[test]

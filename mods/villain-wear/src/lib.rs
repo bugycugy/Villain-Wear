@@ -61,6 +61,8 @@ mod player_wear;
 mod player_wear_logic;
 mod model_swap;
 mod lead_inventory;
+mod keep_makeup;
+mod keep_makeup_logic;
 mod tattoo_stack;
 mod kept_look_logic;
 mod target;
@@ -549,6 +551,7 @@ impl NativeMod for VillainWearMod {
         fur_copies::unload();
         skin_tone::unload();
         lead_inventory::unload();
+        keep_makeup::unload();
         tattoo_stack::unload();
         world_freeze::unload();
         preview_copy::unload();

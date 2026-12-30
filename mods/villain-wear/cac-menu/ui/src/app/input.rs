@@ -675,7 +675,7 @@ impl App {
     /// Whether a tab is on the rail: every tab, except Addon unless an add-on is loaded, enabled, and passes its gate.
     pub fn tab_shown(&self, t: Tab) -> bool {
         match t {
-            Tab::Addon => self.addon_visible(),
+            Tab::Addon => self.addon_visible() || self.addon_offer_shown(),
             Tab::Skin => crate::body_panel::skin_enabled() || self.tab == Tab::Skin,
             Tab::Garment => {
                 (cac_core::garment_studio::enabled()
@@ -942,7 +942,33 @@ impl App {
         if self.addon_on != on {
             self.addon_on = on;
             self.addon_changed();
+            if on && self.addon_open_when_on {
+                self.addon_open_when_on = false;
+                self.set_tab(Tab::Addon);
+            }
         }
+    }
+
+    /// The add-on is installed but switched off: its tab stays on the rail, marked off, and a click turns it on.
+    pub fn set_addon_offered(&mut self, offered: bool) {
+        if self.addon_offered != offered {
+            self.addon_offered = offered;
+            if !offered {
+                self.addon_open_when_on = false;
+            }
+        }
+    }
+
+    /// The edited character passes the add-on's gate (adults only), whether or not the content is on.
+    fn addon_gate_ok(&self) -> bool {
+        self.addon_model.is_some_and(|m| {
+            m != 0 && cac_core::addon::gate(m, &self.addon_name, &self.equipped_items().iter().copied().collect::<Vec<_>>()).is_ok()
+        })
+    }
+
+    /// The tab is on the rail only to be switched on: installed, content off, the edited character an adult.
+    pub fn addon_offer_shown(&self) -> bool {
+        self.addon_offered && !self.addon_on && self.addon_gate_ok()
     }
 
     /// The edited character's model name for the add-on gate. Empty = not known.
@@ -1003,6 +1029,12 @@ impl App {
     pub(super) fn set_tab(&mut self, t: Tab) {
         self.rail_pick = None;
         if t == Tab::Addon && !self.addon_visible() {
+            if self.addon_offer_shown() {
+                // installed but off: the click is the switch (Settings > NSFW content turns it off again)
+                cac_core::menu_settings::ui_set(cac_core::menu_settings::NSFW, 1.0);
+                self.addon_open_when_on = true;
+                self.note("NSFW content is on. Turn it off in Settings.", Tone::Good);
+            }
             return;
         }
         if t != self.tab {

@@ -82,7 +82,11 @@ pub const SHOW_GARMENT_STUDIO: usize = 29;
 pub const STUDIO_LIGHTING: usize = 30;
 /// Strip hidden stock NPC tattoos & decals from swapped story characters (Cal, Vicki, etc.); off by default.
 pub const STORY_CLEAN_NPC: usize = 31;
-pub const COUNT: usize = 32;
+/// Lucia's makeup stays on (src/keep_makeup.rs): swimming, sweat, fights, time, the sink, the shower and sleep leave it
+/// alone; the mirror and the salon still change it. On by default; shown on the Makeup tab beside the panel and on
+/// the Settings page.
+pub const KEEP_MAKEUP: usize = 32;
+pub const COUNT: usize = 33;
 /// A lead's fighting moves with the character's body: theirs own, the other lead's, or the character's.
 const MOVES: Kind = Kind::Range { min: 0.0, max: 2.0, step: 1.0, unit: "", labels: &["Own", "Other lead's", "Character's"] };
 const STUDIO_LIGHT_PRESETS: Kind = Kind::Range {
@@ -141,6 +145,7 @@ pub const DEFS: [Def; COUNT] = [
     Def { key: "show_garment_studio", label: "Garment Studio (experimental)", help: "Show the Garment Studio tab on the left rail to import and fit custom 3D garments", kind: Kind::Toggle, default: 0.0 },
     Def { key: "studio_lighting", label: "Studio lighting preset", help: "Time-of-day and studio lamp lighting preset while Wear is open", kind: STUDIO_LIGHT_PRESETS, default: 2.0 },
     Def { key: "story_clean_npc", label: "Clean story NPC", help: "Strip hidden stock tattoos and decals from swapped story characters (Cal, Vicki, etc.)", kind: Kind::Toggle, default: 0.0 },
+    Def { key: "keep_makeup", label: "Keep makeup on", help: "Lucia's makeup stays on until you change it", kind: Kind::Toggle, default: 1.0 },
 ];
 
 /// What a Random look does with one group of categories.

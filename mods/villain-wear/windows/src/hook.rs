@@ -301,6 +301,18 @@ pub struct Patch {
 /// `skippable`, `before` may leave the call out: it sets `Regs::rax` to 0 for the call to be made,
 /// or to the value the caller is to see in its place.
 pub fn redirect_call(site: usize, target: usize, before: Before, skippable: bool, what: &'static str) -> Result<Patch, String> {
+    // `test rax, rax; jz +1; ret`
+    redirect_call_with(site, target, what, if skippable { &[0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3] } else { &[] }, before)
+}
+
+/// [`redirect_call`] for a routine whose 0 return is its own refusal: `before` sets `Regs::rax` to 0 for the call to be
+/// made, or to non-zero to refuse it, and the caller then sees 0.
+pub fn redirect_call_refusing(site: usize, target: usize, before: Before, what: &'static str) -> Result<Patch, String> {
+    // `test rax, rax; jz +3; xor eax, eax; ret`
+    redirect_call_with(site, target, what, &[0x48, 0x85, 0xC0, 0x74, 0x03, 0x31, 0xC0, 0xC3], before)
+}
+
+fn redirect_call_with(site: usize, target: usize, what: &'static str, before_jump: &[u8], before: Before) -> Result<Patch, String> {
     if is_our_code(target) {
         return Err(format!("{what}: the call at {site:#x} already goes to one of our own thunks; not hooked a second time"));
     }
@@ -309,10 +321,8 @@ pub fn redirect_call(site: usize, target: usize, before: Before, skippable: bool
         return Err(format!("{what}: bytes at {site:#x} are {found:02x?}, not a call to {target:#x}"));
     }
     let mut code = before_thunk(before as usize, &[], target);
-    if skippable {
-        let at = code.len() - 14;
-        code.splice(at..at, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]); // test rax, rax; jz +1; ret
-    }
+    let at = code.len() - 14;
+    code.splice(at..at, before_jump.iter().copied());
     let thunk = place(site, &code)?;
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);

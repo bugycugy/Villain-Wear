@@ -451,12 +451,24 @@ impl App {
         self.geo_spare = std::mem::replace(&mut self.geo, g);
     }
 
+    /// The Keep makeup on card (owner 12-30): on the Makeup tab, at the top of the stage with its right edge against the
+    /// panel, so nobody misses it. Not shown while the studio panel or the model browser covers the stage, or when the
+    /// stage is too narrow for it (the Settings page has the option too).
+    pub(crate) fn keep_makeup_rect(&self, centre: Rect) -> Option<Rect> {
+        if self.tab != Tab::Makeup || self.dock_open() {
+            return None;
+        }
+        let w = (centre.w - 2.0 * KEEP_MAKEUP_MARGIN).min(KEEP_MAKEUP_W);
+        (w >= KEEP_MAKEUP_MIN_W).then(|| Rect::new(centre.right() - KEEP_MAKEUP_MARGIN - w, centre.y + KEEP_MAKEUP_MARGIN, w, KEEP_MAKEUP_H))
+    }
+
     pub(super) fn geo_browser(&self, tx: &Text, g: &mut Geo) {
         let x0 = g.panel.x + PAD;
         let iw = g.panel.w - 2.0 * PAD;
         let mut y = g.panel.y + PAD;
         g.search = Rect::new(x0, y, iw, SEARCH_H);
         g.garment_dye_btn = None;
+        g.keep_makeup = self.keep_makeup_rect(g.centre);
         y += SEARCH_H + 12.0;
         // chips: All + categories, every one in view: they wrap onto as many rows as they need (owner 2026-12-10:
         // "display all categories at once, I don't like the left/right scroll")
@@ -1119,6 +1131,9 @@ impl App {
             let tall = |r: &Rect| Rect::new(r.x, r.y - ((48.0 - r.h).max(0.0) / 2.0).min(5.0), r.w, (r.h + 10.0).min(48.0).max(r.h));
             if g.garment_dye_btn.is_some_and(|r| r.contains(x, y)) {
                 return Hit::GarmentDyeBtn;
+            }
+            if g.keep_makeup.is_some_and(|r| r.contains(x, y)) {
+                return Hit::KeepMakeup;
             }
             if self.search_x_rect().is_some_and(|r| r.contains(x, y)) {
                 return Hit::SearchX;

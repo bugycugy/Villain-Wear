@@ -70,6 +70,36 @@ static CLEANED_OUTFITS: AtomicU64 = AtomicU64::new(0);
 static CLEANED_EYES: AtomicU64 = AtomicU64::new(0);
 static SAVE_FAULTS: AtomicU64 = AtomicU64::new(0);
 
+/// A copy of the stored outfits as the last save wrote them, taken on the save thread without a lock or an allocation and
+/// read by the tick (`log_new`): which outfit of each lead is the stored look, and what its header holds. A save that finds
+/// it still being read skips it.
+const SNAP_OUTFITS: usize = 96;
+const SNAP_PIECES: usize = 80;
+const SNAP_IDLE: u32 = 0;
+const SNAP_WRITING: u32 = 1;
+const SNAP_READY: u32 = 2;
+const SNAP_READING: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct SnapOutfit {
+    who: u32,
+    index: u32,
+    /// The 0x30 bytes of the outfit, as 12 words (room, count and the pieces pointer among them).
+    head: [u32; 12],
+    count: u32,
+    pairs: [Pair; SNAP_PIECES],
+}
+
+struct SnapCell(std::cell::UnsafeCell<([SnapOutfit; SNAP_OUTFITS], usize)>);
+// SAFETY: `SNAP_STATE` hands the cell to one side at a time (writer: IDLE -> WRITING -> READY, reader: READY -> READING -> IDLE).
+unsafe impl Sync for SnapCell {}
+
+static SNAP_STATE: AtomicU32 = AtomicU32::new(SNAP_IDLE);
+static SNAP: SnapCell = SnapCell(std::cell::UnsafeCell::new((
+    [SnapOutfit { who: 0, index: 0, head: [0; 12], count: 0, pairs: [Pair { h: 0, v: 0 }; SNAP_PIECES] }; SNAP_OUTFITS],
+    0,
+)));
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pair {
@@ -170,6 +200,9 @@ unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
         return out;
     }
     let mut buf = [Pair::default(); MAX_PIECES];
+    // the copy of what is stored, for the log: only when the last one has been read (no lock: one side at a time)
+    let snap = SNAP_STATE.compare_exchange(SNAP_IDLE, SNAP_WRITING, AcqRel, Acquire).is_ok();
+    let mut snapped = 0usize;
     for r in 0..records {
         let Some(record) = (r as usize).checked_mul(RECORD_STRIDE).and_then(|o| record0.checked_add(o)) else {
             out.odd = true;
@@ -220,6 +253,19 @@ unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
             out.outfits += 1;
             let n = count as usize;
             unsafe { std::ptr::copy_nonoverlapping(pairs as *const Pair, buf.as_mut_ptr(), n) };
+            if snap && snapped < SNAP_OUTFITS && matches!(who, LUCIA_ID | JASON_ID) {
+                // SAFETY: the cell is ours while the state is WRITING; `outfit` was checked to be a readable outfit entry.
+                let slot = unsafe { &mut (*SNAP.0.get()).0[snapped] };
+                slot.who = who;
+                slot.index = k;
+                for (i, w) in slot.head.iter_mut().enumerate() {
+                    *w = unsafe { read_unaligned_at::<u32>(outfit + i * 4) };
+                }
+                let kept = n.min(SNAP_PIECES);
+                slot.count = n as u32;
+                slot.pairs[..kept].copy_from_slice(&buf[..kept]);
+                snapped += 1;
+            }
             let mut found = 0u32;
             for p in &buf[..n] {
                 if is_synthetic_eye(p.h)
@@ -250,6 +296,11 @@ unsafe fn clean_save_copy(self_ptr: usize) -> Cleaned {
             }
             out.ours += found;
         }
+    }
+    if snap {
+        // SAFETY: still WRITING: the cell is ours.
+        unsafe { (*SNAP.0.get()).1 = snapped };
+        SNAP_STATE.store(SNAP_READY, Release);
     }
     out
 }
@@ -414,7 +465,42 @@ static LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64
 
 /// From a tick (never from the save thread, where nothing may be logged): writes what the guard did since the last call, so
 /// a log shows that saves went through it and how many mod-only pieces went back to the stock ones.
+/// Saves dumped to the log this session (the dump is long): the first few only.
+static DUMPS: AtomicU32 = AtomicU32::new(0);
+const DUMPS_MAX: u32 = 2;
+
+/// Writes the copy of the stored outfits the last save took (`SNAP`) to the log, once it is ready, for the first
+/// `DUMPS_MAX` saves of a session. Lead, outfit number, the header words and the pieces of each.
+fn dump_snapshot() {
+    if SNAP_STATE.compare_exchange(SNAP_READY, SNAP_READING, AcqRel, Acquire).is_err() {
+        return;
+    }
+    // SAFETY: READING: the cell is ours until the state goes back to IDLE.
+    let (outfits, n) = unsafe {
+        let cell = &*SNAP.0.get();
+        (cell.0[..cell.1].to_vec(), cell.1)
+    };
+    SNAP_STATE.store(SNAP_IDLE, Release);
+    if DUMPS.fetch_add(1, Relaxed) >= DUMPS_MAX {
+        return;
+    }
+    crate::log(&format!("eye_save_guard: stored outfits as the save took them: {n} of the leads'"));
+    for o in &outfits {
+        let head: Vec<String> = o.head.iter().map(|w| format!("{w:08x}")).collect();
+        let pieces: Vec<String> = o.pairs[..(o.count as usize).min(SNAP_PIECES)].iter().map(|p| format!("{:08x}:{:08x}", p.h, p.v)).collect();
+        crate::log(&format!(
+            "eye_save_guard: stored {} #{} head [{}] {} piece(s): {}",
+            if o.who == LUCIA_ID { "Lucia" } else { "Jason" },
+            o.index,
+            head.join(" "),
+            o.count,
+            pieces.join(" ")
+        ));
+    }
+}
+
 pub(crate) fn log_new() {
+    dump_snapshot();
     let now = stats();
     let now = [now.0, now.1, now.2];
     let before = [LOGGED[0].load(Relaxed), LOGGED[1].load(Relaxed), LOGGED[2].load(Relaxed)];

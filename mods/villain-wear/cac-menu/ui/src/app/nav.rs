@@ -1228,6 +1228,10 @@ impl App {
                 self.face_card_focus = idx;
                 self.activate_face_card(idx);
             }
+            Hit::KeepMakeup => {
+                cac_core::menu_settings::ui_step(cac_core::menu_settings::KEEP_MAKEUP, 1);
+                self.dirty = true;
+            }
             Hit::GarmentDyeBtn => {
                 self.garment_dye_open = !self.garment_dye_open;
                 self.search_focus = false;

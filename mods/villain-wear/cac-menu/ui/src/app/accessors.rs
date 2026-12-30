@@ -240,6 +240,8 @@ impl App {
             mb_state: AppearanceStateView::default(),
             read_protagonist: ModelProtagonist::Unknown,
             addon_on: false,
+            addon_offered: false,
+            addon_open_when_on: false,
             addon_model: None,
             addon_body: None,
             played_body: None,
@@ -812,6 +814,11 @@ impl App {
             StudioBarAction::LightingNext => l.light_next,
         };
         Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    }
+
+    /// Canvas-pixel centre of the Keep makeup on card while it is shown (for tests).
+    pub fn keep_makeup_pos(&self) -> Option<(f32, f32)> {
+        self.geo.keep_makeup.map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
     }
 }
 

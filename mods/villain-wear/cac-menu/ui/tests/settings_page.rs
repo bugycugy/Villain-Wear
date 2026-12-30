@@ -44,10 +44,10 @@ fn settings_is_last_on_the_rail_and_changes_apply_live() {
     assert!(!v0.on(NPC), "furry aggro defaults to off");
     // the general rows above the Furry Settings header: the options outside the Furry and Random look sections
     // that the page shows (NSFW only with the add-on; the Character tab's options are not here), as SettingsPanel::rows;
-    // Experimental sliders is the page's last row; Fur hostility sits in the Furry section
+    // Keep makeup on and Experimental sliders are the page's last rows; Fur hostility sits in the Furry section
     let general = (0..ms::DEFS.len())
         .filter(|i| !(NPC..=ms::WILDLIFE_RADIUS).contains(i) && !(ms::RANDOM_HAIR..=ms::RANDOM_COVERING).contains(i) && *i != ms::RANDOM_ACCESSORIES)
-        .filter(|&i| i != ms::EXPERIMENTAL_SLIDERS && i != ms::SHOW_GARMENT_STUDIO && i != ms::FUR_ANGER)
+        .filter(|&i| i != ms::EXPERIMENTAL_SLIDERS && i != ms::KEEP_MAKEUP && i != ms::SHOW_GARMENT_STUDIO && i != ms::FUR_ANGER)
         .filter(|i| !ms::is_character_option(*i) && (*i != ms::NSFW || cac_core::addon::is_present()))
         .count();
     for _ in 0..general {

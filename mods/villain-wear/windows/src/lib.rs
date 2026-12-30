@@ -89,6 +89,10 @@ mod player_wear_logic;
 mod model_swap;
 #[path = "../../src/lead_inventory.rs"]
 mod lead_inventory;
+#[path = "../../src/keep_makeup.rs"]
+mod keep_makeup;
+#[path = "../../src/keep_makeup_logic.rs"]
+mod keep_makeup_logic;
 #[path = "../../src/tattoo_stack.rs"]
 mod tattoo_stack;
 #[path = "../../src/kept_look_logic.rs"]

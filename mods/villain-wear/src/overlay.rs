@@ -880,6 +880,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             }
             let addon_on = crate::addon_host::is_loaded();
             presenter.app_mut().set_addon(addon_on);
+            // installed but switched off (Settings > NSFW content): the tab stays on the rail, marked off, for a click to turn on
+            presenter.app_mut().set_addon_offered(cac_core::addon::is_present() && !addon_on);
             {
                 static LAST_EXTRA_ANIMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
                 let extra = u8::from(crate::addon_host::unlock_extra_anims());

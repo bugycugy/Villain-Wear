@@ -223,7 +223,7 @@ impl SettingsPanel {
             }
         }
         r.extend((0..DEFS.len())
-            .filter(|i| !is_fur(*i) && !is_random(*i) && *i != ms::EXPERIMENTAL_SLIDERS && *i != ms::SHOW_GARMENT_STUDIO && !ms::is_character_option(*i))
+            .filter(|i| !is_fur(*i) && !is_random(*i) && ![ms::EXPERIMENTAL_SLIDERS, ms::SHOW_GARMENT_STUDIO, ms::KEEP_MAKEUP].contains(i) && !ms::is_character_option(*i))
             .filter(|i| *i != ms::NSFW || cac_core::addon::is_present())
             .map(Row::Opt));
         r.push(Row::Fur);
@@ -234,7 +234,8 @@ impl SettingsPanel {
         if self.random_open {
             r.extend((0..DEFS.len()).filter(|i| is_random(*i)).map(Row::Opt));
         }
-        // last on the page, below the sections
+        // last on the page, below the sections (Keep makeup on is also on the Makeup tab)
+        r.push(Row::Opt(ms::KEEP_MAKEUP));
         r.push(Row::Opt(ms::EXPERIMENTAL_SLIDERS));
         if cac_core::garment_studio::enabled() {
             r.push(Row::Opt(ms::SHOW_GARMENT_STUDIO));

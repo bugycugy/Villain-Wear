@@ -17,6 +17,7 @@ All modules of Villain Wear — including `src/section_cam.rs` — are licensed 
 - Preview copy dressing by outfit collection (`src/coll_dress.rs`): method,
   outfit pool layout, `OUTFIT_REQUEST` routine and collection lock/lookup addresses from **KLVS and Z-ROX** (Modmee,
   GPL-3.0-or-later; `plugin.cpp` `coll_*` / `internal_request` / `apply_request`); native hashes from **VISE** (MIT).
+- Keep makeup on (`src/keep_makeup.rs`, `src/keep_makeup_logic.rs`): the two redirected calls, the routine addresses and their checks, Lucia's record layout, the script frames that tell the everyday scripts from a mission, and the clean-up steps from **Persistent Makeup** by Vausito (MIT, Copyright (c) 2026 Vausito, https://github.com/Vausito/persistent-makeup). Permission is granted, free of charge, to use, copy, modify, merge, publish, distribute, sublicense and sell copies of that software, provided its copyright notice and permission notice are included: the notice is this paragraph. The software is provided "as is", without warranty of any kind.
 - Body control names and groups: **SixNG** (`bodyshape.rs`, holdmysocks, GPL-3.0).
 - Script-thread natives: **VISE** (MIT, Copyright 2026 letilav0): `vise.h` ABI in `src/vise_link.rs`.
 - Wardrobe catalog data, model-change method, peds list: **Kerosene** (MIT, Copyright 2026 ACDevkit and the Kerosene

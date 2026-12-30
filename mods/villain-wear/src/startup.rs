@@ -49,6 +49,8 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     crate::studio_postfx::place_early(game);
     crate::face_sculpt::place_early(game);
     crate::lead_inventory::place_early(game);
+    // Lucia's makeup stays on (keep_makeup.rs); the Makeup tab's toggle turns it off
+    crate::keep_makeup::place_early(game);
     crate::tattoo_stack::place_early(game);
     crate::freeform_tattoo::place_early(game);
     // the testkit's card capture (findings/CI), photo session and test suite; a player build has none

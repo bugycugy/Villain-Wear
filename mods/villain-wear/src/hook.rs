@@ -245,6 +245,16 @@ pub fn redirect_call(
     skippable: bool,
     what: &'static str,
 ) -> Result<Patch, String> {
+    redirect_call_with(site, target, what, |t| before_thunk(before as usize, &[], t, skippable))
+}
+
+/// [`redirect_call`] for a routine whose 0 return is its own refusal: `before` leaves `regs.rax` 0 for the call to go
+/// on, or sets it non-zero to refuse it, and the caller then sees 0 (see [`REFUSE`]).
+pub fn redirect_call_refusing(site: usize, target: usize, before: Before, what: &'static str) -> Result<Patch, String> {
+    redirect_call_with(site, target, what, |t| with_refusal(before_thunk(before as usize, &[], t, false), 0))
+}
+
+fn redirect_call_with(site: usize, target: usize, what: &'static str, thunk_to: impl FnOnce(usize) -> Vec<u8>) -> Result<Patch, String> {
     let mut found = [0u8; 5];
     if !crate::mem::bytes(site, &mut found) {
         return Err(format!("{what}: unreadable at {site:#x}"));
@@ -252,7 +262,7 @@ pub fn redirect_call(
     if !is_call_to(&found, site, target) {
         return Err(format!("{what}: bytes at {site:#x} are {found:02x?}, not call {target:#x}"));
     }
-    let thunk = alloc_sealed(site, &before_thunk(before as usize, &[], target, skippable))?;
+    let thunk = alloc_sealed(site, &thunk_to(target))?;
     let mut new = vec![0xE8];
     new.extend(rel32(site + 5, thunk)?);
     Ok(Patch { at: site, expected: found.to_vec(), new, what })

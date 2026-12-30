@@ -443,6 +443,8 @@ pub enum Hit {
     /// The "x" at the right end of the search box while it holds text: empties the text only.
     SearchX,
     GarmentDyeBtn,
+    /// The Keep makeup on card beside the panel on the Makeup tab.
+    KeepMakeup,
     NewLook,
     None,
     Tab(usize),
@@ -503,6 +505,8 @@ pub struct Geo {
     pub btns: Vec<(Btn, Rect)>,
     pub search: Rect,
     pub garment_dye_btn: Option<Rect>,
+    /// The Keep makeup on card floating beside the panel (Makeup tab only).
+    pub keep_makeup: Option<Rect>,
     pub chips_clip: Rect,
     pub chips: Vec<(usize, Rect)>,
     pub toggles: Vec<Rect>,
@@ -910,6 +914,10 @@ pub struct App {
     read_protagonist: ModelProtagonist,
     /// External add-on toggle, edited character's model key (None = unknown, tab stays hidden), body, and name.
     addon_on: bool,
+    /// The add-on is installed but its content is switched off (Settings > NSFW content): its tab shows on the rail, marked off.
+    addon_offered: bool,
+    /// The tab was clicked while off: it opens once the content is on.
+    addon_open_when_on: bool,
     addon_model: Option<u64>,
     addon_body: Option<Gender>,
     /// The body of the model the lead plays when it is not the lead's own (Random character / model swap): "Fits my
@@ -1027,6 +1035,11 @@ pub(crate) fn card_h(iw: f32, gap: f32, w: f32, wanted: usize) -> f32 {
 const CARD_CHIP_MORE_W: f32 = 44.0;
 /// The browser's search box height and a category chip's text inset (compact UI, owner 12-11: 56 and 18 before).
 pub const SEARCH_H: f32 = 48.0;
+/// The Keep makeup on card on the Makeup tab (owner 12-30): its widest size, narrowest size and gap to the stage's edges.
+pub const KEEP_MAKEUP_W: f32 = 520.0;
+pub const KEEP_MAKEUP_MIN_W: f32 = 400.0;
+pub const KEEP_MAKEUP_H: f32 = 88.0;
+pub const KEEP_MAKEUP_MARGIN: f32 = 16.0;
 /// The narrowest a clothing card gets before the grid keeps one column fewer.
 pub const MIN_CARD_W: f32 = 196.0;
 /// The same at five cards per row, which the player asks for.

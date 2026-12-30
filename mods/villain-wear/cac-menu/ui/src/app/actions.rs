@@ -69,6 +69,16 @@ impl App {
         }
     }
 
+    /// The tab's name on the rail and in its tooltip: the add-on's own, marked "(off)" while its content is switched off.
+    pub fn rail_label(&self, tab: Tab, fallback: &str) -> String {
+        let label = Self::tab_label(tab, fallback);
+        if tab == Tab::Addon && self.addon_offer_shown() {
+            format!("{label} (off)")
+        } else {
+            label
+        }
+    }
+
     /// True while the Fur tab's zone colourway picker panel is open over the card grid.
     pub fn fur_colour_shown(&self) -> bool {
         self.tab == Tab::Fur && self.fur_colour.open_item().is_some()

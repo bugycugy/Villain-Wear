@@ -156,7 +156,7 @@ impl App {
             // the compact rail has no labels: name the tab beside it
             if self.rail_compact() {
                 let r = self.geo.tabs[i];
-                self.tooltip = Some((Self::tab_label(TABS[i].0, TABS[i].1), r.right() + 12.0, r.y + (r.h - 36.0) / 2.0));
+                self.tooltip = Some((self.rail_label(TABS[i].0, TABS[i].1), r.right() + 12.0, r.y + (r.h - 36.0) / 2.0));
             }
         }
         if let Hit::Btn(b) = self.hit {
