@@ -43,6 +43,17 @@ pub fn is_headwear_cat(cat: &str) -> bool {
     matches!(cat, "Hats & Caps" | "Helmets" | "Masks")
 }
 
+/// The accessories a saved look leaves as they are when it holds none of its own kind: 1 head (hats, caps, helmets),
+/// 2 glasses, 3 vest or armour. A look with a piece of a kind replaces the worn ones of that kind.
+pub fn accessory_group(cat: &str) -> Option<u8> {
+    match cat {
+        "Hats & Caps" | "Helmets" => Some(1),
+        "Glasses" => Some(2),
+        "Vests & Gilets" | "Body Armor" => Some(3),
+        _ => None,
+    }
+}
+
 /// Forgets what the previous lead taught this session (the lead's own hairstyle and the clothes the title left off):
 /// a different lead model or a save load starts clean.
 pub fn reset_lead_session() {

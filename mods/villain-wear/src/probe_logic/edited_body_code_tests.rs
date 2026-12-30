@@ -494,6 +494,53 @@ fn takeover_apply_look_preserves_current_model_anatomy_and_applies_look_outfit_h
 }
 
 #[test]
+fn a_look_keeps_the_worn_hats_glasses_and_vests_it_has_none_of() {
+    const SHIRT: u32 = 0xC0DE_0001;
+    const NEW_SHIRT: u32 = 0xC0DE_0002;
+    const CAP: u32 = 0xC0DE_0010;
+    const LOOK_CAP: u32 = 0xC0DE_0011;
+    const GLASSES: u32 = 0xC0DE_0020;
+    const VEST: u32 = 0xC0DE_0030;
+    const SHOES: u32 = 0xC0DE_0040;
+    const LOOK_SHOES: u32 = 0xC0DE_0041;
+    let cat = |i: u32| match i {
+        SHIRT | NEW_SHIRT => Some("Shirts".to_string()),
+        CAP | LOOK_CAP => Some("Hats & Caps".to_string()),
+        GLASSES => Some("Glasses".to_string()),
+        VEST => Some("Vests & Gilets".to_string()),
+        SHOES | LOOK_SHOES => Some("Shoes".to_string()),
+        _ => None,
+    };
+    let mut t = Takeover::new(Vec::new(), 5, 5);
+    t.target = Some((0x1000, 1));
+    t.baseline = vec![SHIRT, CAP, GLASSES, VEST, SHOES];
+    t.start = t.baseline.clone();
+    t.set_catalog(Box::new(cat));
+    let mut noop = |_: &str, _: &[(&str, String)]| {};
+    if let Ok(mut q) = APPLIED_LOOKS.lock() {
+        q.clear();
+    }
+    // a look with its own cap and shoes, and no glasses or vest
+    push_apply_look(vec![NEW_SHIRT, LOOK_CAP, LOOK_SHOES], Vec::new(), Vec::new());
+    let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+    t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+    assert!(t.baseline().contains(&GLASSES), "the glasses stay: the look has none");
+    assert!(t.baseline().contains(&VEST), "the vest stays: the look has none");
+    assert!(t.baseline().contains(&LOOK_CAP) && !t.baseline().contains(&CAP), "the look's cap replaces the worn one");
+    assert!(t.baseline().contains(&NEW_SHIRT) && !t.baseline().contains(&SHIRT));
+    assert!(t.baseline().contains(&LOOK_SHOES) && !t.baseline().contains(&SHOES), "other clothes are replaced as before");
+
+    // a look with glasses of its own replaces the worn glasses
+    const LOOK_GLASSES: u32 = 0xC0DE_0021;
+    t.set_catalog(Box::new(move |i| if i == LOOK_GLASSES { Some("Glasses".to_string()) } else { cat(i) }));
+    t.baseline = vec![SHIRT, GLASSES];
+    push_apply_look(vec![NEW_SHIRT, LOOK_GLASSES], Vec::new(), Vec::new());
+    let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+    t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+    assert!(t.baseline().contains(&LOOK_GLASSES) && !t.baseline().contains(&GLASSES));
+}
+
+#[test]
 fn a_look_saved_without_a_head_or_body_leaves_the_leads_skin_on() {
     // Lucia's pieces as `story_body_logic` lists them: head, upper, lower, her eyes, and body parts that go beside them
     const HEAD: u32 = 0x144e_6ee3;

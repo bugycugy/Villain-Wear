@@ -85,6 +85,13 @@ const OTHER_HEAD_MAX: usize = 60_000;
 /// Collecting both `HEAD_SLOT` and `FACE_SLOT` ensures swapped NPC heads are found for face sculpting.
 const HEAD_SLOT: u32 = 0x378a_d10c;
 const FACE_SLOT: u32 = 0xea24_b45e;
+/// Every slot a head piece has (the stock one and the two other characters' heads use; as `face_swap`).
+const HEAD_SLOTS: [u32; 3] = [HEAD_SLOT, 0xc43c_d230, 0x6132_6bc9];
+/// An appearance piece is 80 bytes: up to three model pointers 24 bytes apart, the lowest detail first (Lucia's head:
+/// 599, 2958 and 8983 vertices; Modmee 0.43.7 `facemesh.inc`). The head the sliders shape is the last, most detailed one.
+const PIECE_BYTES: usize = 80;
+const LOD_BYTES: usize = 24;
+const LODS: usize = 3;
 
 /// Walks `roots` up to `max_levels` pointer hops until `match_ptr` returns `Some`, respecting `max_seen` and `deadline`.
 fn walk_roots_until_budgeted<T>(
@@ -171,12 +178,34 @@ struct PedPieces {
     face_roots: Vec<usize>,
 }
 
+/// The model pointers of piece `e` in `raw_el` (80 bytes a piece), the most detailed first, without any that is not a
+/// pointer and without repeats.
+fn piece_models(raw_el: &[u8], e: usize) -> Vec<usize> {
+    let mut models: Vec<usize> = Vec::with_capacity(LODS);
+    for l in (0..LODS).rev() {
+        let off = e * PIECE_BYTES + l * LOD_BYTES;
+        let Some(bytes) = raw_el.get(off..off + 8) else { continue };
+        let model = usize::from_le_bytes(bytes.try_into().unwrap());
+        if plain_ptr(model) && !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    models
+}
+
 impl PedPieces {
-    fn lod0_roots(&self) -> Vec<usize> {
-        let mut all = Vec::with_capacity(self.cnt);
-        for e in 0..self.cnt {
-            let off = e * 80;
-            all.push(usize::from_le_bytes(self.raw_el[off..off + 8].try_into().unwrap()));
+    /// The model pointers of every piece, the most detailed level of all of them first.
+    fn all_roots(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = Vec::with_capacity(self.cnt * LODS);
+        for l in (0..LODS).rev() {
+            for e in 0..self.cnt {
+                let off = e * PIECE_BYTES + l * LOD_BYTES;
+                let Some(bytes) = self.raw_el.get(off..off + 8) else { continue };
+                let model = usize::from_le_bytes(bytes.try_into().unwrap());
+                if plain_ptr(model) && !all.contains(&model) {
+                    all.push(model);
+                }
+            }
         }
         all
     }
@@ -210,15 +239,17 @@ fn read_ped_pieces(ped: usize) -> Option<PedPieces> {
     if list_cnt > 0 && list_cnt <= 64 && plain_ptr(list_ptr) {
         for e in 0..cnt.min(list_cnt) {
             let slot = mem::u32(list_ptr + e * 0x110 + 0x1c);
-            if slot == Some(HEAD_SLOT) {
-                let model = usize::from_le_bytes(raw_el[e * 80..e * 80 + 8].try_into().unwrap());
-                if !face_roots.contains(&model) {
-                    face_roots.push(model);
+            if slot.is_some_and(|s| HEAD_SLOTS.contains(&s)) {
+                for model in piece_models(&raw_el, e) {
+                    if !face_roots.contains(&model) {
+                        face_roots.push(model);
+                    }
                 }
             } else if slot == Some(FACE_SLOT) {
-                let model = usize::from_le_bytes(raw_el[e * 80..e * 80 + 8].try_into().unwrap());
-                if !eye_roots.contains(&model) {
-                    eye_roots.push(model);
+                for model in piece_models(&raw_el, e) {
+                    if !eye_roots.contains(&model) {
+                        eye_roots.push(model);
+                    }
                 }
             }
         }
@@ -231,8 +262,9 @@ fn read_ped_pieces(ped: usize) -> Option<PedPieces> {
     Some(PedPieces { raw_el, cnt, face_roots })
 }
 
-/// Walks `ped`'s appearance piece models (searching only `FACE_SLOT` pieces when present, falling back to
-/// `lod0_roots()` only when `face_roots` is empty) to find its LOD0 head vertex blob.
+/// Walks `ped`'s appearance piece models to find its LOD0 head vertex blob: the head pieces' models first (every level of
+/// detail, the most detailed first: the blob is the last of the three), for another character's head the most head-like
+/// blob of those, and only then every piece's models (a head the slot list does not name).
 /// Uses `mem::is_readable` directly when running under the PengVIn host (avoiding synchronous `/proc/self/maps` stalls).
 fn find_ped_head_blob(ped: usize) -> Option<(usize, HeadHeader)> {
     let pieces = read_ped_pieces(ped)?;
@@ -256,10 +288,13 @@ fn find_ped_head_blob(ped: usize) -> Option<(usize, HeadHeader)> {
             }
             None::<()>
         });
-        return best;
+        if best.is_some() {
+            return best;
+        }
     }
+    // the slot list may not name the head (or is not readable): a lead's own head is found among all the pieces
     let dl2 = Some(Instant::now() + FIND_PASS_BUDGET);
-    walk_roots_until_budgeted(&pieces.lod0_roots(), 2, FIND_WALK_MAX_SEEN, dl2, &readable, check).0
+    walk_roots_until_budgeted(&pieces.all_roots(), 2, FIND_WALK_MAX_SEEN, dl2, &readable, check).0
 }
 
 /// Checks whether `ped` reaches `target_head` through its `FACE_SLOT` model, memoizing per-root results in
@@ -1066,6 +1101,46 @@ mod tests {
     use super::*;
 
     static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `pieces` pieces of 80 bytes, each with up to three model pointers (lowest detail first; 0: none).
+    fn piece_bytes(models: &[[usize; 3]]) -> Vec<u8> {
+        let mut raw = vec![0u8; models.len() * PIECE_BYTES];
+        for (e, m) in models.iter().enumerate() {
+            for (l, &p) in m.iter().enumerate() {
+                let off = e * PIECE_BYTES + l * LOD_BYTES;
+                raw[off..off + 8].copy_from_slice(&p.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn a_piece_gives_its_most_detailed_model_first() {
+        // Lucia's head: 599, 2958 and 8983 vertices, in that order in memory; the 8983 one is the one shaped
+        let raw = piece_bytes(&[[0x1000_0000, 0x2000_0000, 0x3000_0000]]);
+        assert_eq!(piece_models(&raw, 0), vec![0x3000_0000, 0x2000_0000, 0x1000_0000]);
+    }
+
+    #[test]
+    fn a_piece_skips_what_is_not_a_pointer_and_what_repeats() {
+        let raw = piece_bytes(&[[0x1000_0000, 0, 0x1000_0000], [0x1000_0008, 5, 0x2000_0000]]);
+        assert_eq!(piece_models(&raw, 0), vec![0x1000_0000]);
+        assert_eq!(piece_models(&raw, 1), vec![0x2000_0000, 0x1000_0008]);
+        assert!(piece_models(&raw, 2).is_empty(), "a piece past the end has none");
+    }
+
+    #[test]
+    fn every_piece_is_searched_most_detailed_level_first() {
+        let raw = piece_bytes(&[[0x10_0000, 0x20_0000, 0x30_0000], [0x40_0000, 0x50_0000, 0x60_0000]]);
+        let pieces = PedPieces { raw_el: raw, cnt: 2, face_roots: Vec::new() };
+        assert_eq!(pieces.all_roots(), vec![0x30_0000, 0x60_0000, 0x20_0000, 0x50_0000, 0x10_0000, 0x40_0000]);
+    }
+
+    #[test]
+    fn the_head_slots_are_the_ones_face_swap_knows() {
+        assert!(HEAD_SLOTS.contains(&crate::face_swap::P_HEAD));
+        assert_eq!(HEAD_SLOTS.len(), 3);
+    }
 
     struct FakeBlob {
         _buf: Vec<u8>,

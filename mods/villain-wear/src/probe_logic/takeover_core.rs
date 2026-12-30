@@ -683,6 +683,10 @@ impl Takeover {
                 let is_beard_piece = |item: u32| {
                     self.known_cat(item).is_some_and(|c| matches!(c.as_str(), "Facial Hair" | "Facial Hair & Brow Color"))
                 };
+                // worn hats, glasses and vests stay when the look has none of their kind (they are not part of the saved
+                // outfit's body or groom, and the title's own wardrobe puts them on after it)
+                let accessory_of = |item: u32| self.known_cat(item).and_then(|c| accessory_group(&c));
+                let look_accessories: Vec<u8> = items.iter().filter_map(|&i| accessory_of(i)).collect();
                 let look_has_eye = items.iter().any(|&i| is_eye_piece(i));
                 let look_has_hair = items.iter().any(|&i| is_hair_piece(i));
                 let look_has_beard = items.iter().any(|&i| is_beard_piece(i));
@@ -698,7 +702,8 @@ impl Takeover {
                     let preserve_groom = (is_eye && !look_has_eye)
                         || (is_hair_piece(b) && !look_has_hair)
                         || (is_beard_piece(b) && !look_has_beard);
-                    if !is_model_anatomy && !preserve_groom {
+                    let keep_accessory = accessory_of(b).is_some_and(|g| !look_accessories.contains(&g));
+                    if !is_model_anatomy && !preserve_groom && !keep_accessory {
                         continue;
                     }
                     // (also a lead's own body, or one of the same place, under another character's whole one)
