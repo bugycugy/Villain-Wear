@@ -103,6 +103,22 @@ pub(super) fn underwear_on_chest(name: &str) -> bool {
     name.contains("Bra") && !name.contains("Underwear")
 }
 
+/// The whole modesty guard (underwear under a bare chest or hips, covering what a strip or a replaced garment leaves
+/// bare, learning which clothes the title leaves off) is off while NSFWear is installed, whether or not its content is
+/// switched on (owner 12-30): with the add-on the player decides how much is shown.
+pub fn modesty_off() -> bool {
+    cac_core::addon::is_present()
+}
+
+/// Whether a dress of the player from `source` (`player_wear::base_look`) gets the underwear of [`modest`]: only a look
+/// the menu or a stored outfit chose. What the player already wears (`live_worn`: the kept look put back, a hair or eye
+/// fix, a face swap late-apply, the dress after a wheel pick of a hat or glasses) and an `undress` are put on as they
+/// are: a piece the player took off in the wardrobe, or an outfit of another mod's the catalog does not know, never
+/// brings the underwear back (margin 12-30).
+pub fn covers_source(source: &str) -> bool {
+    !matches!(source, "live_worn" | "undress")
+}
+
 /// A part of the body no piece of the look covers gets underwear (owner 12-16: "they should never be fully bare"). The
 /// look's own clothes are trusted: a top or bottom is never doubled with ours, since ours could take its slot and win
 /// (owner 12-16: Wear gave Lucia the bra instead of her tank top). A piece that does not draw on this body
@@ -110,7 +126,7 @@ pub(super) fn underwear_on_chest(name: &str) -> bool {
 /// since it would take the underwear's slot and draw nothing. `info` answers an item's (category, name).
 /// Unknown body: as female. Never with the add-on (NSFWear) installed.
 pub fn modest(look: &mut Vec<u32>, male: bool, undrawn: &dyn Fn(u32) -> bool, info: &dyn Fn(u32) -> Option<(String, String)>) {
-    if cac_core::addon::is_loaded() {
+    if modesty_off() {
         return;
     }
     look.retain(|i| !undrawn(*i));

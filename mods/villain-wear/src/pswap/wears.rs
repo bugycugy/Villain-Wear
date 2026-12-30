@@ -2251,14 +2251,25 @@ unsafe fn outfit_entered_inner(regs: *mut Regs) {
         KEPT_STATE.store(0, Release);
     }
     let wearing = lead.wearing();
+    // a made look of the title's change (a hat, a wardrobe outfit) waits for its files: queued in `note_handed`
+    let mut held = false;
     if !crate::player_wear::busy_on(lead.index) {
         let look = lead.worn(regs.rdx);
         note_handed(regs, look);
         match look {
             // Do not overwrite `regs.rdx` with a wardrobe-made look that is not yet resident / accepted by the title;
-            // `note_handed` above already queued it for `handed_tick` retry once resident.
+            // `note_handed` above already queued it for `handed_tick` retry once resident. Meanwhile the look worn
+            // goes on in place of the title's plain outfit when the title takes it (Silva 12-30: the cap and glasses
+            // left for seconds), and nothing else queues a look in place of the made one (`held`, below).
             Some(look) if is_wardrobe_made(look) && !title_takes(regs, look as usize) => {
-                wears_said(lead, "made look not resident for title dress (queued for HANDED retry)", regs.rdx, regs.rcx, regs.ret);
+                held = regs.rcx == local_player();
+                let worn = lead.look_ptr();
+                if held && worn != 0 && worn as u64 != look && title_takes(regs, worn) {
+                    wears_said(lead, "made look not resident for title dress: the worn look goes on until it is", regs.rdx, regs.rcx, regs.ret);
+                    regs.rdx = worn as u64;
+                } else {
+                    wears_said(lead, "made look not resident for title dress (queued for HANDED retry)", regs.rdx, regs.rcx, regs.ret);
+                }
             }
             Some(look) => {
                 let look = if regs.rcx == local_player() { look } else { lead.in_time(look) };
@@ -2279,6 +2290,11 @@ unsafe fn outfit_entered_inner(regs: *mut Regs) {
     let own_dress = HANDING.load(Relaxed);
     if !wearing && !own_dress && !crate::player_wear::busy_on(lead.index) {
         dress_gate(regs);
+    }
+    // the face of a look made from the worn character is right already: a face fix of the title's plain outfit would take
+    // the made look's place in the queue (`HANDED`) and the plain outfit would be what is left once its files are in
+    if held {
+        return;
     }
     // Cutscene eyes (owner 12-13) + Lead-scope player eyes: swap the vanilla eye item for the private eye child
     // on cutscene/pause clones of the player's model AND on the local player whenever Protagonist Swap is dressing

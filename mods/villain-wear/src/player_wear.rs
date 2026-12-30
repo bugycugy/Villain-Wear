@@ -2408,9 +2408,10 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
             (whom == Who::Player && own != 0).then_some(own)
         });
     // never worn nude (owner 12-16): underwear for an uncovered chest or hips, as on the preview copy. Only on the live
-    // look: the wardrobe plan and the worn base keep the look as chosen. Uses `covered_for` with `j.who`'s actual
+    // look the menu or a stored outfit chose (`pl::covers_source`): the wardrobe plan, the worn base and what the player
+    // already wears keep the look as it is. Uses `covered_for` with `j.who`'s actual
     // resolved model/gender/catalog/hair so closed-menu dresses never read stale menu globals.
-    let shown = if source == "undress" {
+    let shown = if !pl::covers_source(source) {
         look.clone()
     } else {
         crate::coll_dress::covered_for(&look, target_model, male, foreign_catalog, lead_hair)
@@ -2956,8 +2957,13 @@ fn finish(j: &mut Job, live: bool) -> bool {
         if let Ok(mut g) = LAST_HAIR_COL.lock() {
             *g = None;
         }
-        // worn over an appearance (Lucia as Vicki): kept, so the look comes back with these clothes (appearance.rs)
-        crate::appearance::note_worn(&j.pairs);
+        // worn over an appearance (Lucia as Vicki): kept, so the look comes back with these clothes (appearance.rs).
+        // Only what the owner put on: a dress of what is worn already (`from_live`: the kept look or a hair fix put back
+        // after a title dress) holds the title's own outfit right after a hat or glasses pick, and recording that as the
+        // owner's look made the hat, glasses and saved outfit forgotten (Silva 12-30).
+        if !j.from_live {
+            crate::appearance::note_worn(&j.pairs);
+        }
         // Only a genuine user Wear arms dress_gate, with what the ped ACTUALLY wore before (`j.before_worn`, NOT the
         // entire owned wardrobe `j.before`) and the active story outfit. Restore, Full reset and Undress clear it;
         // background load-time dresses (`from_live`: hairstyle/eye/kept) never arm it.

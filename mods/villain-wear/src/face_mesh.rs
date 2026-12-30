@@ -29,6 +29,9 @@ const QUIET_MS: u64 = 8_000;
 const SWITCH_QUIET_MS: u64 = 2_000;
 const TICK_GAP_MS: u64 = 1_000;
 const SHARED_CHECK_MS: u64 = 2_500;
+/// A ped on the same head as the played character only pauses the sculpt while it is within this many metres: farther
+/// off it is drawn from a lower level of detail, and it is looked at again at the next shared check.
+const SHARED_HEAD_REACH_M: f32 = 40.0;
 const SHARE_WALK_MAX_SEEN: usize = 512;
 const SHARE_BUDGET: Duration = Duration::from_millis(3);
 const FIND_PASS_BUDGET: Duration = Duration::from_millis(8);
@@ -675,6 +678,22 @@ fn shared_head_candidates(
         .collect()
 }
 
+/// A ped's world position from its packed position (`ped+0x70`), `None` when it cannot be read.
+fn ped_position(ped: usize) -> Option<[f32; 3]> {
+    let mut b = [0u8; 16];
+    if ped < 0x1_0000 || !crate::mem::bytes(ped + 0x70, &mut b) {
+        return None;
+    }
+    cac_core::decode_position(&b)
+}
+
+/// Whether a ped at `other` is within `reach_m` of the one at `anchor`; a position that is not known counts as near.
+fn within_reach(anchor: Option<[f32; 3]>, other: Option<[f32; 3]>, reach_m: f32) -> bool {
+    let (Some(a), Some(o)) = (anchor, other) else { return true };
+    let d2 = (a[0] - o[0]).powi(2) + (a[1] - o[1]).powi(2) + (a[2] - o[2]).powi(2);
+    d2 <= reach_m * reach_m
+}
+
 fn head_is_shared(
     st: &mut State,
     base: usize,
@@ -716,6 +735,9 @@ fn head_is_shared(
         allow_lead_clones,
         crate::preview_copy::is_our_ped,
     );
+    let anchor = ped_position(if player_ped != 0 { player_ped } else { target_ped });
+    let candidates: Vec<(usize, u64)> =
+        candidates.into_iter().filter(|&(p, _)| within_reach(anchor, ped_position(p), SHARED_HEAD_REACH_M)).collect();
     let mut incomplete = false;
     let shared_with: Option<u64> = if candidates.is_empty() {
         None
@@ -1105,6 +1127,23 @@ pub fn unload() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_ped_within_reach_or_of_unknown_position_pauses_the_sculpt() {
+        let me = Some([100.0, 200.0, 5.0]);
+        for (other, near) in [
+            (Some([100.0, 200.0, 5.0]), true),
+            (Some([130.0, 200.0, 5.0]), true),
+            (Some([140.0, 200.0, 5.0]), true),
+            (Some([141.0, 200.0, 5.0]), false),
+            (Some([100.0 + 30.0, 200.0 + 30.0, 5.0]), false),
+            (Some([100.0, 200.0, 50.0]), false),
+            (None, true),
+        ] {
+            assert_eq!(within_reach(me, other, SHARED_HEAD_REACH_M), near, "{other:?}");
+        }
+        assert!(within_reach(None, Some([9_000.0, 0.0, 0.0]), SHARED_HEAD_REACH_M), "an unknown anchor never frees a ped");
+    }
+
     use super::*;
 
     static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());

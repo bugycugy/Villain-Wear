@@ -113,3 +113,10 @@ fn new_pieces_dropped_or_moved_last() {
     assert_eq!(minus, vec![(1, 11), (2, 20), (3, 30)]);
     assert_eq!(last, vec![(1, 11), (2, 20), (3, 30), (9, 90), (8, 80)]);
 }
+
+#[test]
+fn what_the_player_already_wears_never_gets_the_underwear_back() {
+    for (source, covered) in [("live_worn", false), ("undress", false), ("takeover_base", true), ("start_outfit", true), ("copy_worn", true)] {
+        assert_eq!(super::covers_source(source), covered, "{source}");
+    }
+}

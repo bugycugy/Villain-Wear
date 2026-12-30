@@ -405,7 +405,7 @@ pub(crate) fn covered_for(look: &[u32], body_model: u64, male: bool, foreign_cat
     // own top out of its slot (owner 12-16). Only once the title left pieces of its outfit off (`under_npc`) does it
     // get the underwear, under everything.
     if foreign_catalog {
-        if under_npc(false) && !cac_core::addon::is_loaded() {
+        if under_npc(false) && !pl::modesty_off() {
             let (bra, briefs, boxers) = pl::MODEST_FALLBACK;
             let under: &[u32] = if male { &[boxers] } else { &[bra, briefs] };
             for &u in under.iter().rev() {

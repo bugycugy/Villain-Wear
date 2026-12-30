@@ -195,7 +195,7 @@ impl Takeover {
         // worn (`single_step`), and a pick the title does not draw leaves it on (`step_coll`)
         // a piece that shows nudity (cac_core::bare) needs the modesty guard's underwear, which only the whole
         // `collection` post adds (coll_dress::covered): a single swap would show it bare (owner 12-17)
-        if !cac_core::addon::is_loaded() && look.iter().any(|i| cac_core::bare::shows_nudity(*i)) {
+        if !modesty_off() && look.iter().any(|i| cac_core::bare::shows_nudity(*i)) {
             return Err("bare_cover".into());
         }
         if let Some(why) = self.whole_next.take() {
@@ -269,7 +269,7 @@ impl Takeover {
         let mut comp = self.compose(item, true, s.mtype, dress);
         if let (None, Some(off)) = (item, self.preview_off) {
             comp.look.retain(|i| *i != off); // a hovered worn chip (PreviewOff)
-            if !addon_tab_on() && !cac_core::addon::is_loaded() {
+            if !addon_tab_on() && !modesty_off() {
                 let off_covered = self
                     .known_cat(off)
                     .as_deref()
@@ -305,7 +305,7 @@ impl Takeover {
         let Composed { mut look, replaced, stripped } = comp;
         // the newest piece takes its game slot from older ones before the dress (owner 12-17: a Random jacket over
         // coveralls left her bare): the modesty guard then sees what will really be worn and covers it in the same dress
-        if !cac_core::addon::is_loaded() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
+        if !modesty_off() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
             let mtype = s.mtype;
             let newest = std::mem::take(&mut self.newest_on);
             if !newest.is_empty() {
@@ -525,7 +525,7 @@ impl Takeover {
                 );
                 self.coll_check = None;
                 // a character's own outfit the title left pieces off: their underwear from now on, so never bare (owner 12-16)
-                if !missing.is_empty() && crate::model_swap::foreign_catalog() && !cac_core::addon::is_loaded() && !crate::capture::is_on() && crate::coll_dress::under_npc(true) {
+                if !missing.is_empty() && crate::model_swap::foreign_catalog() && !modesty_off() && !crate::capture::is_on() && crate::coll_dress::under_npc(true) {
                     log("takeover_npc_underwear", &[("missing", item_list(&missing[..missing.len().min(6)]))]);
                     return self.coll_post(now, shown.map(|(i, _)| i), Post::Whole("npc_underwear"), s, dress, log);
                 }
@@ -533,7 +533,7 @@ impl Takeover {
                 // body: Random leaves it out until it is picked again; its card is never hidden (owner 12-23) (owner 12-17: "remove known bad items from random").
                 // Older base pieces never are (owner 12-17: banned shorts stayed off after the menu reopened); pieces that
                 // lost their slot to a newer one already left the look before the dress (`slot_losers`)
-                if !cac_core::addon::is_loaded() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
+                if !modesty_off() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
                     let bad: Vec<u32> = missing.iter().copied().filter(|i| self.checked_new.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
                     if note_undrawn_cover(&bad) {
                         log("takeover_new_undrawn", &[("items", item_list(&bad))]);
@@ -542,7 +542,7 @@ impl Takeover {
                 // base clothes the title left off (slot unknown before the dress, or refused) leave the base and the look
                 // goes on again, so the underwear covers what they left bare. Never a session ban: the same piece is
                 // worn again whenever it is picked (owner 12-17: banned shorts stayed off after the menu reopened)
-                if !cac_core::addon::is_loaded() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
+                if !modesty_off() && !crate::capture::is_on() && !crate::model_swap::foreign_catalog() {
                     let bare: Vec<u32> = missing.iter().copied().filter(|i| self.baseline.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
                     if !bare.is_empty() {
                         self.baseline.retain(|i| !bare.contains(i));

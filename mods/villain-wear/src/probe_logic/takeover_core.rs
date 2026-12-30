@@ -245,7 +245,7 @@ impl Takeover {
             }
         }
         // a strip (or replacing a covering garment) never leaves the character unclothed (except with NSFWear active)
-        if !addon_tab_on() && !cac_core::addon::is_loaded() {
+        if !addon_tab_on() && !modesty_off() {
             let body = edited_body();
             let pc = item.and_then(|i| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i)));
             cover_bare(&mut c, pc.as_deref(), body, &mut |i| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i)));
@@ -768,7 +768,7 @@ impl Takeover {
                     let removed_cover = removed_cat.as_deref().is_some_and(|k| {
                         LOWER_COVER.contains(&k) || UPPER_COVER.contains(&k) || ONE_PIECE.contains(&k)
                     }) || matches!(item, PARLOR_BRIEF_F | PARLOR_BRIEF_M | PARLOR_BRA);
-                    if removed_cover && !addon_tab_on() && !cac_core::addon::is_loaded() {
+                    if removed_cover && !addon_tab_on() && !modesty_off() {
                         cover_bare_pieces(&mut b, edited_body(), &mut |i| self.known_cat(i));
                     }
                     let removed_mask = cac_core::styles::HAIR_HIDING_ITEMS.contains(&crate::add_items_logic::fur_card_of(item));
@@ -981,7 +981,7 @@ impl Takeover {
                     || replaced.iter().any(|&i| {
                         self.known_cat(i).as_deref().is_some_and(|k| UPPER_COVER.contains(&k) || LOWER_COVER.contains(&k))
                     });
-                if replaced_cover && !cac_core::addon::is_loaded() {
+                if replaced_cover && !modesty_off() {
                     cover_bare_pieces(&mut base, edited_body(), &mut |i| self.known_cat(i));
                 }
             }
