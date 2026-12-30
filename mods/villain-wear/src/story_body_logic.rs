@@ -195,6 +195,12 @@ fn baked_body(item: u32) -> bool {
     HEADS.binary_search(&item).is_ok() || BODY_UPPER.binary_search(&item).is_ok() || BODY_LOWER.binary_search(&item).is_ok()
 }
 
+/// The item is a head, an upper or a lower body: the pieces that carry a character's skin. Not the eyes, nor the parts of the
+/// body (hands, feet, nails, teeth) that go beside them.
+pub fn brings_head_or_body(item: u32) -> bool {
+    baked_body(item) || matches!(place(item), Place::Head | Place::Upper | Place::Lower)
+}
+
 fn essential(p: Place) -> bool {
     matches!(p, Place::Face | Place::Head | Place::Upper | Place::Lower)
 }

@@ -494,6 +494,55 @@ fn takeover_apply_look_preserves_current_model_anatomy_and_applies_look_outfit_h
 }
 
 #[test]
+fn a_look_saved_without_a_head_or_body_leaves_the_leads_skin_on() {
+    // Lucia's pieces as `story_body_logic` lists them: head, upper, lower, her eyes, and body parts that go beside them
+    const HEAD: u32 = 0x144e_6ee3;
+    const UPPER: u32 = 0x492e_ee75;
+    const LOWER: u32 = 0x07d2_7af3;
+    const EYES: u32 = 0x9b09_8d4e;
+    const HANDS: u32 = 0x343c_3d48;
+    const NAILS: u32 = 0x2e50_b2e8;
+    const SHIRT: u32 = 0xC0DE_0001;
+    const NEW_SHIRT: u32 = 0xC0DE_0002;
+    let mut t = Takeover::new(Vec::new(), 5, 5);
+    t.target = Some((0x1000, 1));
+    t.target_key = cac_core::LUCIA_KEY;
+    t.baseline = vec![HEAD, UPPER, LOWER, EYES, HANDS, SHIRT];
+    t.start = t.baseline.clone();
+    t.set_catalog(Box::new(|i| matches!(i, SHIRT | NEW_SHIRT).then(|| "Shirts".to_string())));
+    let mut noop = |_: &str, _: &[(&str, String)]| {};
+    let own = vec![HEAD, UPPER, LOWER, EYES, HANDS, NAILS];
+    if let Ok(mut q) = APPLIED_LOOKS.lock() {
+        q.clear();
+    }
+    // saved by 0.2.1: the clothes and the parts beside the body, no head, torso or legs
+    push_apply_look(vec![HANDS, NAILS, NEW_SHIRT], Vec::new(), own.clone());
+    let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+    t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+    for skin in [HEAD, UPPER, LOWER] {
+        assert!(t.baseline().contains(&skin), "{skin:08x} stays: the look has none of its own");
+    }
+    assert!(t.baseline().contains(&NEW_SHIRT) && !t.baseline().contains(&SHIRT));
+    assert!(t.baseline().contains(&NAILS));
+
+    // Lucia playing as another character: `own` is theirs, not hers, so the rule does not apply and nothing changes
+    t.baseline = vec![HEAD, UPPER, LOWER, EYES, HANDS, SHIRT];
+    push_apply_look(vec![HANDS, NAILS, NEW_SHIRT], Vec::new(), vec![HANDS, NAILS]);
+    let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+    t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+    assert!(!t.baseline().contains(&HEAD), "as before: the swapped character's look is a whole body");
+
+    // a look that does bring them still takes the worn ones off (no body of two heads)
+    t.baseline = vec![HEAD, UPPER, LOWER, EYES, HANDS, SHIRT];
+    push_apply_look(vec![HEAD, UPPER, LOWER, HANDS, NAILS, NEW_SHIRT], Vec::new(), own);
+    let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
+    t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+    for skin in [HEAD, UPPER, LOWER] {
+        assert_eq!(t.baseline().iter().filter(|&&i| i == skin).count(), 1, "{skin:08x} once");
+    }
+}
+
+#[test]
 fn sfw_cover_barriers_protect_bare_looks_without_clashing_with_fursuits() {
     const TOP: u32 = 0x1111_0001;
     const PANTS: u32 = 0x1111_0002;

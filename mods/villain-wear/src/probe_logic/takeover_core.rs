@@ -662,6 +662,19 @@ impl Takeover {
                             || (self.catalog.is_some() && self.known_cat(i).is_none() && !is_eye)
                             || (crate::story_body_logic::is_anatomy(i) && !is_eye))
                 });
+                // A look an older version saved holds the lead's body parts beside the head (hands, feet, nails) but never
+                // the head, torso or legs: it brings no body of its own, so the one worn stays and is not taken off for it
+                // (a Lucia or Jason without skin otherwise). Only on the lead as themself: when they play as another
+                // character (Protagonist Swap, a model change) `own` is that character's and nothing here changes.
+                let lead_head = match self.target_key {
+                    cac_core::LUCIA_KEY => Some(cac_core::faces::LUCIA_HEAD),
+                    cac_core::JASON_KEY => Some(cac_core::faces::JASON_HEAD),
+                    _ => None,
+                };
+                let as_themself = lead_head.is_some_and(|h| own.contains(&h));
+                let whole = whole
+                    && (!as_themself
+                        || items.iter().any(|&i| crate::story_body_logic::brings_head_or_body(i) || is_active_face_piece(i) || is_active_body_piece(i)));
                 if items.is_empty() {
                     log("takeover_apply_look_empty", &[]);
                     return;

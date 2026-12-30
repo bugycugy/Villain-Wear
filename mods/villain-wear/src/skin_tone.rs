@@ -29,10 +29,6 @@ pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
 const RVA_SORT: usize = 0x027B_F6C0;
 const SORT_PROLOGUE: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x78, 0x07, 0x00, 0x00];
-/// The game's release of one skin stack (the routine that clears an appearance's stack slots calls it for each): takes the
-/// title's lock, gives back the references the stack holds, frees it. Pairs with the stack constructor the sorter calls.
-const RVA_FREE_STACK: usize = 0x0039_2320;
-const FREE_STACK_BYTES: [u8; 16] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x3D, 0x93, 0x9B, 0x51, 0x07, 0x48, 0x89, 0xCE];
 const RVA_FIND: usize = 0x00EC_A500;
 const FIND_BYTES: [u8; 16] = [0x44, 0x8B, 0x05, 0x69, 0xBE, 0xB0, 0x09, 0x45, 0x85, 0xC0, 0x74, 0x29, 0x89, 0xC8, 0x31, 0xD2];
 const RVA_ALLOC16: usize = 0x04F9_7130;
@@ -857,10 +853,8 @@ fn apply(base: usize, bl: &(Block, Block), limits: &mut sl::Limits, ent: usize, 
         return Res::Fault;
     }
     if rd(h + 0x150) != Some(app) {
-        free_unpublished(base, app, &out, &[false; sl::ZONES], &a.stacks);
         return Res::Moved; // a new appearance came meanwhile (built through the hook: it has ours)
     }
-    let mut put = [false; sl::ZONES];
     let mut put_n = 0;
     for z in 0..sl::ZONES {
         if a.dirty & (1 << z) == 0 {
@@ -870,11 +864,9 @@ fn apply(base: usize, bl: &(Block, Block), limits: &mut sl::Limits, ent: usize, 
         let slot = unsafe { &*((app + 0x220 + z * 8) as *const AtomicU64) };
         let swapped = crate::guard::guarded(|| slot.compare_exchange(a.stacks[z] as u64, out[z] as u64, AcqRel, Acquire).is_ok());
         if swapped == Ok(true) {
-            put[z] = true;
             put_n += 1;
         }
     }
-    free_unpublished(base, app, &out, &put, &a.stacks);
     if put_n == sl::ZONES {
         Res::Done
     } else {
@@ -883,31 +875,6 @@ fn apply(base: usize, bl: &(Block, Block), limits: &mut sl::Limits, ent: usize, 
 }
 
 // ---------------------------------------------------------------------------------------------- the script tick
-
-/// Gives back the stacks a rebuild made that no appearance holds: a zone left as it was, a swap that lost to the title, or a
-/// rebuild for an appearance that has since gone. They were never published, so nothing else can reach them. The stacks
-/// swapped out of an appearance are not touched (the renderer may still read them). A stack found in any slot is kept.
-fn free_unpublished(base: usize, app: usize, out: &[usize; sl::ZONES], put: &[bool; sl::ZONES], read: &[usize; sl::ZONES]) {
-    if !site_is(base, RVA_FREE_STACK, &FREE_STACK_BYTES) {
-        return;
-    }
-    let mut held = Vec::with_capacity(sl::ZONES * 2);
-    held.extend_from_slice(read);
-    for z in 0..sl::ZONES {
-        match rd(app + 0x220 + z * 8) {
-            Some(now) => held.push(now),
-            None => return, // the appearance cannot be read: leave them
-        }
-    }
-    let free: extern "win64" fn(usize) = unsafe { std::mem::transmute(base + RVA_FREE_STACK) };
-    for stack in sl::unpublished(out, put, &held) {
-        // SAFETY: the game's stack release (bytes checked) on a stack its constructor made for us a moment ago.
-        if crate::guard::guarded(|| free(stack)).is_err() {
-            FAULTS.fetch_add(1, Relaxed);
-            return;
-        }
-    }
-}
 
 struct St {
     checked: bool,
