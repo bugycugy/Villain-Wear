@@ -289,6 +289,11 @@ struct St {
     twins: Vec<usize>,
     partner_twins: Vec<usize>,
     twins_at: u64,
+    /// Twins that show another hair colour than the player's (a salon preview), and when that was last looked at.
+    twin_preview: Vec<usize>,
+    twin_preview_at: u64,
+    /// Per twin: the Hair Color piece last seen on it and when that last changed (a salon cycling through previews).
+    twin_seen: Vec<TwinSeen>,
     hairs: Vec<Hair>,
     /// Both tables' (buckets, bucket count, entry count) and since when they stood still (Modmee: 5 s before any
     /// entry of ours, so the game is done filling them).
@@ -1136,6 +1141,9 @@ pub fn tick() {
         twins: Vec::new(),
         partner_twins: Vec::new(),
         twins_at: 0,
+        twin_preview: Vec::new(),
+        twin_preview_at: 0,
+        twin_seen: Vec::new(),
         hairs: Vec::new(),
         sig: 0,
         still_since: 0,
@@ -1512,8 +1520,19 @@ pub fn tick() {
         w += apply(base, st, player, hc::slot_of(false, l), l, &spec, now, "player");
         if !st.twins.is_empty() {
             let twins = std::mem::take(&mut st.twins);
+            // The salon previews a colour on a twin of the player by dressing it with that colour's piece; our colour on
+            // top hides the preview and fights the title's name (flicker). A twin that wears another Hair Color piece than
+            // the player is left to the title; a mirror twin (same piece) still gets our colour.
+            if now >= st.twin_preview_at + TWIN_CHECK_MS {
+                st.twin_preview_at = now;
+                let mine = hair_colour_piece(base, player);
+                let mut seen = std::mem::take(&mut st.twin_seen);
+                seen.retain(|t| twins.contains(&t.ped));
+                st.twin_preview = twins.iter().copied().filter(|&p| twin_is_previewing(&mut seen, p, mine, hair_colour_piece(base, p), now)).collect();
+                st.twin_seen = seen;
+            }
             for &p in &twins {
-                if p != parlor {
+                if p != parlor && !st.twin_preview.contains(&p) {
                     w += apply(base, st, p, hc::slot_of(false, l), l, &spec, now, "mirror");
                 }
             }
@@ -1615,9 +1634,82 @@ fn parlor_target(parlor: usize, copy: usize, player: usize, copy_lead: Option<us
     copy_lead.map(|l| (true, l)).or_else(|| player_lead.map(|l| (false, l)))
 }
 
+/// The Hair Color piece a ped wears now (the title's live slot), as the catalog knows it; None when it cannot be read.
+fn hair_colour_piece(base: usize, ped: usize) -> Option<u32> {
+    let meta = crate::probe_logic::read_ped(&crate::live::ProcMem, base, ped).meta?;
+    let worn = crate::probe_logic::read_worn(&crate::live::ProcMem, meta).ok()?.0;
+    worn.iter().find(|s| s.cat == HAIR_COLOUR_SLOT).map(|s| crate::add_items_logic::base_card_of(s.item))
+}
+
+/// The Hair Color slot's category key (as `player_wear`).
+const HAIR_COLOUR_SLOT: u32 = 0x83BC_550A;
+
+/// How often the twins' Hair Color pieces are read (ms).
+const TWIN_CHECK_MS: u64 = 50;
+/// After a twin's piece changes, it counts as a preview for this long (ms): a salon dresses the preview one piece at a
+/// time, and the frame after a dress can still show the player's own piece before the previewed one is in.
+const PREVIEW_HOLD_MS: u64 = 1_500;
+
+/// What was last seen of one twin.
+pub(crate) struct TwinSeen {
+    ped: usize,
+    piece: Option<u32>,
+    /// When its piece last changed to another known piece; None: never since first seen.
+    changed_at: Option<u64>,
+}
+
+/// Whether a twin is a salon preview now: it wears another Hair Color piece than the player, or its piece changed
+/// to another known piece within `PREVIEW_HOLD_MS`. A twin seen for the first time with the player's own piece (a
+/// mirror) is not a preview.
+pub(crate) fn twin_is_previewing(seen: &mut Vec<TwinSeen>, ped: usize, mine: Option<u32>, piece: Option<u32>, now: u64) -> bool {
+    let i = match seen.iter().position(|t| t.ped == ped) {
+        Some(i) => i,
+        None => {
+            seen.push(TwinSeen { ped, piece, changed_at: None });
+            seen.len() - 1
+        }
+    };
+    let t = &mut seen[i];
+    if piece.is_some() && t.piece.is_some() && t.piece != piece {
+        t.changed_at = Some(now);
+    }
+    if piece.is_some() {
+        t.piece = piece;
+    }
+    previews_other_colour(mine, piece) || t.changed_at.is_some_and(|c| now.saturating_sub(c) < PREVIEW_HOLD_MS)
+}
+
+/// A twin shows another colour than the player: both pieces known and different (a salon previewing a dye). Either one
+/// unknown, or the same piece (a mirror), is not a preview.
+pub(crate) fn previews_other_colour(player: Option<u32>, twin: Option<u32>) -> bool {
+    matches!((player, twin), (Some(p), Some(t)) if p != 0 && t != 0 && p != t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_twin_stays_a_preview_for_a_moment_after_its_piece_changes() {
+        let mut seen = Vec::new();
+        let mine = Some(0x6478_eda0);
+        assert!(!twin_is_previewing(&mut seen, 7, mine, mine, 1_000), "a mirror twin seen first with the player's piece");
+        assert!(!twin_is_previewing(&mut seen, 7, mine, mine, 1_050));
+        assert!(twin_is_previewing(&mut seen, 7, mine, Some(0xafc0_35f6), 1_100), "another piece: a preview");
+        assert!(twin_is_previewing(&mut seen, 7, mine, mine, 1_150), "back to the player's piece a frame later: still held");
+        assert!(twin_is_previewing(&mut seen, 7, mine, mine, 2_500), "held for the grace window");
+        assert!(!twin_is_previewing(&mut seen, 7, mine, mine, 2_700), "then the custom colour is back on it");
+        assert!(!twin_is_previewing(&mut seen, 9, mine, None, 3_000), "an unreadable twin is no preview");
+    }
+
+    #[test]
+    fn a_twin_with_another_hair_colour_piece_is_a_salon_preview() {
+        assert!(previews_other_colour(Some(0x6478_eda0), Some(0xafc0_35f6)));
+        assert!(!previews_other_colour(Some(0x6478_eda0), Some(0x6478_eda0)), "a mirror twin keeps our colour");
+        assert!(!previews_other_colour(None, Some(0xafc0_35f6)), "the player's piece unknown");
+        assert!(!previews_other_colour(Some(0x6478_eda0), None), "the twin's piece unknown");
+        assert!(!previews_other_colour(Some(0), Some(0xafc0_35f6)), "no piece worn");
+    }
 
     #[test]
     fn parlor_target_requires_distinct_nonzero_ped() {

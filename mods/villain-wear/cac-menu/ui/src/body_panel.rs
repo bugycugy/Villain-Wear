@@ -671,7 +671,6 @@ impl BodyPanel {
                     } else if sc == Sect::BodyMesh {
                         g.text_in("Same-sex adult torso & legs; skin tone auto-matches", Rect::new(rect.x + 180.0, rect.y + 14.0, (rect.w - 180.0).max(1.0), 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Right);
                     }
-                    g.line(rect.x, rect.bottom() - 4.0, rect.right(), rect.bottom() - 4.0, 1.0, STEEL);
                 }
                 Row::Head(gr) => {
                     g.text(group_label(gr), rect.x, rect.y + 8.0, T_BODY, Weight::Semibold, IVORY);

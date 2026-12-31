@@ -283,6 +283,8 @@ mod mask_vignette;
 mod mask_vignette_logic;
 #[path = "../../src/add_items.rs"]
 mod add_items;
+#[path = "../../src/shop_probe.rs"]
+mod shop_probe;
 #[allow(dead_code)]
 #[path = "../../src/add_items_logic.rs"]
 mod add_items_logic;

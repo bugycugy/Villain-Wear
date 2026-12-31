@@ -34,6 +34,7 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
     }
     crate::mask_texture::configure(cfg);
     crate::add_items::configure_head_probe(crate::wears_logic::parse_flag(cfg, "head_probe"));
+    crate::shop_probe::configure(crate::wears_logic::parse_flag(cfg, "shop_probe"));
     crate::add_items::configure_head_copy(crate::startup::swap_flag(cfg, &["head_copy"]));
     crate::eye_colour::configure(cfg);
     crate::body_split::init();

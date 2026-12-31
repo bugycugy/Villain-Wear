@@ -1009,7 +1009,7 @@ fn live_hair_tick() {
                     if crate::preview_copy::now_ms().saturating_sub(LAST_OUR_HAIR_DRESS_MS.load(Acquire)) >= OUR_HAIR_DRESS_GRACE_MS
                         && !in_cutscene_hair_grace()
                     {
-                        title_dyed_hair(model == cac_core::JASON_KEY); // a hairstyle's variant is its colour
+                        title_dyed_hair(model == cac_core::JASON_KEY, "hairstyle variant changed"); // a hairstyle's variant is its colour
                     }
                 } else {
                     put_hair_on(model, &worn, pick, "hairstyle_keep_wear_look");
@@ -1417,12 +1417,17 @@ fn keep_worn(model: u64, pairs: &[(u32, u32)]) {
 }
 
 /// Pure transition check for live `0x83BC_550A` hair-colour changes: seeds on first observation or character-key
-/// switch (`None`), returns `Some(prev_item)` whenever the item or variant words change on the same `hair_key`.
+/// switch (`None`), returns `Some(prev_item)` when the Hair Color piece itself changes on the same `hair_key`.
+///
+/// Only the piece counts. A salon dye puts another piece in the slot; a mirror makeup change and an outfit from the
+/// car's trunk keep the piece and rewrite the colour values under it (logged 12-31: the mirror and the trunk kept item
+/// 0x6478eda0 with new words, the salon went 0x6478eda0 -> 0xafc035f6), and counting those as a dye switched the menu's
+/// custom hair colour off. The values are still recorded, so the next comparison starts from the current ones.
 fn hair_colour_changed(prev: &mut Option<(u64, u32, [u32; 8])>, key: u64, item: u32, words: [u32; 8]) -> Option<u32> {
     let cur = (key, item, words);
     let old = prev.replace(cur);
     match old {
-        Some((pk, pi, pw)) if pk == key && pi != 0 && item != 0 && (pi != item || pw != words) => Some(pi),
+        Some((pk, pi, _)) if pk == key && pi != 0 && item != 0 && pi != item => Some(pi),
         _ => None,
     }
 }
@@ -1571,6 +1576,7 @@ fn kept_look_tick() {
             s.cat == HAIR_COLOUR_SLOT
                 || crate::catalog().and_then(|c| c.get(plain_item(s.item))).is_some_and(|it| it.category == "Hair Color")
         }) {
+            let before = LAST_HAIR_COL.lock().ok().and_then(|g| *g);
             let changed_from = LAST_HAIR_COL
                 .lock()
                 .ok()
@@ -1585,7 +1591,17 @@ fn kept_look_tick() {
                 LAST_OUR_HAIR_DRESS_MS.load(Acquire),
                 changed_from,
             ) {
-                title_dyed_hair(male);
+                title_dyed_hair(
+                    male,
+                    &format!(
+                        "live slot: item {prev_item:#x} -> {:#x}, words {:x?} -> {:x?}, menu_open={}, our dress {} ms ago",
+                        plain_item(hc.item),
+                        before.map(|b| b.2),
+                        hc.words,
+                        crate::preview_copy::WANT.load(Relaxed),
+                        now.saturating_sub(LAST_OUR_HAIR_DRESS_MS.load(Acquire))
+                    ),
+                );
                 let _ = crate::dress_gate::release(lead_idx, &[prev_item]);
             }
         }
@@ -1697,7 +1713,7 @@ fn kept_look_tick() {
             LAST_OUR_HAIR_DRESS_MS.load(Acquire),
             dyed,
         ) {
-            title_dyed_hair(male);
+            title_dyed_hair(male, "kept look changed: a different Hair Color piece");
         }
         save_kept(key, Some(look), "changed_in_game");
     }
@@ -1716,9 +1732,13 @@ fn haircol_lead(male: bool) -> usize {
 }
 
 /// The title gave the lead another hair colour (salon/mirror): the menu's custom "Any colour" no longer covers it.
-pub(crate) fn title_dyed_hair(male: bool) {
+/// `why` names the detector that saw it and what it saw (logged only when the menu's hair colour was on and goes off:
+/// the title also rewrites the hair colour slot for a store outfit or a mirror makeup change, which is no dye).
+pub(crate) fn title_dyed_hair(male: bool, why: &str) {
     if cac_body_pure::haircol::title_coloured(haircol_lead(male)) {
-        emit("player_wear_hair_colour_ingame", &[("lead", if male { "Jason" } else { "Lucia" }.into())]);
+        let lead = if male { "Jason" } else { "Lucia" };
+        crate::log(&format!("hair colour: the title dyed {lead}'s hair ({why}); the menu's hair colour for {lead} is off"));
+        emit("player_wear_hair_colour_ingame", &[("lead", lead.into()), ("via", why.to_string())]);
     }
 }
 
@@ -3290,13 +3310,13 @@ mod tests {
             g.leads[hc::LUCIA].worn[0].on = true;
             g.leads[hc::LUCIA].kept[0].on = true;
         }
-        title_dyed_hair(false); // Lucia salon dye must turn off LUCIA (1), never JASON (0)
+        title_dyed_hair(false, "test"); // Lucia salon dye must turn off LUCIA (1), never JASON (0)
         {
             let g = hc::lock();
             assert!(!g.leads[hc::LUCIA].worn[0].on, "Lucia custom hair colour must turn off");
             assert!(g.leads[hc::JASON].worn[0].on, "Jason custom hair colour must stay untouched");
         }
-        title_dyed_hair(true);
+        title_dyed_hair(true, "test");
         {
             let g = hc::lock();
             assert!(!g.leads[hc::JASON].worn[0].on, "Jason custom hair colour must turn off");
@@ -3312,7 +3332,10 @@ mod tests {
         assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), None, "unchanged");
         assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x200, w1), Some(0x100), "new dye item");
         assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), Some(0x200), "re-picking earlier dye item");
-        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w2), Some(0x100), "same item, new variant words");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w2), None, "same item, new colour values: a mirror or a trunk outfit is no dye");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), None, "and the values are remembered");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x200, w1), Some(0x100), "a different piece is a dye again");
+        assert_eq!(hair_colour_changed(&mut last, cac_core::LUCIA_KEY, 0x100, w1), Some(0x200), "re-picking the earlier piece");
         assert_eq!(hair_colour_changed(&mut last, cac_core::JASON_KEY, 0x300, w1), None, "lead switch re-seeds");
     }
 

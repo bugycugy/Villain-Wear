@@ -32,7 +32,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "protag_swap", "random_accessories", "random_bottoms", "random_covering", "random_hair", "random_shoes", "random_tops", "recolor_file",
     "recolor_fur", "recolor_fur_hold_ms", "recolor_fur_index", "recolor_fur_items", "recolor_fur_zones",
     "recolor_item", "recolor_layer", "recolor_rgba", "recolor_test", "restore_key", "save_key", "script_host",
-    "script_host_skip", "section_cam", "section_cam_key", "shop_cam_log", "show_fur_tab", "show_garment_studio", "skin_tone",
+    "script_host_skip", "section_cam", "section_cam_key", "shop_cam_log", "shop_probe", "show_fur_tab", "show_garment_studio", "skin_tone",
     "story_body_repair", "story_clean_npc", "story_jason_moves", "story_lucia_moves", "story_swap_places", "strand_zones",
     "studio_adapter", "studio_key", "studio_lighting", "studio_lights", "studio_pad", "studio_portrait", "studio_ui", "takeover_cycle_s",
     "takeover_items", "tattoo_shops", "test_suite", "test_suite_delay_s", "texture_override", "tint_test", "tint_test_value",

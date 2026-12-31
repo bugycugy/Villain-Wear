@@ -1232,6 +1232,14 @@ impl App {
                 cac_core::menu_settings::ui_step(cac_core::menu_settings::KEEP_MAKEUP, 1);
                 self.dirty = true;
             }
+            Hit::HairShapeBtn => {
+                let c = if self.hair_shape_shown() { None } else { Some(crate::hair_shape_panel::CHIP.to_string()) };
+                self.set_category(c);
+                self.zone = Zone::Grid;
+                self.focus = 0;
+                self.scroll_target = 0.0;
+                self.search_focus = false;
+            }
             Hit::GarmentDyeBtn => {
                 self.garment_dye_open = !self.garment_dye_open;
                 self.search_focus = false;

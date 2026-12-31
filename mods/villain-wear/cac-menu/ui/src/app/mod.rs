@@ -443,6 +443,8 @@ pub enum Hit {
     /// The "x" at the right end of the search box while it holds text: empties the text only.
     SearchX,
     GarmentDyeBtn,
+    /// The Hair Shape section on the Hair tab.
+    HairShapeBtn,
     /// The Keep makeup on card beside the panel on the Makeup tab.
     KeepMakeup,
     NewLook,
@@ -505,6 +507,8 @@ pub struct Geo {
     pub btns: Vec<(Btn, Rect)>,
     pub search: Rect,
     pub garment_dye_btn: Option<Rect>,
+    /// The Hair Shape section under the search box (Hair tab): opens the strand sliders, or goes back to the cards.
+    pub hair_shape_btn: Option<Rect>,
     /// The Keep makeup on card floating beside the panel (Makeup tab only).
     pub keep_makeup: Option<Rect>,
     pub chips_clip: Rect,

@@ -138,6 +138,7 @@ mod menu_calm_logic;
 mod mask_vignette;
 mod mask_vignette_logic;
 mod add_items;
+mod shop_probe;
 mod add_items_logic;
 mod look_request;
 mod pack_hold;

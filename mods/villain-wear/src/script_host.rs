@@ -286,6 +286,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("mask_vignette", crate::mask_vignette::tick),
     ("fur_copies", crate::fur_copies::tick),
     ("add_items", crate::add_items::tick),
+    ("shop_probe", crate::shop_probe::tick),
     ("garment_studio", crate::garment_studio_logic::tick),
     ("npc_items", crate::item_tables::tick),
     ("pack_hold", crate::pack_hold::tick),

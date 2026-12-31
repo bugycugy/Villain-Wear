@@ -470,6 +470,13 @@ impl App {
         g.garment_dye_btn = None;
         g.keep_makeup = self.keep_makeup_rect(g.centre);
         y += SEARCH_H + 12.0;
+        // Hair Shape is a section of its own under the search box, not a chip in the row (owner 12-31: "it should be
+        // obvious as an option"); it stays through a search only while its sliders are open
+        g.hair_shape_btn = None;
+        if self.tab == Tab::Hair && crate::hair_shape_panel::enabled() && (self.search.is_empty() || self.hair_shape_shown()) {
+            g.hair_shape_btn = Some(Rect::new(x0, y, iw, crate::hair_shape_panel::SECTION_H));
+            y += crate::hair_shape_panel::SECTION_H + 12.0;
+        }
         // chips: All + categories, every one in view: they wrap onto as many rows as they need (owner 2026-12-10:
         // "display all categories at once, I don't like the left/right scroll")
         // chip index i < cats.len() is cats[i]; index cats.len() is All, the last chip (owner 12-11)
@@ -1134,6 +1141,9 @@ impl App {
             }
             if g.keep_makeup.is_some_and(|r| r.contains(x, y)) {
                 return Hit::KeepMakeup;
+            }
+            if g.hair_shape_btn.is_some_and(|r| r.contains(x, y)) {
+                return Hit::HairShapeBtn;
             }
             if self.search_x_rect().is_some_and(|r| r.contains(x, y)) {
                 return Hit::SearchX;

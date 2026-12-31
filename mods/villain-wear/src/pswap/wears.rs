@@ -2680,7 +2680,7 @@ pub(crate) fn gate_make_pending() {
         }
         let gl::Verdict::Replace(mut list) = set.gate_with_policy(&game, &worn, policy, &|g: &gl::Piece| g.role != gl::Role::Person) else {
             if !suppress_title_dye && set.title_changed_hair_colour(&game, None, policy) {
-                crate::player_wear::title_dyed_hair(played == 1);
+                crate::player_wear::title_dyed_hair(played == 1, &format!("dress gate, title outfit {id:#x} kept as it is ({} pieces)", game.len()));
             }
             let game_clothes = clothes(&game);
             GATE_WORN_HASH[played].store(worn_hash_of(&game_clothes), Release);
@@ -2695,7 +2695,7 @@ pub(crate) fn gate_make_pending() {
             crate::body_mesh::overlay_body_mesh_nonblocking(played, &mut list);
         }
         if !suppress_title_dye && set.title_changed_hair_colour(&game, Some(&list), policy) {
-            crate::player_wear::title_dyed_hair(played == 1);
+            crate::player_wear::title_dyed_hair(played == 1, &format!("dress gate, title outfit {id:#x} ({} pieces) goes on with {} pieces", game.len(), list.len()));
         }
         // the made look depends on the outfit asked and on what goes on with it
         let salt = list.iter().fold(0x811c_9dc5u32, |h, &(i, p)| (h ^ i ^ p.rotate_left(13)).wrapping_mul(0x0100_0193)) ^ filed ^ 0x5a5a_0021;

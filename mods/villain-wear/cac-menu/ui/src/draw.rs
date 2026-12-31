@@ -533,6 +533,29 @@ impl App {
 
     // ---- browser (Clothing, Hair, Details)
 
+    /// The Hair Shape section: a full-width band with its own icon, name and a line on what it does. It is the way into the
+    /// strand sliders; while they are open it reads "Back to hairstyles".
+    fn draw_hair_shape_section(&self, g: &mut Gfx, r: Rect) {
+        let open = self.hair_shape_shown();
+        let hov = self.hit == Hit::HairShapeBtn;
+        g.rrect(r, RADIUS, if open { CHAMPAGNE.faded(0.22) } else if hov { STEEL_HI.mix(CHAMPAGNE, 0.2) } else { STEEL_HI.mix(CHAMPAGNE, 0.10) });
+        g.stroke(r, RADIUS, if open || hov { 2.0 } else { 1.5 }, CHAMPAGNE);
+        // three slider tracks with a knob each
+        let ix = r.x + 22.0;
+        let cy = r.y + r.h / 2.0;
+        for (k, knob) in [0.7f32, 0.3, 0.55].into_iter().enumerate() {
+            let ty = cy - 14.0 + k as f32 * 14.0;
+            g.line(ix, ty, ix + 34.0, ty, 3.0, CHAMPAGNE.faded(0.7));
+            g.circle(ix + 34.0 * knob, ty, 5.0, CHAMPAGNE_HI);
+        }
+        let tx = ix + 34.0 + 22.0;
+        let tw = (r.right() - tx - 150.0).max(0.0);
+        g.text_in("Hair Shape", Rect::new(tx, r.y + 8.0, tw, 32.0), T_SECTION, Weight::Semibold, IVORY, Align::Left);
+        g.text_in("Length, curls, waves, volume and stiffness", Rect::new(tx, r.y + 40.0, tw, 26.0), T_CAPTION + 1.0, Weight::Regular, MIST, Align::Left);
+        let (label, col) = if open { ("< Hairstyles", CHAMPAGNE_HI) } else { ("Open >", CHAMPAGNE_HI) };
+        g.text_in(label, Rect::new(r.right() - 140.0, r.y, 124.0, r.h), T_BODY, Weight::Semibold, col, Align::Right);
+    }
+
     fn draw_browser(&self, g: &mut Gfx) {
         let geo = &self.geo;
         // the Keep makeup on card beside the panel (Makeup tab): the Settings page's row, floating over the stage
@@ -542,6 +565,10 @@ impl App {
             if self.hit == Hit::KeepMakeup {
                 g.stroke(r, RADIUS, 2.0, CHAMPAGNE.faded(0.6));
             }
+        }
+        // Hair Shape section (Hair tab)
+        if let Some(r) = geo.hair_shape_btn {
+            self.draw_hair_shape_section(g, r);
         }
         // search
         let focused = self.search_focus;

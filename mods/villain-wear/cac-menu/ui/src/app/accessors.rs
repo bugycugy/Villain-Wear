@@ -817,6 +817,16 @@ impl App {
     }
 
     /// Canvas-pixel centre of the Keep makeup on card while it is shown (for tests).
+    /// The Hair Shape sliders are open.
+    pub fn hair_shape_open(&self) -> bool {
+        self.hair_shape_shown()
+    }
+
+    /// Screen position of the Hair Shape section (Hair tab), for tests.
+    pub fn hair_shape_section_pos(&self) -> Option<(f32, f32)> {
+        self.geo.hair_shape_btn.map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    }
+
     pub fn keep_makeup_pos(&self) -> Option<(f32, f32)> {
         self.geo.keep_makeup.map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
     }

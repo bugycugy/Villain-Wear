@@ -15,11 +15,11 @@ use crate::gfx::{Align, Gfx};
 use crate::text::Weight;
 use crate::theme::*;
 
-const ROW_H: f32 = 64.0;
-const HEAD_H: f32 = 56.0;
-const LABEL_W: f32 = 270.0;
-const VALUE_W: f32 = 130.0;
-const TOP_H: f32 = 76.0;
+const ROW_H: f32 = 44.0;
+const HEAD_H: f32 = 44.0;
+const LABEL_W: f32 = 200.0;
+const VALUE_W: f32 = 110.0;
+const TOP_H: f32 = 68.0;
 /// Fraction of the track either side of zero in which a drag snaps to the character's own.
 const SNAP: f32 = 0.025;
 const STEP: f32 = 0.02;
@@ -352,11 +352,11 @@ impl FacePanel {
     }
 
     fn reset_button(view: Rect) -> Rect {
-        Rect::new(view.right() - PAD - 16.0 - 190.0, view.y + 14.0, 190.0, 44.0)
+        Rect::new(view.right() - PAD - 16.0 - 190.0, view.y + 10.0, 190.0, 44.0)
     }
 
     fn track_rect(r: Rect) -> Rect {
-        Rect::new(r.x + LABEL_W, r.y + 29.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
+        Rect::new(r.x + LABEL_W, r.y + ROW_H / 2.0 - 3.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
     }
 
     /// The first row has the focus (Up from here goes to the top bar).
@@ -504,8 +504,10 @@ impl FacePanel {
         } else {
             "Changes show on the preview character and are kept for this character. Method: Modmee (KLVS and Z-ROX).".to_string()
         };
-        g.text(&note, view.x + PAD, view.y + 24.0, T_BODY - 2.0, Weight::Regular, if header_live { MIST_DIM } else { WARNING });
         let rb = Self::reset_button(view);
+        // the note wraps beside the Reset all button and never runs under it
+        let note_w = (rb.x - 14.0 - (view.x + PAD)).max(60.0);
+        g.paragraph(&note, Rect::new(view.x + PAD, view.y + 10.0, note_w, 2.0 * (T_BODY - 2.0) * 1.3), T_BODY - 2.0, Weight::Regular, if header_live { MIST_DIM } else { WARNING }, 2);
         g.rrect(rb, RADIUS, STEEL_HI);
         g.text_in("Reset all", rb, T_BODY, Weight::Semibold, if header_live { IVORY } else { MIST_DIM }, Align::Center);
         if focus == Some(Foc::Reset) {
@@ -522,8 +524,7 @@ impl FacePanel {
                 Row::Sculpt => self.draw_sculpt_bar(g, live, rect, focus),
                 Row::Colour => self.draw_colour(g, rect, focus),
                 Row::Head(si) => {
-                    g.text(fp::SECTIONS[si], rect.x, rect.y + 20.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
-                    g.line(rect.x, rect.bottom() - 6.0, rect.right(), rect.bottom() - 6.0, 1.0, STEEL);
+                    g.text(fp::SECTIONS[si], rect.x, rect.y + 10.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
                 }
                 Row::Slider(i) => {
                     self.draw_row(g, live, i, values.0[i], rect);
@@ -569,7 +570,6 @@ impl FacePanel {
             "Mouse only: Sims 4 style click-and-drag directly on the 3D face (turn head sideways for profile depth)."
         };
         g.text(hint, r.x, r.y + 64.0, T_BODY - 3.5, Weight::Regular, if sculpt_on { CHAMPAGNE } else { MIST_DIM });
-        g.line(r.x, r.bottom() - 6.0, r.right(), r.bottom() - 6.0, 1.0, STEEL);
     }
 
     fn draw_colour(&self, g: &mut Gfx, r: Rect, focus: Option<Foc>) {
@@ -577,7 +577,6 @@ impl FacePanel {
         let on = state.is_ok();
         let l = colour_lay(r);
         g.text("Eye colour", r.x, r.y + 20.0, T_SECTION, Weight::Semibold, CHAMPAGNE);
-        g.line(r.x, r.y + HEAD_H - 6.0, r.right(), r.y + HEAD_H - 6.0, 1.0, STEEL);
         let (tile_c, line) = match (rgb, state) {
             (_, Err(why)) => (STEEL_HI, why.to_string()),
             (Some(c), Ok(lead)) => (rgb_color(c), format!("{}'s eyes: {}   (previewed live, saved on Wear)", lead, rgb_to_hex(c))),
@@ -638,7 +637,7 @@ impl FacePanel {
         let tr = Self::track_rect(rect);
         let t = ((pos - c.lo) / (c.hi - c.lo)).clamp(0.0, 1.0);
         let mark = (-c.lo / (c.hi - c.lo)).clamp(0.0, 1.0);
-        g.text(c.label, rect.x, rect.y + 18.0, T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM });
+        g.text_in(c.label, Rect::new(rect.x, rect.y, LABEL_W - 12.0, ROW_H), T_BODY, Weight::Regular, if live { MIST } else { MIST_DIM }, Align::Left);
         g.rrect(tr, 3.0, STEEL.faded(0.7));
         g.rrect(Rect::new(tr.x + tr.w * mark - 1.0, tr.y - 7.0, 2.0, 20.0), 1.0, MIST_DIM);
         let changed = pos != 0.0;

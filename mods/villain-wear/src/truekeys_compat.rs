@@ -319,6 +319,8 @@ pub fn unload() {
             p.clear();
         }
     }
+    // a thread can still be inside a row-read stub (a few instructions, not counted in BUSY)
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
     while BUSY.load(Acquire) != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -393,39 +395,56 @@ unsafe extern "win64" fn before_external_only(regs: *mut crate::hook::Regs) {
     }));
 }
 
-/// Hot-path action-row read wrapper (`ROW_CUR` / `ROW_PREV`). Full call wrapper so a NULL return
-/// from stock `ACTION_ROW_READ` while muted returns NULL directly instead of falling through to
-/// TrueKeys's detour.
-unsafe extern "win64" fn vw_row_read_0(a: u32, b: usize, c: u32) -> usize {
-    vw_row_read(0, a, b, c)
+/// Action-row read wrappers (`ROW_CUR` / `ROW_PREV`): a jump stub that reaches the next routine with every register as the
+/// game's caller left it.
+///
+/// TrueKeys's own redirects (`row_thunk_now` / `row_thunk_prev`) read the action state from RDI at entry (`mov r9, rdi`),
+/// where the title's caller keeps it, not from the three arguments. An ordinary Rust wrapper (the previous one, with a
+/// closure and a fault guard around the call) reuses RDI for itself, so TrueKeys got a stray pointer, found no action to
+/// drive and left the keys it injects (WASD) unread while the compat was on, with the menu closed (reported by d0zn
+/// 12-31; the thunk has read RDI since TrueKeys's first commit, so whether the old wrapper happened to keep RDI depended
+/// on how the compiler laid it out). The stub uses only RAX, R10 and R11, none of them an argument register or callee-saved, and
+/// ends in a plain `jmp`, so the callee also returns straight to the game.
+///
+/// The target is the stock `ACTION_ROW_READ` while the menu mutes TrueKeys (or when TrueKeys's redirect was not found),
+/// else TrueKeys's own redirect (`ORIG_ROW[slot]`). It runs a few instructions and calls nothing, so `unload` only waits
+/// a moment after the call sites are put back instead of counting it as busy.
+#[unsafe(naked)]
+unsafe extern "win64" fn vw_row_read_0(_: u32, _: usize, _: u32) -> usize {
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rip + {base}]",
+        "add rax, {rva}",
+        "lea r11, [rip + {orig}]",
+        "mov r10, qword ptr [r11]",
+        "test r10, r10",
+        "cmovz r10, rax",
+        "cmp byte ptr [rip + {muted}], 0",
+        "cmovne r10, rax",
+        "jmp r10",
+        base = sym BASE,
+        orig = sym ORIG_ROW,
+        muted = sym MUTED_FAST,
+        rva = const logic::RVA_ACTION_ROW_READ,
+    );
 }
 
-unsafe extern "win64" fn vw_row_read_1(a: u32, b: usize, c: u32) -> usize {
-    vw_row_read(1, a, b, c)
-}
-
-unsafe fn vw_row_read(slot: usize, a: u32, b: usize, c: u32) -> usize {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        BUSY.fetch_add(1, AcqRel);
-        let _busy = BusyGuard;
-        type RowReadFn = unsafe extern "win64" fn(u32, usize, u32) -> usize;
-        let base = BASE.load(Acquire);
-        let target = if !UNLOADING.load(Acquire) && MUTED_FAST.load(Relaxed) && base != 0 {
-            base + logic::RVA_ACTION_ROW_READ
-        } else {
-            let tk = ORIG_ROW[slot].load(Acquire);
-            if tk != 0 {
-                tk
-            } else if base != 0 {
-                base + logic::RVA_ACTION_ROW_READ
-            } else {
-                return 0;
-            }
-        };
-        let f: RowReadFn = std::mem::transmute(target);
-        crate::guard::guarded(|| f(a, b, c)).unwrap_or(0)
-    }))
-    .unwrap_or(0)
+#[unsafe(naked)]
+unsafe extern "win64" fn vw_row_read_1(_: u32, _: usize, _: u32) -> usize {
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rip + {base}]",
+        "add rax, {rva}",
+        "lea r11, [rip + {orig}]",
+        "mov r10, qword ptr [r11 + 8]",
+        "test r10, r10",
+        "cmovz r10, rax",
+        "cmp byte ptr [rip + {muted}], 0",
+        "cmovne r10, rax",
+        "jmp r10",
+        base = sym BASE,
+        orig = sym ORIG_ROW,
+        muted = sym MUTED_FAST,
+        rva = const logic::RVA_ACTION_ROW_READ,
+    );
 }
 
 unsafe extern "win64" fn vw_look_pull_0(block: usize, flag: usize) -> u64 {
@@ -470,4 +489,77 @@ unsafe fn vw_look_pull(slot: usize, block: usize, flag: usize) -> u64 {
         r
     }))
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static SEEN_RDI: AtomicU64 = AtomicU64::new(0);
+    static SEEN_ARGS: AtomicU64 = AtomicU64::new(0);
+
+    /// Stands in for TrueKeys's `row_thunk_now`: reads the action state from RDI at entry, as the real thunk does.
+    #[unsafe(naked)]
+    unsafe extern "win64" fn fake_thunk() -> usize {
+        core::arch::naked_asm!(
+            "mov qword ptr [rip + {rdi}], rdi",
+            "mov qword ptr [rip + {args}], rcx",
+            "mov eax, 77",
+            "ret",
+            rdi = sym SEEN_RDI,
+            args = sym SEEN_ARGS,
+        );
+    }
+
+    /// Stands in for the title's stock `ACTION_ROW_READ`.
+    #[unsafe(naked)]
+    unsafe extern "win64" fn fake_stock() -> usize {
+        core::arch::naked_asm!("mov eax, 11", "ret");
+    }
+
+    /// Calls `stub` as the title's caller does: the action state in RDI, the three arguments in RCX, RDX, R8.
+    unsafe fn call_with_rdi(stub: usize, rdi: u64) -> usize {
+        let r: usize;
+        core::arch::asm!("call {f}", f = in(reg) stub, in("rdi") rdi, in("rcx") 5u64, in("rdx") 6u64, in("r8") 7u64,
+            lateout("rax") r, clobber_abi("win64"));
+        r
+    }
+
+    #[test]
+    fn the_row_read_stubs_reach_truekeys_with_the_callers_rdi_and_the_stock_routine_while_muted() {
+        let thunk = fake_thunk as unsafe extern "win64" fn() -> usize as usize;
+        let stock = fake_stock as unsafe extern "win64" fn() -> usize as usize;
+        let saved = (BASE.load(Relaxed), ORIG_ROW[0].load(Relaxed), ORIG_ROW[1].load(Relaxed), MUTED_FAST.load(Relaxed));
+        // base + RVA lands on the fake stock routine
+        BASE.store(stock.wrapping_sub(logic::RVA_ACTION_ROW_READ), Relaxed);
+        ORIG_ROW[0].store(thunk, Relaxed);
+        ORIG_ROW[1].store(thunk, Relaxed);
+        MUTED_FAST.store(false, Relaxed);
+        let stubs = [
+            vw_row_read_0 as unsafe extern "win64" fn(u32, usize, u32) -> usize as usize,
+            vw_row_read_1 as unsafe extern "win64" fn(u32, usize, u32) -> usize as usize,
+        ];
+        for stub in stubs {
+            SEEN_RDI.store(0, Relaxed);
+            SEEN_ARGS.store(0, Relaxed);
+            assert_eq!(unsafe { call_with_rdi(stub, 0xDEAD_BEEF_1234) }, 77, "TrueKeys's thunk is reached");
+            assert_eq!(SEEN_RDI.load(Relaxed), 0xDEAD_BEEF_1234, "with the caller's RDI, the action state");
+            assert_eq!(SEEN_ARGS.load(Relaxed), 5, "and the arguments");
+        }
+        MUTED_FAST.store(true, Relaxed);
+        for stub in stubs {
+            assert_eq!(unsafe { call_with_rdi(stub, 1) }, 11, "muted: the stock routine, TrueKeys sees nothing");
+        }
+        MUTED_FAST.store(false, Relaxed);
+        ORIG_ROW[0].store(0, Relaxed);
+        ORIG_ROW[1].store(0, Relaxed);
+        for stub in stubs {
+            assert_eq!(unsafe { call_with_rdi(stub, 1) }, 11, "no TrueKeys redirect: the stock routine");
+        }
+        BASE.store(saved.0, Relaxed);
+        ORIG_ROW[0].store(saved.1, Relaxed);
+        ORIG_ROW[1].store(saved.2, Relaxed);
+        MUTED_FAST.store(saved.3, Relaxed);
+    }
 }

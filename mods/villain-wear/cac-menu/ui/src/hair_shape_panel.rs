@@ -15,6 +15,9 @@ use crate::theme::*;
 /// Chip name in the Hair tab's category row (beside `"Any colour"`).
 pub const CHIP: &str = "Hair Shape";
 
+/// Height of the Hair Shape section under the search box.
+pub const SECTION_H: f32 = 72.0;
+
 const PAD: f32 = 16.0;
 const TOP_H: f32 = 52.0;
 const ROW_H: f32 = 46.0;

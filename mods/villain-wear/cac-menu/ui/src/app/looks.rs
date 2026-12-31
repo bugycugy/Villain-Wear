@@ -896,8 +896,9 @@ impl App {
         if area == Area::Hair && words.is_empty() && crate::hair_colour_panel::enabled() {
             counts.entry(crate::hair_colour_panel::CHIP.to_string()).or_insert(0);
         }
-        // Hair: the "Hair Shape" chip (live strand grooming sliders; Hair Studio MIT port)
-        if area == Area::Hair && words.is_empty() && crate::hair_shape_panel::enabled() {
+        // Hair: the "Hair Shape" chip (live strand grooming sliders; Hair Studio MIT port), kept for the pad, whose focus
+        // walks the chips; the mouse has the Hair Shape section under the search box
+        if area == Area::Hair && words.is_empty() && self.device == Device::Pad && crate::hair_shape_panel::enabled() {
             counts.entry(crate::hair_shape_panel::CHIP.to_string()).or_insert(0);
         }
         // Tattoos: the "Freeform Ink" chip (live freeform skin-projection tattoos; stays active during search)
