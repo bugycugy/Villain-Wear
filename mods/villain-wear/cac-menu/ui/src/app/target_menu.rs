@@ -103,6 +103,12 @@ impl App {
         }
     }
 
+    /// The in-mod test suite's `save_look` step: the Looks tab's Save new look (testkit builds only).
+    #[cfg(feature = "testkit")]
+    pub fn run_save_look(&mut self) {
+        self.do_save_new();
+    }
+
     /// The lead edited is Jason. Not the body on screen: Lucia may play as a man.
     pub fn edited_lead_male(&self) -> bool {
         match self.target_view.current {

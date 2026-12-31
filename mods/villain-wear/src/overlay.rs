@@ -555,6 +555,9 @@ impl cac_ui::backend::Backend for PickBackend {
             }
         }
     }
+    fn active_face_swap(&self) -> Option<cac_core::faces::FaceSwapSpec> {
+        crate::face_swap::active_for(self.face_swap_target().ok()?)
+    }
     fn preview_face(&mut self, head_hash: Option<u32>) {
         let Ok(who) = self.face_swap_target() else { return };
         match head_hash {

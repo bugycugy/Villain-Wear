@@ -15,7 +15,8 @@
 //!   reset
 //! ```
 //!
-//! Steps: `open`, `close`, `wait <ms>`, `pick <item>`, `keep <item>`, `remove <item>`, `undo`, `redo`, `reset`,
+//! Steps: `save_look` (the Looks tab's Save new look), `title_equip <category>` (the title equips an owned item of that
+//! category outside any Wear, as its wheel does), `open`, `close`, `wait <ms>`, `pick <item>`, `keep <item>`, `remove <item>`, `undo`, `redo`, `reset`,
 //! `refresh`, `zone_row <item> <zone> <row>`, `zone_rgb <item> <zone> <rrggbb>`, `clear_colour <item>`,
 //! `action <name>` (a Character-screen button: restore_original, take_off_everything, stay_undressed, ...),
 //! `skin_preset <name>` (a Body tab swatch: Porcelain ... Ebony), `skin_reset`,
@@ -60,6 +61,10 @@ pub enum Step {
     /// Face control (index into the face list) to a value in hundredths.
     Face(usize, i32),
     FaceReset,
+    /// The Looks tab's Save new look.
+    SaveLook,
+    /// The title is asked to equip one owned item of a catalog category, as its own wheel does.
+    TitleEquip(String),
     /// A Character-screen action by its script name (`target_select::action_key`).
     Action(String),
     ExpectEvent { ev: String, kv: Vec<(String, String)>, within: u64 },
@@ -120,6 +125,8 @@ pub enum Act {
     /// Face control (index into the face list) to a value in hundredths.
     Face(usize, i32),
     FaceReset,
+    SaveLook,
+    TitleEquip(String),
     Action(String),
     Setting(usize, bool),
     Size(Option<i32>),
@@ -167,6 +174,11 @@ fn parse_step(line: &str) -> Result<Step, String> {
         "refresh" => bare(Step::Refresh)?,
         "skin_reset" => bare(Step::SkinReset)?,
         "face_reset" => bare(Step::FaceReset)?,
+        "save_look" => bare(Step::SaveLook)?,
+        "title_equip" => {
+            let [cat] = rest[..] else { return Err("title_equip <category> (Bags, Glasses, Hats, ...)".into()) };
+            Step::TitleEquip(cat.to_string())
+        }
         "action" => {
             let [name] = rest[..] else { return Err("action <name> (restore_original, take_off_everything, ...)".into()) };
             if !cac_ui::target_select::Action::ALL.iter().any(|a| cac_ui::target_select::action_key(*a) == name) {
@@ -473,6 +485,8 @@ impl Runner {
                 Step::SkinReset => (true, None, Some(Act::SkinReset)),
                 Step::Face(i, v) => (true, None, Some(Act::Face(*i, *v))),
                 Step::FaceReset => (true, None, Some(Act::FaceReset)),
+                Step::SaveLook => (true, None, Some(Act::SaveLook)),
+                Step::TitleEquip(c) => (true, None, Some(Act::TitleEquip(c.clone()))),
                 Step::Action(name) => (true, None, Some(Act::Action(name.clone()))),
                 Step::Setting(i, on) => (true, None, Some(Act::Setting(*i, *on))),
                 Step::Size(v) => (true, None, Some(Act::Size(*v))),

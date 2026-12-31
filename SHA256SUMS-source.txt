@@ -1,1 +1,1 @@
-04bc08425aeee17b1ad41f6061f44cb7365213c53a6349388a70209c8b30af0b  villain-wear-0.2.6-rc.7-source.tar.gz
+0a78bd679f3b0dbc8a6f2d815aa6103c2ca67f5e9ebc6d2971d1c7578e18a366  villain-wear-0.2.6-source.tar.gz

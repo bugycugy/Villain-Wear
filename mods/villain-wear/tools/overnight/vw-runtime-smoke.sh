@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Villain Wear unattended runtime smoke test on native PengVIn, in an isolated test home.
 #
-#   usage: vw-runtime-smoke.sh SO OUTDIR      SO = a testkit build of libvillain_wear.so (cargo --features testkit)
+#   usage: [TESTS=script.txt] vw-runtime-smoke.sh SO OUTDIR      SO = a testkit build of libvillain_wear.so (cargo --features testkit)
 #
 # The test home ($ROOT/pengvin-test) has its own config file, saves and mods folder:
 #   config.toml   the owner's ~/.config/PengVIn/config.toml with [title] mods and [paths] saves pointed at the test home
@@ -21,6 +21,14 @@ PENGVIN=${PENGVIN:-$HOME/.local/share/PengVIn/current/pengvin}
 LIVE_SAVES=$HOME/.local/share/PengVIn/saves
 LIVE_DATA=$LIVE_SAVES/mods/.pengvin/data/villain-wear
 HERE=$(cd "$(dirname "$0")" && pwd)
+# Never run in the home the player's own PengVIn config uses: this script wipes its saves, replaces the mod library,
+# the mod states and the settings files (12-30: it did, twice, in the owner's play home). The test home is a copy.
+PLAY_MODS=$(awk '/^\[/ {sect=$0} sect=="[title]" && /^mods *=/ {gsub(/^mods *= *"|"$/, ""); print; exit}' "$HOME/.config/PengVIn/config.toml" 2>/dev/null)
+PLAY_SAVES=$(awk '/^\[paths\]/ {sect=1; next} /^\[/ {sect=0} sect && /^saves *=/ {gsub(/^saves *= *"|"$/, ""); print; exit}' "$HOME/.config/PengVIn/config.toml" 2>/dev/null)
+if [ "$TH/saves/mods" = "${PLAY_MODS:-/nonexistent}" ] || [ "$TH/saves" = "${PLAY_SAVES:-/nonexistent}" ]; then
+  echo "REFUSED: $TH is the home the player's PengVIn config uses; set ROOT to a separate test root" >&2
+  exit 76
+fi
 REPO_MOD=$(cd "$HERE/../.." && pwd)
 WORLD_TIMEOUT=${WORLD_TIMEOUT:-420}
 SUITE_TIMEOUT=${SUITE_TIMEOUT:-600}
@@ -75,6 +83,7 @@ cfg=$D/villain-wear-render.txt
 cp -f "$D/villain-wear-render.txt.owner-copy" "$cfg"
 setkey() { if grep -qE "^\s*$1\s*=" "$cfg"; then sed -i -E "s|^\s*$1\s*=.*|$1 = $2|" "$cfg"; else echo "$1 = $2" >>"$cfg"; fi; }
 setkey test_suite on; setkey test_suite_delay_s 45
+for kv in ${RENDER_KEYS:-}; do setkey "${kv%%=*}" "${kv#*=}"; done
 # what the body split learnt in the last run goes, so every run learns again (test copy only)
 rm -f "$D/villain-wear-body-split.txt"
 # menu settings (they override the render config): the owner's copy with the stock leads and NSFW off, every run
@@ -82,8 +91,8 @@ st=$D/villain-wear-settings.txt
 [ -f "$st.owner-copy" ] || cp -a "$st" "$st.owner-copy" 2>/dev/null || : >"$st.owner-copy"
 cp -f "$st.owner-copy" "$st"
 setset() { if grep -qE "^\s*$1\s*=" "$st"; then sed -i -E "s|^\s*$1\s*=.*|$1 = $2|" "$st"; else echo "$1 = $2" >>"$st"; fi; }
-setset story_mod off; setset nsfw off
-cp -f "$HERE/villain-wear-tests.txt" "$D/villain-wear-tests.txt"
+setset story_mod ${STORY_MOD:-off}; setset nsfw off
+cp -f "${TESTS:-$HERE/villain-wear-tests.txt}" "$D/villain-wear-tests.txt"
 rm -f "$D/villain-wear-tests-report.txt"
 install -m 755 "$SO" "$TH/saves/mods/villain-wear/libvillain_wear.so"
 sed -E 's/^enabled\s*=.*/enabled = true/' "$REPO_MOD/mod.toml" >"$TH/saves/mods/villain-wear/mod.toml"

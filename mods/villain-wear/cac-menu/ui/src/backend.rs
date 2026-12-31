@@ -47,6 +47,11 @@ pub trait Backend {
     fn face_swap_state(&self) -> FaceSwapState {
         FaceSwapState { auto_skin_match: true, ..Default::default() }
     }
+    /// The Face Swap the edited lead shows (preview or committed), as a look keeps it; `None` for a stock face or when
+    /// Face Swap is unavailable for the target.
+    fn active_face_swap(&self) -> Option<cac_core::faces::FaceSwapSpec> {
+        None
+    }
     /// Debounced hover preview for base-resident faces or click preview; `None` reverts to committed.
     fn preview_face(&mut self, _head_hash: Option<u32>) {}
     /// Explicit click/accept on a face card -> stages on preview copy and marks `unworn`.

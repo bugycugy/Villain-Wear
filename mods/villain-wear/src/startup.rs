@@ -33,6 +33,8 @@ pub(crate) fn configure_features(game: usize, cfg: &str, frame_hook_on: bool, sw
         log(&format!("villain-wear-render.txt line {line}: unknown key `{key}` (typo or an older build's key); ignored"));
     }
     crate::mask_texture::configure(cfg);
+    crate::add_items::configure_head_probe(crate::wears_logic::parse_flag(cfg, "head_probe"));
+    crate::add_items::configure_head_copy(crate::startup::swap_flag(cfg, &["head_copy"]));
     crate::eye_colour::configure(cfg);
     crate::body_split::init();
     // NPC style kits as items (ExtendedShops' NPC list; item_tables.rs); npc_items = on|off, default on

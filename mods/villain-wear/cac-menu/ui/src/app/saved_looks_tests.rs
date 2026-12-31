@@ -1057,3 +1057,56 @@ fn capture_live_appearance_records_active_garment_dyes() {
         g.pending_look_dyes = None;
     }
 }
+
+#[test]
+fn a_hosted_save_keeps_the_face_swap_the_lead_shows() {
+    struct Swapped(UnsafeSaveBackend);
+    impl Backend for Swapped {
+        fn catalog(&self) -> &Arc<Catalog> {
+            self.0.catalog()
+        }
+        fn send(&mut self, input: TryOnInput) {
+            self.0.send(input);
+        }
+        fn advance(&mut self, dt_ms: u32) {
+            self.0.advance(dt_ms);
+        }
+        fn view(&self) -> View {
+            self.0.view()
+        }
+        fn set_committed(&mut self, look: Appearance) {
+            self.0.set_committed(look);
+        }
+        fn try_save(&mut self) -> Result<Appearance, cac_core::SaveWait> {
+            self.0.try_save()
+        }
+        fn controls(&self) -> crate::backend::Controls {
+            self.0.controls()
+        }
+        fn controls_mut(&mut self) -> &mut dyn crate::backend::ControlsApi {
+            self.0.controls_mut()
+        }
+        fn active_face_swap(&self) -> Option<cac_core::faces::FaceSwapSpec> {
+            Some(cac_core::faces::FaceSwapSpec {
+                owner_model: 0x6bce_9854_2b4e_3101,
+                head: (0xe722_b0a5, cac_core::faces::BASE_VAR),
+                face_part: Some((0x3e07_0a78, cac_core::faces::BASE_VAR)),
+                teeth: Some((0x9a20_772d, cac_core::faces::BASE_VAR)),
+                name: "TR1 Influencer".into(),
+                brightness: Some(113),
+            })
+        }
+    }
+    let _body_guard = crate::GLOBAL_BODY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tsv = "11110001\tF\tJackets & Coats\tLeather Jacket\tBlack\tkerosene\n";
+    let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
+    let inner = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Female), force_unsafe: false };
+    let mut app = App::new(Box::new(Swapped(inner)), Text::embedded().expect("font"), Gender::Female);
+    app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+    app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0001)]));
+    app.set_tab(Tab::Looks);
+    press(&mut app, LookAct::New);
+    let (_, saved) = app.take_saved_dirty().expect("new look saved");
+    let spec = saved[0].1.face_swap.as_ref().expect("the saved look keeps the face swap");
+    assert_eq!((spec.head.0, spec.name.as_str()), (0xe722_b0a5, "TR1 Influencer"));
+}

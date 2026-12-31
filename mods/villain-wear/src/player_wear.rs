@@ -2468,6 +2468,8 @@ fn start(now: u64, restore: bool, full_reset: bool, strict: bool) -> Option<Job>
 /// Script thread (VISE tick), every tick.
 pub fn tick() {
     prime_hook_caches();
+    #[cfg(feature = "testkit")]
+    test_equip_tick();
     save_look_tick();
     live_eye_tick();
     if !crate::data_files::external_swap() {
@@ -3529,4 +3531,33 @@ mod tests {
 
         LAST_CUTSCENE_END_MS.store(0, Release);
     }
+}
+
+
+/// Testkit: the title is asked to put on one item of a catalog category the player owns and does not wear, as its own wheel
+/// does, outside any Wear job: the dress it makes is a look of that one piece (`pswap::wears::face_look` leaves it alone).
+#[cfg(feature = "testkit")]
+static TEST_EQUIP: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(feature = "testkit")]
+pub fn test_title_equip(category: String) {
+    if let Ok(mut t) = TEST_EQUIP.lock() {
+        *t = Some(category);
+    }
+}
+
+#[cfg(feature = "testkit")]
+fn test_equip_tick() {
+    let Some(category) = TEST_EQUIP.try_lock().ok().and_then(|mut t| t.take()) else { return };
+    let log = |what: &str| crate::log(&format!("test_suite: title_equip {category}: {what}"));
+    let Some(me) = player() else { return log("no player") };
+    let inv = crate::target::call(nat::GET_INVENTORY_ID, &[me.0, me.1]).map_or(-1, |r| r[0] as u32 as i32);
+    let male = crate::probe_logic::PLAYER_BODY.load(Relaxed) == 1;
+    let wardrobe = if inv == -1 { Err("no inventory") } else { load_wardrobe_spot(inv, male) };
+    let Ok((owned, _)) = wardrobe else { return log("the wardrobe is not readable") };
+    let in_category = |item: u32| crate::catalog().and_then(|c| c.get(item)).is_some_and(|it| it.category.starts_with(category.as_str()));
+    let Some(o) = owned.iter().find(|o| !o.worn && in_category(o.item)) else { return log("nothing owned and not worn in that category") };
+    let g = guid_buf(o.guid);
+    let ret = invoke(nat::EQUIP, &[inv as u32 as u64, g.0.as_ptr() as u64, 1, EQUIP_REASON]).map(|r| r[0] as u32 as i32);
+    log(&format!("{} asked, ret {ret:?}", pl::hex32(o.item)));
 }

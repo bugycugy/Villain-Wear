@@ -223,6 +223,8 @@ pub fn ui_tick(app: &mut cac_ui::app::App) {
                 }
             }
             Act::FaceReset => cac_body_pure::face::ui_reset_all(),
+            Act::SaveLook => app.run_save_look(),
+            Act::TitleEquip(cat) => crate::player_wear::test_title_equip(cat),
             Act::Action(name) => {
                 if !app.run_target_action(&name) {
                     crate::log(&format!("test_suite: action {name} unknown to the menu"));

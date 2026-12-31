@@ -562,6 +562,9 @@ impl App {
             .take(cac_core::appearance::MAX_GARMENT_DYES)
             .map(|(item, rgb24)| (item, cac_body_pure::garment_rgb::u32_to_rgb(rgb24)))
             .collect();
+        // the face the lead shows: a saved outfit keeps it as the saved look of the host does (saved_looks.rs); without
+        // it the outfit came back with the stock face (Jura 12-30)
+        look.face_swap = self.backend.active_face_swap();
         Some(look)
     }
 

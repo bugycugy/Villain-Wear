@@ -146,6 +146,23 @@ pub fn eye_swap(item: u32) -> Option<u32> {
     let slots: [u64; al::EYE_SWAP_SLOTS] = std::array::from_fn(|i| EYE_SWAP[i].load(Relaxed));
     al::eye_swap_of(&slots, item, crate::probe_logic::PLAYER_BODY.load(Relaxed))
 }
+/// `head_copy`: a swapped lead wears a private copy of the head drawable of the person they play, so a sculpt never
+/// reaches another ped that draws the same head (src/face_mesh.rs pauses on a shared head). On unless `head_copy = off`.
+static HEAD_COPY: AtomicBool = AtomicBool::new(true);
+
+pub fn configure_head_copy(on: bool) {
+    HEAD_COPY.store(on, Relaxed);
+}
+
+/// The item of the private head copy to wear in place of head item `item`; None when `item` has no copy made and built.
+pub fn head_swap(item: u32) -> Option<u32> {
+    if !HEAD_COPY.load(Relaxed) {
+        return None;
+    }
+    let live = al::LIVE_GARMENT.try_read().ok()?;
+    live.iter().find(|g| g.item == item && cac_garment::headcopy::is_head_kit(&g.kit)).map(|g| g.id)
+}
+
 /// Skin-matched extension layer children waiting for `skin_tick`.
 static SKIN_WANTS: Mutex<Vec<al::SkinKey>> = Mutex::new(Vec::new());
 static SKIN_TAKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -249,6 +266,23 @@ pub fn twin_pairs(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>, path
     colourway_pairs(pairs, &cards, body, path);
     eye_pairs(pairs, body, path);
     skin_pairs(pairs, path);
+    if path == "wear" {
+        head_pairs(pairs);
+    }
+}
+
+/// The dress of the player (Wear): a head item with a private copy is worn as its copy.
+fn head_pairs(pairs: &mut [(u32, u32)]) {
+    let mut changed = Vec::new();
+    for p in pairs.iter_mut() {
+        if let Some(t) = head_swap(p.0) {
+            changed.push(hex32(p.0));
+            p.0 = t;
+        }
+    }
+    if !changed.is_empty() {
+        ev("add_items_head_copy_used", &[("path", "wear".into()), ("items", changed.join(","))]);
+    }
 }
 
 /// Walks the `+0x04` parent chain of `item` in type-0 metaped to collect the first non-zero
@@ -562,6 +596,7 @@ fn log_cw_skip(lead: &str, card: u32, why: &'static str) {
 
 /// On the game's script thread (VISE tick).
 pub fn tick() {
+    head_probe_tick();
     let m = mode();
     if m == Mode::Off {
         return;
@@ -1228,6 +1263,8 @@ fn garment_tick(base: usize) {
         if let Ok(mut live) = al::LIVE_GARMENT.write() {
             *live = g.made.clone();
         }
+        // a head copy came alive: the faces made without it are made again
+        crate::pswap::wears::invalidate_face_caches();
     }
 }
 
@@ -2512,7 +2549,7 @@ pub fn unload() {
 }
 
 /// One record through the memory replica of the game's lookup: its address, bytes and elements (bounded).
-fn read_record(base: usize, id: u32) -> Result<Option<(usize, [u8; REC], Vec<[u8; ELEM]>)>, &'static str> {
+pub(crate) fn read_record(base: usize, id: u32) -> Result<Option<(usize, [u8; REC], Vec<[u8; ELEM]>)>, &'static str> {
     let at = match metaped_lookup(&ProcMem, base, al::ITEM_TYPE, id)? {
         Lookup::Found(a) => a,
         Lookup::Absent => return Ok(None),
@@ -3206,5 +3243,82 @@ fn warn_if_on_player(base: usize, now: u64) {
     if let Some(s) = hit {
         WARNED.store(true, Relaxed);
         ev("add_items_warn", &[("what", "worn_by_the_player".into()), ("item", hex32(s.item)), ("note", "live_only_saves_may_not_keep_it".into())]);
+    }
+}
+
+
+/// `head_probe = on` (diagnostic, read-only): once the played character has been seen for a while, logs which of the
+/// worn items' records name a head drawable the head table (`catalog-heads.tsv`) knows, following the record's parent when
+/// it owns no elements. It is what a private head copy would be made from (src/head_copy.rs).
+static HEAD_PROBE: AtomicBool = AtomicBool::new(false);
+static HEAD_PROBE_AT: AtomicU64 = AtomicU64::new(0);
+static HEAD_PROBE_DONE: AtomicU32 = AtomicU32::new(0);
+
+pub fn configure_head_probe(on: bool) {
+    HEAD_PROBE.store(on, Relaxed);
+}
+
+fn head_probe_tick() {
+    if !HEAD_PROBE.load(Relaxed) || HEAD_PROBE_DONE.load(Relaxed) >= 4 {
+        return;
+    }
+    let base = crate::preview_copy::base();
+    if base == 0 || crate::vise_link::save_loading(base) {
+        return;
+    }
+    let now = now_ms();
+    if HEAD_PROBE_AT.load(Relaxed) == 0 {
+        HEAD_PROBE_AT.store(now + 25_000, Relaxed);
+    }
+    if now < HEAD_PROBE_AT.load(Relaxed) {
+        return;
+    }
+    HEAD_PROBE_AT.store(now + 20_000, Relaxed);
+    let Some(text) = crate::data_files::read_data_or_builtin("catalog-heads.tsv", 4 << 20) else {
+        crate::log("head_probe: no head table");
+        HEAD_PROBE_DONE.store(99, Relaxed);
+        return;
+    };
+    let (heads, _) = cac_garment::headcopy::parse_table(&text);
+    let names: Vec<(u64, &str, usize)> = heads
+        .iter()
+        .flat_map(|h| (0..3).map(move |l| (cac_garment::util::name64(&format!("{}{}", h.name, cac_garment::headcopy::LEVELS[l])), h.name.as_str(), l)))
+        .chain(heads.iter().map(|h| (cac_garment::util::name64(&cac_garment::headcopy::copy_name(&h.name)), "COPY of ", 0)))
+        .collect();
+    let meta = read_player(&ProcMem, base).meta;
+    let Some(worn) = meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w) else {
+        crate::log("head_probe: the played character's worn list is not readable yet");
+        return;
+    };
+    HEAD_PROBE_DONE.fetch_add(1, Relaxed);
+    let model = crate::face_sculpt::model_of(mem::u64(base + 0x0ab5_6e38).unwrap_or(0) as usize).unwrap_or(0);
+    crate::log(&format!("head_probe: {} heads in the table, {} items worn, player model {model:#018x}", heads.len(), worn.len()));
+    for w in &worn {
+        let mut at = w.item;
+        for depth in 0..4 {
+            match read_record(base, at) {
+                Ok(Some((_, raw, els))) => {
+                    let Some(r) = Rec::parse(&raw) else { break };
+                    let hits: Vec<String> = els
+                        .iter()
+                        .filter_map(|e| Elem::parse(e))
+                        .filter_map(|e| names.iter().find(|n| n.0 == e.drawable).map(|n| format!("{}{} var {:#x} drawable {:016x}", n.1, cac_garment::headcopy::LEVELS[n.2], e.var, e.drawable)))
+                        .collect();
+                    if depth == 0 && HEAD_PROBE_DONE.load(Relaxed) == 1 {
+                        let d: Vec<String> = els.iter().filter_map(|e| Elem::parse(e)).take(4).map(|e| format!("{:016x}", e.drawable)).collect();
+                        crate::log(&format!("head_probe: worn {} slot {:#x} cat? record {} parent {} elems {} drawables {}", hex32(w.item), w.cat, hex32(at), hex32(r.parent), r.count, d.join(" ")));
+                    }
+                    if !hits.is_empty() {
+                        crate::log(&format!("head_probe: item {} (slot {:#x}) -> record {} parent {} elems {} cat {:#x}: {}", hex32(w.item), w.cat, hex32(at), hex32(r.parent), r.count, r.category, if hits.is_empty() { "no head".into() } else { hits.join(", ") }));
+                    }
+                    if r.count > 0 || r.parent == 0 || r.parent == at {
+                        break;
+                    }
+                    at = r.parent;
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
     }
 }

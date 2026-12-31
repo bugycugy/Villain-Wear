@@ -3223,6 +3223,13 @@ fn face_pieces(lead: &Lead, whole: &Pieces, eyes: bool, head: Option<(Pieces, Op
             lead.name, eff_eye, tag
         ));
     }
+    // the head of the person played is a private copy: no other ped draws, or is sculpted with, its vertices
+    for p in pieces.iter_mut() {
+        if let Some(copy) = crate::add_items::head_swap(p.0) {
+            note(format_args!("{}: look {:08x} wears the private copy {:08x} of head {:08x}", lead.name, tag, copy, p.0));
+            p.0 = copy;
+        }
+    }
     let item_ids: Vec<u32> = pieces.iter().map(|p| p.0).collect();
     if let Some(brow) = crate::probe_logic::missing_lead_brows(&item_ids, &|id| item_is_brow(base, id)) {
         pieces.push((brow, crate::add_items_logic::DEFAULT_VAR));
@@ -3253,6 +3260,16 @@ fn face_look(lead: &Lead, asked: u64, eyes: bool, head: Option<(Pieces, Option<(
         return None;
     }
     if asked < 0x1_0000 {
+        return None;
+    }
+    // one piece the title puts on or takes off (a bag, a parachute, armour, a hat, glasses) is no outfit: a face fix of it
+    // would hand the title a new outfit of the face pieces alone, and the body goes (Jura and Silva 12-30; 0.2.1 only ever
+    // changed whole outfits). The dress gate leaves such a look to the title too.
+    if gate_addon_at(asked) {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 24 {
+            say(format_args!("face: look {asked:#x} is one added piece (a bag, a hat, glasses, armour): left as the title made it"));
+        }
         return None;
     }
     let eye_on = eyes && crate::add_items::EYE_ON.load(Relaxed);
@@ -5646,6 +5663,20 @@ fn owners_outfit(lead: usize, pieces: &[(u32, u32)]) -> bool {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn a_look_of_one_added_piece_is_recognised_by_its_kind_byte() {
+        // the kind byte of the looks in the logs: 0xff0f0401 (one piece: a bag) and 0xff0f0403 (a whole outfit)
+        let look = |kind: u8| {
+            let mut l = [0u8; 12];
+            l[8] = kind;
+            l
+        };
+        for (kind, add_on) in [(0x01, true), (0x11, true), (0x03, false), (0x00, false), (0x0f, false)] {
+            assert_eq!(gate_addon(&look(kind)), add_on, "{kind:#x}");
+        }
+        assert!(!gate_addon(&[0u8; 4]), "a look too short to have one");
+    }
 
     #[test]
     fn done_when_no_ticks_left() {

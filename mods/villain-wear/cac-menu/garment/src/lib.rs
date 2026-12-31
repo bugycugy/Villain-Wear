@@ -13,4 +13,5 @@ pub mod sha256;
 mod png_read;
 pub mod source;
 pub mod util;
+pub mod headcopy;
 pub mod check;

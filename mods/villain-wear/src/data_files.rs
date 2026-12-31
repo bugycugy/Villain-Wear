@@ -132,6 +132,7 @@ mod swap_tests {
             "villain-wear-capture-unwearable.tsv",
             "villain-wear-pack-owners.tsv",
             "villain-wear-heights.tsv",
+            "catalog-heads.tsv",
         ];
         for name in expected {
             let disk = std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));

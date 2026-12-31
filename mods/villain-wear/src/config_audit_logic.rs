@@ -19,7 +19,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "furry_aggro_radius_m", "furry_aggro_source", "furry_aggro_task", "furry_hostility", "furry_hostility_anger", "furry_hostility_armed",
     "furry_hostility_npc", "furry_hostility_npc_radius_m", "furry_hostility_police",
     "furry_hostility_police_radius_m", "furry_hostility_star", "furry_hostility_unverified", "garment_studio",
-    "gate_feed", "grillz_fix", "grillz_tint", "hair_colour", "hair_hit", "hair_shape", "hold_exposure", "hold_save_key", "jiggle", "keep_it_on", "keep_makeup", "keep_wear_look", "key_binds",
+    "gate_feed", "grillz_fix", "grillz_tint", "hair_colour", "hair_hit", "hair_shape", "head_copy", "head_probe", "hold_exposure", "hold_save_key", "jiggle", "keep_it_on", "keep_makeup", "keep_wear_look", "key_binds",
     "look_swap", "mask_vignette", "mask_vignette_mesh", "mask_vignette_strength", "match_body", "menu_block_calls",
     "menu_block_notifications", "menu_calm", "menu_do_not_disturb", "merge_styles", "mesh_patch",
     "mesh_patch_clamp_mm", "mesh_patch_header", "mesh_patch_strands", "minimap_zoom", "mode", "model_swap",

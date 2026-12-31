@@ -159,6 +159,7 @@ BUILTIN_TSV_FILES = [
     "villain-wear-capture-unwearable.tsv",
     "villain-wear-pack-owners.tsv",
     "villain-wear-heights.tsv",
+    "catalog-heads.tsv",
 ]
 
 M64 = (1 << 64) - 1
